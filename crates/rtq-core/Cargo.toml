@@ -1,0 +1,20 @@
+[package]
+name = "rtq-core"
+description = "The queue: its files, the order of tasks and the background process"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+getrandom = "0.4.4"
+rtq-sys.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml = "1.2.3"
+which = "8.0.7"
+
+[lints]
+workspace = true

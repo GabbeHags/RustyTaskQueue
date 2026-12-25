@@ -1,0 +1,11 @@
+//! The queue itself: its files, which task goes next, and the background
+//! process that runs them. The command line, the web page and the tray icon are
+//! built on this and it knows nothing about them.
+
+pub mod client;
+pub mod daemon;
+mod ipc;
+pub mod model;
+mod project;
+pub mod sched;
+pub mod store;

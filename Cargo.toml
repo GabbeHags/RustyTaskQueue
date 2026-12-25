@@ -1,30 +1,21 @@
 [workspace]
-members = ["crates/rtq-sys"]
-# So that plain cargo commands cover both crates.
-default-members = [".", "crates/rtq-sys"]
+members = ["crates/*"]
+resolver = "3"
 
-[package]
-name = "rtq"
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "Queue heavy tasks so they run one at a time"
 license = "GPL-3.0-only"
 repository = "https://github.com/GabbeHags/RustyTaskQueue"
-publish = false
 
-[dependencies]
+[workspace.dependencies]
+rtq-core = { path = "crates/rtq-core" }
+rtq-sys = { path = "crates/rtq-sys" }
+rtq-tray = { path = "crates/rtq-tray" }
+rtq-web = { path = "crates/rtq-web" }
 anyhow = "1.0.105"
-clap = { version = "4.6.10", features = ["derive", "env"] }
-getrandom = "0.4.4"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tiny_http = "0.12.0"
-toml = "1.2.3"
-which = "8.0.7"
-rtq-sys = { path = "crates/rtq-sys" }
 
-[target."cfg(windows)".dependencies]
-tray-icon = "0.29.0"
-
-[lints.rust]
+[workspace.lints.rust]
 unsafe_code = "forbid"

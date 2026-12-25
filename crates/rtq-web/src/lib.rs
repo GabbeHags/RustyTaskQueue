@@ -10,9 +10,9 @@ use anyhow::{Result, anyhow};
 use serde::Deserialize;
 use tiny_http::{Header, Method, Request, Response, ResponseBox, Server, StatusCode};
 
-use crate::daemon::Daemon;
+use rtq_core::daemon::Daemon;
 
-const PAGE: &str = include_str!("web/index.html");
+const PAGE: &str = include_str!("index.html");
 
 /// Starts the server and returns the port it got.
 pub fn start(daemon: Arc<Daemon>, wanted: u16) -> Result<u16> {
