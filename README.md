@@ -41,7 +41,7 @@ rtq list
 | `rtq cancel <id>...` | Remove a waiting task or stop a running one |
 | `rtq web` | Open the queue page |
 | `rtq start`, or just `rtq` | Start `rtq`, or open the page of the one already running |
-| `rtq stop` | Stop the background process and the running task |
+| `rtq stop [--yes]` | Stop the background process and the running task |
 | `rtq config [set <key> <value>]` | Show or change settings |
 
 Options for `submit` and `run`:
@@ -109,6 +109,10 @@ The background process starts with the first task. Only one runs at a time:
 starting `rtq` again opens the running one's page and ends. On Windows it puts an icon in
 the tray: double-click it to open the queue page, or use the menu to exit. Exiting
 stops the running task; waiting tasks run the next time `rtq` starts.
+
+When tasks are running or waiting, both `Exit` and `rtq stop` ask first. Where
+nobody can answer, as when an agent runs it, `rtq stop` leaves `rtq` running and
+says so; `rtq stop --yes` stops without asking.
 
 The page is at <http://127.0.0.1:7878/>. It shows the queue, every finished task
 with its full output, and lets you change every setting below (on its own tab). Click a

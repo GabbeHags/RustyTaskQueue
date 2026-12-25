@@ -4,6 +4,7 @@
 
 mod report;
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -136,7 +137,11 @@ enum Commands {
     /// Start rtq, or open the page of the one already running (the default)
     Start,
     /// Stop the background process and the running task
-    Stop,
+    Stop {
+        /// Do not ask, even when tasks are running or waiting
+        #[arg(short, long)]
+        yes: bool,
+    },
     /// Show the settings, or change one
     Config {
         #[command(subcommand)]
@@ -184,6 +189,33 @@ fn show_running(store: &Store) -> Result<i32> {
         client::open_url(&url)?;
     }
     Ok(0)
+}
+
+/// Asks before stopping when there are tasks. Returns the exit code when rtq
+/// must not be stopped.
+fn confirm_stop(store: &Store) -> Result<Option<i32>> {
+    let snapshot = client::snapshot(store, None, 0)?;
+    // Without a background process there is nothing to stop.
+    if !snapshot.daemon_running {
+        return Ok(None);
+    }
+    let Some(warning) = client::stop_warning(snapshot.running.len(), snapshot.waiting.len()) else {
+        return Ok(None);
+    };
+    eprintln!("{warning}");
+    // With nobody to answer, such as when an agent runs it, waiting would hang.
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        eprintln!("rtq: not stopped; `rtq stop --yes` stops anyway");
+        return Ok(Some(exit::RTQ));
+    }
+    eprint!("Stop rtq anyway? [y/N] ");
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+        return Ok(None);
+    }
+    eprintln!("rtq: not stopped");
+    Ok(Some(exit::RTQ))
 }
 
 fn execute(command: Commands) -> Result<i32> {
@@ -295,7 +327,10 @@ fn execute(command: Commands) -> Result<i32> {
                 client::web_url(&store)?
             );
         }
-        Commands::Stop => {
+        Commands::Stop { yes } => {
+            if !yes && let Some(code) = confirm_stop(&store)? {
+                return Ok(code);
+            }
             if client::stop(&store)? {
                 println!("rtq stopped");
             } else {

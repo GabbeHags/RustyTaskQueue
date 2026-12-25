@@ -88,9 +88,9 @@ otherwise end that task.
 Say what changed and why, what you tried by hand, and what you did not check.
 Link the issue with `Closes #<number>`.
 
-The repository owner reviews and decides. A merged change is squashed into one
-commit on `main`, with a subject that says what it does, and its branch is
-deleted. Do not force-push `main`.
+The repository owner reviews and decides. Changes are merged by rebase, so each commit
+lands on `main` as it is: keep them few, with subjects that say what they do. The
+branch is deleted after the merge. Do not force-push `main`.
 
 ## Use of AI
 

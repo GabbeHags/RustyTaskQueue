@@ -39,7 +39,8 @@ mod windows {
         WaitForSingleObject,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, KillTimer, MSG, SetTimer, TranslateMessage,
+        DispatchMessageW, GetMessageW, IDYES, KillTimer, MB_DEFBUTTON2, MB_ICONWARNING,
+        MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MSG, MessageBoxW, SetTimer, TranslateMessage,
     };
 
     fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
@@ -205,6 +206,19 @@ mod windows {
             // SAFETY: the handle is open, and this thread holds the mutex.
             unsafe { ReleaseMutex(self.mutex.as_raw_handle()) };
         }
+    }
+
+    /// Shows a yes or no question in a window of its own, with "No" selected,
+    /// and waits for the answer. Returns whether it was "Yes".
+    pub fn confirm(title: &str, text: &str) -> bool {
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
+        let (title, text) = (wide(title), wide(text));
+        let style = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST;
+        // SAFETY: no owner window, and both strings end with a zero and outlive
+        // the call.
+        let answer =
+            unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), style) };
+        answer == IDYES
     }
 
     /// Handles the window messages of this thread, which a tray icon needs, and

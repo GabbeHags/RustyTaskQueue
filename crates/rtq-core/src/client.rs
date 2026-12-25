@@ -160,6 +160,29 @@ pub fn cancel(store: &Store, id: u64) -> Result<String> {
     }
 }
 
+/// What stopping now would do to the tasks, to ask before doing it. `None` when
+/// nothing runs or waits.
+pub fn stop_warning(running: usize, waiting: usize) -> Option<String> {
+    if running + waiting == 0 {
+        return None;
+    }
+    let plural = |n| if n == 1 { "task is" } else { "tasks are" };
+    let mut lines = Vec::new();
+    if running > 0 {
+        lines.push(format!(
+            "{running} {} running and will be stopped.",
+            plural(running)
+        ));
+    }
+    if waiting > 0 {
+        lines.push(format!(
+            "{waiting} {} waiting and will stay queued until rtq starts again.",
+            plural(waiting)
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
 pub fn stop(store: &Store) -> Result<bool> {
     let Some(info) = running_daemon(store) else {
         return Ok(false);
@@ -199,4 +222,23 @@ pub fn position(snapshot: &Snapshot, id: u64) -> Option<usize> {
         .iter()
         .position(|v| v.id == id)
         .map(|i| i + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stop_warning;
+
+    #[test]
+    fn stopping_is_only_questioned_when_there_are_tasks() {
+        assert_eq!(stop_warning(0, 0), None);
+        assert_eq!(
+            stop_warning(1, 0).unwrap(),
+            "1 task is running and will be stopped."
+        );
+        assert_eq!(
+            stop_warning(0, 2).unwrap(),
+            "2 tasks are waiting and will stay queued until rtq starts again."
+        );
+        assert_eq!(stop_warning(1, 1).unwrap().lines().count(), 2);
+    }
 }
