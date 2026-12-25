@@ -120,11 +120,14 @@ from other computers, and other websites cannot send it changes.
 | `order` | `shortest` | `shortest` or `fifo` |
 | `aging` | `1.0` | Seconds of expected time that one second of waiting makes up for |
 | `web_port` | `7878` | Port of the queue page (applies after a restart) |
-| `external_lock` | empty | Windows named mutex to hold while a task runs |
+| `external_lock` | empty | `Global\` Windows mutex to hold while a task runs |
 
 `external_lock` helps while you move from scripts that lock a mutex themselves:
 set it to the same name and they will not run at the same time as `rtq`'s tasks.
 A task that takes that mutex itself would then wait forever.
+
+Helpers that a finished task leaves running, such as compiler servers, stay until
+`rtq` exits.
 
 ## Files
 

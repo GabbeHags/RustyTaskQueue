@@ -1,5 +1,7 @@
 //! `rtq`: heavy tasks take turns.
 
+#![forbid(unsafe_code)]
+
 mod client;
 mod daemon;
 mod ipc;
@@ -128,7 +130,11 @@ enum Commands {
         action: Option<ConfigAction>,
     },
     #[command(hide = true)]
-    Daemon,
+    Daemon {
+        /// Keep the queue in the current folder
+        #[arg(long)]
+        here: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -291,7 +297,14 @@ fn execute(command: Commands) -> Result<i32> {
                 println!("{} = {value}", setting.key);
             }
         }
-        Commands::Daemon => daemon::run(store)?,
+        Commands::Daemon { here } => {
+            let store = if here {
+                Store::at(std::env::current_dir()?)?
+            } else {
+                store
+            };
+            daemon::run(store)?;
+        }
     }
     Ok(0)
 }

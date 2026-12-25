@@ -1,37 +1,58 @@
-# Contributing
+# Contributing to Rusty Task Queue
 
-This is how work on Rusty Task Queue is done, by people and by agents alike.
+Thank you for helping. This describes how to report a problem and how a change
+gets into `main`, for people and agents alike.
 
-## From idea to main
+## Report a bug
 
-1. **Issue.** Larger work starts as a GitHub issue that says what is wanted and
-   how to tell that it is done. A small fix does not need one.
-2. **Branch.** Start from an up-to-date `main`, with one branch per change, named
-   for it (`task-view`, `fix-cancel-race`). Use a separate git worktree when
-   other work is going on in the repository.
-3. **Change.** Keep it to one thing. Add a test for each fix or feature, and keep
-   the README and `AGENTS.md` true.
-4. **Check.** All the checks below pass.
-5. **Pull request.** Say what changed and why, what you tried by hand, and what
-   you did not check. Link the issue with `Closes #<number>`.
-6. **Merge.** The repository owner decides. Squash merge into `main`, then delete
-   the branch and its worktree. Agents do not merge unless the owner asks.
+Open a [GitHub issue](https://github.com/GabbeHags/RustyTaskQueue/issues) with:
 
-Never force-push `main`.
+- what you did, as the `rtq` commands you ran
+- what you expected, and what happened instead
+- your operating system and `rtq --version`
+- the task's log (`rtq logs <id>`) if a task is involved
 
-## Commits
+Logs and command lines can hold secrets and private paths. Read them before you
+post them.
 
-- The repository owner, GabbeHags, is the only author and committer of work done
-  with agents. Never add an AI assistant or tool as author, co-author or
-  contributor: no `Co-Authored-By` lines, session links or "generated with"
-  footers, in commits, pull requests, issues, comments or docs.
-- The subject says what the commit does ("Add a task view to the web page").
-- Contributions are under the GPL-3.0. Add only dependencies whose licenses
-  allow that.
+## Suggest a change
 
-## Checks
+Open an issue that says what problem you want solved and how to tell that it is.
+Do this before writing a larger change, so the idea is agreed on first. A small
+fix does not need an issue.
 
-Builds and tests are heavy tasks. Run them through `rtq`, so they take turns:
+## Set up
+
+You need a stable Rust toolchain and git. Windows is the system that is tested.
+
+```powershell
+git clone https://github.com/GabbeHags/RustyTaskQueue.git
+```
+
+```powershell
+cargo build
+```
+
+[AGENTS.md](AGENTS.md) says what is in each file and which rules the design
+depends on.
+
+## Make the change
+
+1. Start a branch from an up-to-date `main`, named for the change (`task-view`,
+   `fix-cancel-race`). Use a separate git worktree when other work is going on in
+   the repository.
+2. Keep the branch to one thing.
+3. Add a test for each fix or feature. Unit tests sit next to the code; tests
+   that run the real program are in `tests/cli.rs`.
+4. Keep the README and `AGENTS.md` true.
+5. Write comments that say why, not what.
+6. Do not add `unsafe`. It is forbidden in `Cargo.toml`; use a library with a
+   safe interface.
+
+## Check it
+
+Builds and tests are heavy tasks. If you have `rtq` installed, run them through
+it, so they take turns:
 
 ```powershell
 rtq run --name "check rtq" --needs cpu -- cargo test
@@ -51,13 +72,35 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-## Trying a change by hand
-
-Never test against the queue you use for real work. Point `RTQ_HOME` at a
+To try a change by hand, never use the queue you work with. Point `RTQ_HOME` at a
 temporary folder, set a different `web_port` there, and set `RTQ_NO_TRAY=1`
 unless you are testing the tray icon. Run `rtq stop` in that folder when you are
 done.
 
-A running `rtq` locks its program file. Before installing a new version with
-`cargo install --path .`, check with `rtq list` that no task is running, then run
-`rtq stop`, which would otherwise end that task.
+A running `rtq` locks its program file. Before `cargo install --path .`, check
+with `rtq list` that no task is running, then run `rtq stop`, which would
+otherwise end that task.
+
+## Open a pull request
+
+Say what changed and why, what you tried by hand, and what you did not check.
+Link the issue with `Closes #<number>`.
+
+The repository owner reviews and decides. A merged change is squashed into one
+commit on `main`, with a subject that says what it does, and its branch is
+deleted. Do not force-push `main`.
+
+## Use of AI
+
+AI agents may write changes here. Whoever submits a change answers for it: read
+it, run the checks and say what you did not verify.
+
+- Never add an AI assistant or tool as author, co-author or contributor: no
+  `Co-Authored-By` lines, session links or "generated with" footers, in commits,
+  pull requests, issues, comments or docs.
+- Agents do not merge unless the owner asks.
+
+## License
+
+Contributions are under the [GPL-3.0](LICENSE), the license of the project. Add
+only dependencies whose licenses allow that.

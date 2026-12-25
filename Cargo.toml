@@ -18,8 +18,14 @@ toml = "1.2.3"
 which = "8.0.7"
 
 [target."cfg(windows)".dependencies]
+named-lock = "0.4.1"
+process-wrap = { version = "11", default-features = false, features = ["std", "job-object", "creation-flags", "kill-on-drop"] }
 tray-icon = "0.29.0"
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging"] }
+winit = "0.30"
+winsafe = { version = "0.0.29", features = ["kernel"] }
 
 [target."cfg(unix)".dependencies]
-libc = "0.2.192"
+nix = { version = "0.32.0", features = ["signal"] }
+
+[lints.rust]
+unsafe_code = "forbid"

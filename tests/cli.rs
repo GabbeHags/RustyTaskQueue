@@ -1,5 +1,7 @@
 //! Runs the real program, each test with its own queue folder and no tray icon.
 
+#![forbid(unsafe_code)]
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;

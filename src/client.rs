@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -37,13 +36,10 @@ pub fn ensure_daemon(store: &Store) -> Result<DaemonInfo> {
         return Ok(info);
     }
     store.config()?;
-    let mut command = Command::new(std::env::current_exe()?);
-    command
-        .arg("daemon")
-        .env("RTQ_HOME", &store.home)
-        // Not the caller's folder: Windows cannot delete a folder in use.
-        .current_dir(&store.home);
-    platform::spawn_detached(command).context("cannot start the background process")?;
+    // It starts in its own folder, not the caller's: Windows cannot delete a
+    // folder that is in use.
+    platform::spawn_detached(&std::env::current_exe()?, &store.home)
+        .context("cannot start the background process")?;
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(15) {
         std::thread::sleep(Duration::from_millis(100));

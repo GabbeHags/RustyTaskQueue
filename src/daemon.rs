@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::Write;
 use std::net::{Ipv4Addr, TcpListener};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use anyhow::{Context, Result};
 
 use crate::ipc::{self, Request, Response};
 use crate::model::{Spec, State, Task, now_ms};
-use crate::platform::{ExternalLock, ProcessTree};
+use crate::platform::{ExternalGuard, ExternalLock, Leader, ProcessTree};
 use crate::sched::{self, Snapshot};
 use crate::store::{DaemonInfo, History, Store, write_replace};
 use crate::{tray, web};
@@ -63,7 +64,7 @@ impl Daemon {
             finished,
         );
         snapshot.daemon_running = true;
-        snapshot.external_lock_busy = core.external_lock_busy;
+        snapshot.external_lock_busy = core.external_lock_busy && !snapshot.waiting.is_empty();
         if let Some(task) = id.and_then(|id| core.tasks.get(&id))
             && snapshot.find(task.id).is_none()
         {
@@ -156,35 +157,38 @@ impl Daemon {
             if let Some((id, spec)) = self.take_next() {
                 self.run(id, spec);
             }
-            if let Some(lock) = lock {
-                lock.release();
-            }
+            drop(lock);
         }
     }
 
-    /// Returns the taken lock, or `None` when the queue emptied while waiting.
-    fn wait_for_lock(&self, name: &str) -> std::io::Result<Option<ExternalLock>> {
-        let lock = ExternalLock::open(name)?;
+    /// Returns the taken lock, or `None` when it is no longer wanted: the queue
+    /// emptied or the setting changed while waiting.
+    fn wait_for_lock(&self, name: &str) -> std::io::Result<Option<ExternalGuard>> {
+        let request = ExternalLock::open(name)?.request();
         loop {
-            let taken = lock.acquire(500);
+            let answer = request.recv_timeout(Duration::from_millis(500));
             let mut core = self.core();
-            // Give up when nothing waits or the setting now names another lock.
+            match answer {
+                Ok(guard) => {
+                    core.external_lock_busy = false;
+                    return guard.map(Some);
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(std::io::Error::other("cannot wait for the lock"));
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
             let wanted = core.tasks.values().any(|t| t.state == State::Queued)
                 && self
                     .store
                     .config()
                     .map_or(true, |config| config.external_lock == name);
-            core.external_lock_busy = !taken && wanted;
-            drop(core);
-            if taken {
-                return Ok(Some(lock));
-            }
+            core.external_lock_busy = wanted;
             if !wanted {
                 return Ok(None);
             }
         }
     }
-
     /// Picks the next queued task and marks it running.
     fn take_next(&self) -> Option<(u64, Spec)> {
         let config = self.store.config().unwrap_or_default();
@@ -289,7 +293,7 @@ fn finish(task: &mut Task, state: State, code: Option<i32>) {
     task.spec.env = None;
 }
 
-fn start(spec: &Spec, log: &std::path::Path) -> Result<(std::process::Child, ProcessTree)> {
+fn start(spec: &Spec, log: &std::path::Path) -> Result<(Leader, ProcessTree)> {
     let mut command = build_command(spec)?;
     command.current_dir(&spec.cwd);
     if let Some(env) = &spec.env {
@@ -300,7 +304,7 @@ fn start(spec: &Spec, log: &std::path::Path) -> Result<(std::process::Child, Pro
         .stdin(Stdio::null())
         .stdout(out.try_clone()?)
         .stderr(out);
-    Ok(ProcessTree::spawn(&mut command)?)
+    Ok(ProcessTree::spawn(command)?)
 }
 
 fn build_command(spec: &Spec) -> Result<Command> {

@@ -40,6 +40,7 @@ also:
 - A task's environment may hold secrets. It is never shown, and it is removed
   from disk when the task finishes.
 - Logs are not deleted automatically.
+- No `unsafe`. System calls go through libraries with a safe interface.
 - Windows comes first. Keep code for one system behind `cfg` so that others can
   be added.
 - There is one lock for the whole machine. Tasks already say what they need, so
