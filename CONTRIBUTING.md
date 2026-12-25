@@ -46,8 +46,9 @@ depends on.
    that run the real program are in `tests/cli.rs`.
 4. Keep the README and `AGENTS.md` true.
 5. Write comments that say why, not what.
-6. Do not add `unsafe`. It is forbidden in `Cargo.toml`; use a library with a
-   safe interface.
+6. `unsafe` belongs in `crates/rtq-sys` alone, and is forbidden everywhere else.
+   Put a system call there behind a function that is safe to call, with a
+   `SAFETY:` comment on each unsafe block that says why it holds.
 
 ## Check it
 
@@ -61,7 +62,7 @@ rtq run --name "check rtq" --needs cpu -- cargo test
 All of these must pass:
 
 ```powershell
-cargo fmt --check
+cargo fmt --all --check
 ```
 
 ```powershell

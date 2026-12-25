@@ -1,3 +1,8 @@
+[workspace]
+members = ["crates/rtq-sys"]
+# So that plain cargo commands cover both crates.
+default-members = [".", "crates/rtq-sys"]
+
 [package]
 name = "rtq"
 version = "0.1.0"
@@ -16,16 +21,10 @@ serde_json = "1.0.157"
 tiny_http = "0.12.0"
 toml = "1.2.3"
 which = "8.0.7"
+rtq-sys = { path = "crates/rtq-sys" }
 
 [target."cfg(windows)".dependencies]
-named-lock = "0.4.1"
-process-wrap = { version = "11", default-features = false, features = ["std", "job-object", "creation-flags", "kill-on-drop"] }
 tray-icon = "0.29.0"
-winit = "0.30"
-winsafe = { version = "0.0.29", features = ["kernel"] }
-
-[target."cfg(unix)".dependencies]
-nix = { version = "0.32.0", features = ["signal"] }
 
 [lints.rust]
 unsafe_code = "forbid"

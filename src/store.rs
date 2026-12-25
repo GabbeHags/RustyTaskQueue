@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::model::Task;
-use crate::platform::ExternalLock;
+use rtq_sys::ExternalLock;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -109,7 +109,7 @@ impl Config {
             setting(
                 "external_lock",
                 "text",
-                "Windows only: the name of a Global\\ mutex to hold while a task runs, so that scripts \
+                "Windows only: the name of a mutex to hold while a task runs, so that scripts \
                  which take the same mutex do not run at the same time as rtq's tasks. \
                  Leave empty for none.",
             ),
@@ -148,11 +148,6 @@ impl Store {
                 .context("cannot find your home folder; set RTQ_HOME")?
                 .join(".rtq"),
         };
-        Store::at(home)
-    }
-
-    /// Uses `home`, creating it if needed.
-    pub fn at(home: PathBuf) -> Result<Store> {
         fs::create_dir_all(home.join("tasks"))
             .with_context(|| format!("cannot create {}", home.display()))?;
         #[cfg(unix)]

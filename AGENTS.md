@@ -23,7 +23,7 @@ also:
 | `src/daemon.rs` | The background process and the scheduler |
 | `src/sched.rs` | Which task goes next, and the queue as shown. No side effects |
 | `src/store.rs` | Files under `~/.rtq`, settings and run time history |
-| `src/platform.rs` | Everything that differs between operating systems |
+| `crates/rtq-sys` | The system calls, behind a safe interface. The only unsafe code |
 | `src/ipc.rs` | Messages between the command line and the background process |
 | `src/web.rs`, `src/web/index.html` | The web page |
 | `src/tray.rs` | The tray icon |
@@ -40,7 +40,8 @@ also:
 - A task's environment may hold secrets. It is never shown, and it is removed
   from disk when the task finishes.
 - Logs are not deleted automatically.
-- No `unsafe`. System calls go through libraries with a safe interface.
+- `unsafe` lives only in `crates/rtq-sys`, which offers safe functions. The rest
+  of the project forbids it.
 - Windows comes first. Keep code for one system behind `cfg` so that others can
   be added.
 - There is one lock for the whole machine. Tasks already say what they need, so

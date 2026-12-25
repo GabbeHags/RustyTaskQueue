@@ -6,7 +6,6 @@ mod client;
 mod daemon;
 mod ipc;
 mod model;
-mod platform;
 mod project;
 mod sched;
 mod store;
@@ -130,11 +129,7 @@ enum Commands {
         action: Option<ConfigAction>,
     },
     #[command(hide = true)]
-    Daemon {
-        /// Keep the queue in the current folder
-        #[arg(long)]
-        here: bool,
-    },
+    Daemon,
 }
 
 #[derive(Subcommand)]
@@ -297,14 +292,7 @@ fn execute(command: Commands) -> Result<i32> {
                 println!("{} = {value}", setting.key);
             }
         }
-        Commands::Daemon { here } => {
-            let store = if here {
-                Store::at(std::env::current_dir()?)?
-            } else {
-                store
-            };
-            daemon::run(store)?;
-        }
+        Commands::Daemon => daemon::run(store)?,
     }
     Ok(0)
 }

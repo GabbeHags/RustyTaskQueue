@@ -1,0 +1,22 @@
+[package]
+name = "rtq-sys"
+version = "0.1.0"
+edition = "2024"
+description = "The system calls of rtq behind a safe interface"
+license = "GPL-3.0-only"
+repository = "https://github.com/GabbeHags/RustyTaskQueue"
+publish = false
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging"] }
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.192"
+
+# This is the one place where unsafe code is allowed. Each use says why it holds.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "forbid"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
