@@ -4,46 +4,15 @@
 worktrees at once, and by the person watching them. Read [README.md](README.md)
 for what it does.
 
-## Commits
+## How to work
 
-- The repository owner, GabbeHags, is the only author and committer. Never add an
-  AI assistant or tool as author, co-author or contributor: no `Co-Authored-By`
-  lines, session links or "generated with" footers, in commits, pull requests,
-  comments or docs.
-- One change per commit, with a subject that says what it does.
-- The license is GPL-3.0. Add only dependencies whose licenses allow that.
+Follow [CONTRIBUTING.md](CONTRIBUTING.md): branches and pull requests, commit
+rules, the checks that must pass, and how to try a change by hand. As an agent,
+also:
 
-## Build and check
-
-Builds and tests are heavy tasks, so run them through `rtq`:
-
-```powershell
-rtq run --name "check rtq" --needs cpu -- cargo test
-```
-
-All of these must pass before a commit:
-
-```powershell
-cargo fmt --check
-```
-
-```powershell
-cargo clippy --all-targets -- -D warnings
-```
-
-```powershell
-cargo test
-```
-
-A running `rtq` locks its program file. Run `rtq stop` before
-`cargo install --path .`, but first check with `rtq list` that no task is running,
-because stopping ends it. Ask the user before stopping their `rtq`.
-
-## Trying a change by hand
-
-Never test against the user's own queue. Point `RTQ_HOME` at a temporary folder,
-set a different `web_port` there, and set `RTQ_NO_TRAY=1` unless you are testing
-the tray icon. Run `rtq stop` in that folder when you are done.
+- Credit no AI assistant or tool in anything you commit or post.
+- Do not merge a pull request unless the user asks.
+- Do not stop the user's `rtq` without asking, and never test against their queue.
 
 ## Layout
 
@@ -78,5 +47,4 @@ the tray icon. Run `rtq stop` in that folder when you are done.
 
 ## Style
 
-Write comments that say why, not what. Keep the README and this file true when
-behavior changes, and add a test for each fix or feature.
+Write comments that say why, not what.

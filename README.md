@@ -139,6 +139,10 @@ is stored there until the task finishes. Nothing is deleted automatically.
 - Separate locks for CPU, GPU and disk.
 - Changing the queue itself from the web page.
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## License
 
 Copyright (C) 2026 GabbeHags.
