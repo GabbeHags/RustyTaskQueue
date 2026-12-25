@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rusty Task Queue</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --muted: #888; --run: #2e9e5b; --late: #d9822b; --bad: #d64545; }
+  body { font: 15px/1.45 system-ui, sans-serif; max-width: 62rem; margin: 0 auto; padding: 1.5rem; }
+  h1 { font-size: 1.3rem; margin: 0; }
+  h2 { font-size: .8rem; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 1.8rem 0 .5rem; }
+  .sub, .meta, .empty { color: var(--muted); }
+  .card { border: 1px solid var(--line); border-left: 4px solid var(--line); border-radius: 6px; padding: .6rem .8rem; margin-bottom: .5rem; }
+  .card.running { border-left-color: var(--run); }
+  .card.late { border-left-color: var(--late); }
+  .card.failed, .card.interrupted { border-left-color: var(--bad); }
+  .top { display: flex; gap: 1rem; justify-content: space-between; align-items: baseline; flex-wrap: wrap; }
+  .title { font-weight: 600; overflow-wrap: anywhere; }
+  .time { font-variant-numeric: tabular-nums; }
+  .meta { font-size: .85rem; overflow-wrap: anywhere; }
+  .badge { color: var(--late); font-weight: 600; }
+  progress { width: 100%; height: .4rem; margin-top: .4rem; }
+  .warn { color: var(--late); }
+</style>
+</head>
+<body>
+<h1>Rusty Task Queue</h1>
+<div class="sub" id="status">Loading…</div>
+<h2>Running</h2><div id="running"></div>
+<h2>Waiting</h2><div id="waiting"></div>
+<h2>Finished</h2><div id="finished"></div>
+<script>
+const $ = id => document.getElementById(id);
+
+function span(s) {
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.floor(s / 60) + 'm ' + String(s % 60).padStart(2, '0') + 's';
+  return Math.floor(s / 3600) + 'h ' + String(Math.floor(s % 3600 / 60)).padStart(2, '0') + 'm';
+}
+
+// Task text comes from whoever submitted it, so it is only ever set as text.
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function estimate(t) {
+  return t.expected_secs === null ? 'time unknown' : span(t.expected_secs) + ' (' + t.source + ')';
+}
+
+function card(t, position) {
+  const c = el('div', 'card ' + t.state + (t.late ? ' late' : ''));
+  const top = el('div', 'top');
+  top.append(el('span', 'title', (position ? position + '. ' : '') + '#' + t.id + '  ' + t.title));
+  const time = el('span', 'time');
+  if (t.state === 'running') {
+    time.textContent = span(t.run_secs) + ' of ' + estimate(t);
+    if (t.late) time.append(el('span', 'badge', '  late by ' + span(t.overdue_secs)));
+  } else if (t.state === 'queued') {
+    const start = !t.starts_in_at_least ? 'in ~' + span(t.starts_in_secs)
+      : t.starts_in_secs ? 'in at least ' + span(t.starts_in_secs) : 'when the running task ends';
+    time.textContent = 'starts ' + start + ', runs ' + estimate(t);
+  } else {
+    time.textContent = t.state + (t.exit_code ? ' (exit ' + t.exit_code + ')' : '') +
+      (t.run_secs === null ? '' : ' after ' + span(t.run_secs)) +
+      ', ' + new Date(t.finished_ms).toLocaleTimeString();
+  }
+  top.append(time);
+  c.append(top);
+  const where = [t.branch, t.worktree || t.cwd, t.needs.join(' + ')].filter(Boolean).join('  ·  ');
+  c.append(el('div', 'meta', where));
+  if (t.title !== t.command) c.append(el('div', 'meta', t.command));
+  if (t.note) c.append(el('div', 'meta warn', t.note));
+  if (t.state === 'running' && t.expected_secs) {
+    const bar = el('progress');
+    bar.max = t.expected_secs;
+    bar.value = Math.min(t.run_secs, t.expected_secs);
+    c.append(bar);
+  }
+  return c;
+}
+
+function fill(id, tasks, empty, numbered) {
+  $(id).replaceChildren(...(tasks.length
+    ? tasks.map((t, i) => card(t, numbered ? i + 1 : 0))
+    : [el('div', 'empty', empty)]));
+}
+
+async function refresh() {
+  try {
+    const q = await (await fetch('/api/queue', { cache: 'no-store' })).json();
+    fill('running', q.running, q.external_lock_busy ? 'Waiting for the external lock, held outside rtq.' : 'Nothing is running.');
+    fill('waiting', q.waiting, 'The queue is empty.', true);
+    fill('finished', q.finished, 'Nothing has finished yet.');
+    $('status').textContent = 'Order: ' + (q.order === 'fifo' ? 'first in, first out' : 'shortest first') +
+      '. Updated ' + new Date(q.generated_ms).toLocaleTimeString() + '.';
+    document.title = (q.running.length ? '▶ ' : '') + (q.waiting.length ? '(' + q.waiting.length + ') ' : '') + 'Rusty Task Queue';
+  } catch {
+    $('status').textContent = 'rtq is not running. This page shows the last thing it saw.';
+  }
+}
+
+// A hidden tab does not poll, so it costs a running benchmark nothing.
+async function loop() {
+  if (!document.hidden) await refresh();
+  setTimeout(loop, 2000);
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+loop();
+</script>
+</body>
+</html>

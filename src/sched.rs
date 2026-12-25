@@ -1,0 +1,305 @@
+//! Which task goes next, and what the queue looks like from outside. No side effects.
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{Resource, State, Task};
+use crate::store::{Config, History, Order};
+
+/// Assumed for a task of unknown length when no waiting task has an estimate.
+const UNKNOWN_SECS: u64 = 300;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    Guess,
+    History,
+    Unknown,
+}
+
+/// How long a task is expected to run, and where that number comes from.
+pub fn expected(task: &Task, history: &History) -> (Option<u64>, Source) {
+    if let Some(secs) = task.spec.estimate_secs {
+        (Some(secs), Source::Guess)
+    } else if let Some(secs) = history.estimate(&task.spec.key) {
+        (Some(secs), Source::History)
+    } else {
+        (None, Source::Unknown)
+    }
+}
+
+/// The queued tasks in the order they will start.
+pub fn order<'a>(
+    queued: Vec<&'a Task>,
+    history: &History,
+    config: &Config,
+    now: u64,
+) -> Vec<&'a Task> {
+    let mut queued = queued;
+    match config.order {
+        Order::Fifo => queued.sort_by_key(|t| t.id),
+        Order::Shortest => {
+            // A task of unknown length ranks in the middle of the known ones.
+            let mut known: Vec<u64> = queued
+                .iter()
+                .filter_map(|t| expected(t, history).0)
+                .collect();
+            known.sort_unstable();
+            let middle = known.get(known.len() / 2).copied().unwrap_or(UNKNOWN_SECS);
+            let score = |t: &Task| {
+                let length = expected(t, history).0.unwrap_or(middle) as f64;
+                let waited = now.saturating_sub(t.submitted_ms) as f64 / 1000.0;
+                length - config.aging * waited
+            };
+            queued.sort_by(|a, b| score(a).total_cmp(&score(b)).then(a.id.cmp(&b.id)));
+        }
+    }
+    queued
+}
+
+/// One task as shown by `rtq list`, `rtq status` and the web page.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct View {
+    pub id: u64,
+    pub state: State,
+    pub title: String,
+    pub command: String,
+    pub cwd: String,
+    pub worktree: Option<String>,
+    pub branch: Option<String>,
+    pub needs: Vec<Resource>,
+    pub submitted_ms: u64,
+    pub started_ms: Option<u64>,
+    pub finished_ms: Option<u64>,
+    pub exit_code: Option<i32>,
+    pub note: Option<String>,
+    pub waited_secs: u64,
+    pub run_secs: Option<u64>,
+    pub expected_secs: Option<u64>,
+    pub source: Source,
+    pub late: bool,
+    pub overdue_secs: u64,
+    /// Seconds until a queued task is expected to start.
+    pub starts_in_secs: Option<u64>,
+    /// Set when a task ahead has no estimate or is late, so the real wait is longer.
+    pub starts_in_at_least: bool,
+    pub log: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub generated_ms: u64,
+    pub daemon_running: bool,
+    pub order: Order,
+    /// The external lock is held by something that did not go through rtq.
+    pub external_lock_busy: bool,
+    pub running: Vec<View>,
+    pub waiting: Vec<View>,
+    /// Newest first.
+    pub finished: Vec<View>,
+}
+
+impl Snapshot {
+    pub fn find(&self, id: u64) -> Option<&View> {
+        self.running
+            .iter()
+            .chain(&self.waiting)
+            .chain(&self.finished)
+            .find(|v| v.id == id)
+    }
+}
+
+pub fn view(task: &Task, history: &History, log: String, now: u64) -> View {
+    let (expected_secs, source) = expected(task, history);
+    let run_secs = task.run_secs(now);
+    let overdue_secs = match (run_secs, expected_secs) {
+        (Some(run), Some(exp)) if task.state == State::Running => run.saturating_sub(exp),
+        _ => 0,
+    };
+    let waited_until = task.started_ms.or(task.finished_ms).unwrap_or(now);
+    View {
+        id: task.id,
+        state: task.state,
+        title: task.spec.title(),
+        command: task.spec.command_line(),
+        cwd: task.spec.cwd.clone(),
+        worktree: task.spec.worktree.clone(),
+        branch: task.spec.branch.clone(),
+        needs: task.spec.needs.clone(),
+        submitted_ms: task.submitted_ms,
+        started_ms: task.started_ms,
+        finished_ms: task.finished_ms,
+        exit_code: task.exit_code,
+        note: task.note.clone(),
+        waited_secs: waited_until.saturating_sub(task.submitted_ms) / 1000,
+        run_secs,
+        expected_secs,
+        source,
+        late: overdue_secs > 0,
+        overdue_secs,
+        starts_in_secs: None,
+        starts_in_at_least: false,
+        log,
+    }
+}
+
+pub fn snapshot<'a>(
+    tasks: impl IntoIterator<Item = &'a Task>,
+    history: &History,
+    config: &Config,
+    log_of: impl Fn(u64) -> String,
+    now: u64,
+    finished_limit: usize,
+) -> Snapshot {
+    let (mut running, mut queued, mut finished) = (Vec::new(), Vec::new(), Vec::new());
+    for task in tasks {
+        match task.state {
+            State::Running => running.push(task),
+            State::Queued => queued.push(task),
+            _ => finished.push(task),
+        }
+    }
+    finished.sort_by_key(|t| std::cmp::Reverse((t.finished_ms, t.id)));
+    finished.truncate(finished_limit);
+
+    let make = |t: &Task| view(t, history, log_of(t.id), now);
+    let running: Vec<View> = running.into_iter().map(make).collect();
+
+    let mut ahead = 0;
+    let mut at_least = false;
+    for v in &running {
+        match v.expected_secs {
+            Some(exp) if !v.late => ahead += exp.saturating_sub(v.run_secs.unwrap_or(0)),
+            _ => at_least = true,
+        }
+    }
+    let waiting = order(queued, history, config, now)
+        .into_iter()
+        .map(|t| {
+            let mut v = make(t);
+            v.starts_in_secs = Some(ahead);
+            v.starts_in_at_least = at_least;
+            match v.expected_secs {
+                Some(exp) => ahead += exp,
+                None => at_least = true,
+            }
+            v
+        })
+        .collect();
+
+    Snapshot {
+        generated_ms: now,
+        daemon_running: false,
+        order: config.order,
+        external_lock_busy: false,
+        running,
+        waiting,
+        finished: finished.into_iter().map(make).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Spec;
+
+    fn task(id: u64, estimate: Option<u64>, submitted_secs: u64) -> Task {
+        let mut t = Task::new(
+            id,
+            Spec {
+                estimate_secs: estimate,
+                key: format!("key{id}"),
+                ..Spec::default()
+            },
+        );
+        t.submitted_ms = submitted_secs * 1000;
+        t
+    }
+
+    fn ids(tasks: &[&Task]) -> Vec<u64> {
+        tasks.iter().map(|t| t.id).collect()
+    }
+
+    fn sorted(tasks: &[Task], config: &Config, now_secs: u64) -> Vec<u64> {
+        ids(&order(
+            tasks.iter().collect(),
+            &History::default(),
+            config,
+            now_secs * 1000,
+        ))
+    }
+
+    #[test]
+    fn fifo_keeps_arrival_order() {
+        let config = Config {
+            order: Order::Fifo,
+            ..Config::default()
+        };
+        let tasks = [task(2, Some(1), 0), task(1, Some(900), 0)];
+        assert_eq!(sorted(&tasks, &config, 10), [1, 2]);
+    }
+
+    #[test]
+    fn shortest_first_with_unknown_in_the_middle() {
+        let tasks = [
+            task(1, Some(600), 0),
+            task(2, None, 0),
+            task(3, Some(30), 0),
+            task(4, Some(900), 0),
+        ];
+        // The middle of 30, 600, 900 is 600, so task 2 ties with task 1.
+        assert_eq!(sorted(&tasks, &Config::default(), 0), [3, 1, 2, 4]);
+    }
+
+    #[test]
+    fn a_long_task_that_has_waited_goes_first() {
+        let tasks = [task(1, Some(600), 0), task(2, Some(30), 900)];
+        assert_eq!(sorted(&tasks, &Config::default(), 900), [1, 2]);
+        let no_aging = Config {
+            aging: 0.0,
+            ..Config::default()
+        };
+        assert_eq!(sorted(&tasks, &no_aging, 900), [2, 1]);
+    }
+
+    #[test]
+    fn expected_start_adds_up_and_marks_unknowns() {
+        let mut running = task(1, Some(100), 0);
+        running.state = State::Running;
+        running.started_ms = Some(0);
+        let tasks = [
+            running,
+            task(2, Some(10), 0),
+            task(3, None, 0),
+            task(4, Some(50), 0),
+        ];
+        let config = Config {
+            order: Order::Fifo,
+            ..Config::default()
+        };
+        let snap = snapshot(
+            &tasks,
+            &History::default(),
+            &config,
+            |_| String::new(),
+            40_000,
+            10,
+        );
+        let starts: Vec<_> = snap
+            .waiting
+            .iter()
+            .map(|v| (v.starts_in_secs.unwrap(), v.starts_in_at_least))
+            .collect();
+        assert_eq!(starts, [(60, false), (70, false), (70, true)]);
+        assert!(!snap.running[0].late);
+        let later = snapshot(
+            &tasks,
+            &History::default(),
+            &config,
+            |_| String::new(),
+            130_000,
+            10,
+        );
+        assert!(later.running[0].late);
+        assert_eq!(later.running[0].overdue_secs, 30);
+    }
+}

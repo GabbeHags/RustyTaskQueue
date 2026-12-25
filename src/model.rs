@@ -1,0 +1,171 @@
+//! The data shared by the command line, the background process and the web page.
+
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+/// Milliseconds since the Unix epoch.
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Resource {
+    Cpu,
+    Gpu,
+    Disk,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    /// rtq stopped while the task was running.
+    Interrupted,
+}
+
+impl State {
+    pub fn is_finished(self) -> bool {
+        !matches!(self, State::Queued | State::Running)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            State::Queued => "queued",
+            State::Running => "running",
+            State::Succeeded => "succeeded",
+            State::Failed => "failed",
+            State::Cancelled => "cancelled",
+            State::Interrupted => "interrupted",
+        }
+    }
+}
+
+/// What the submitter asked for.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Spec {
+    /// Program and arguments, or one command line when `shell` is set.
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub shell: bool,
+    pub cwd: String,
+    pub name: Option<String>,
+    #[serde(default)]
+    pub needs: Vec<Resource>,
+    pub estimate_secs: Option<u64>,
+    /// Tasks with the same key share their run time history.
+    pub key: String,
+    pub worktree: Option<String>,
+    pub branch: Option<String>,
+    /// The submitter's environment. Removed from disk when the task finishes.
+    pub env: Option<BTreeMap<String, String>>,
+}
+
+impl Spec {
+    pub fn command_line(&self) -> String {
+        self.command.join(" ")
+    }
+
+    pub fn title(&self) -> String {
+        self.name.clone().unwrap_or_else(|| self.command_line())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Task {
+    pub id: u64,
+    pub spec: Spec,
+    pub state: State,
+    pub submitted_ms: u64,
+    pub started_ms: Option<u64>,
+    pub finished_ms: Option<u64>,
+    pub exit_code: Option<i32>,
+    pub note: Option<String>,
+}
+
+impl Task {
+    pub fn new(id: u64, spec: Spec) -> Task {
+        Task {
+            id,
+            spec,
+            state: State::Queued,
+            submitted_ms: now_ms(),
+            started_ms: None,
+            finished_ms: None,
+            exit_code: None,
+            note: None,
+        }
+    }
+
+    /// Seconds the task has run, or ran.
+    pub fn run_secs(&self, now: u64) -> Option<u64> {
+        let start = self.started_ms?;
+        Some(self.finished_ms.unwrap_or(now).saturating_sub(start) / 1000)
+    }
+}
+
+/// Parses "90", "90s", "5m", "1h30m".
+pub fn parse_duration(text: &str) -> Result<u64, String> {
+    let bad = || format!("'{text}' is not a duration (examples: 45s, 5m, 1h30m)");
+    let text = text.trim();
+    if let Ok(secs) = text.parse::<u64>() {
+        return Ok(secs);
+    }
+    let mut total: u64 = 0;
+    let mut digits = String::new();
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            continue;
+        }
+        let unit = match c {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            _ => return Err(bad()),
+        };
+        let n: u64 = digits.parse().map_err(|_| bad())?;
+        total = n
+            .checked_mul(unit)
+            .and_then(|v| total.checked_add(v))
+            .ok_or_else(bad)?;
+        digits.clear();
+    }
+    if !digits.is_empty() || text.is_empty() {
+        return Err(bad());
+    }
+    Ok(total)
+}
+
+pub fn format_secs(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, secs % 3600 / 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("90"), Ok(90));
+        assert_eq!(parse_duration("5m"), Ok(300));
+        assert_eq!(parse_duration("1h30m"), Ok(5400));
+        for bad in ["", "5x", "m", "1h30"] {
+            assert!(parse_duration(bad).is_err(), "{bad}");
+        }
+    }
+}

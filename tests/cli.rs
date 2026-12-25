@@ -1,0 +1,195 @@
+//! Runs the real program, each test with its own queue folder and no tray icon.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+struct Rtq {
+    home: PathBuf,
+}
+
+impl Rtq {
+    fn new(test: &str) -> Rtq {
+        let home = std::env::temp_dir().join(format!("rtq-test-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        // Any free port, and a fixed order unless a test changes it.
+        std::fs::write(home.join("config.toml"), "web_port = 0\norder = \"fifo\"\n").unwrap();
+        Rtq { home }
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        // Reads the output to its end, so this would hang if the background
+        // process kept the pipes of the command that started it.
+        Command::new(env!("CARGO_BIN_EXE_rtq"))
+            .args(args)
+            .current_dir(&self.home)
+            .env("RTQ_HOME", &self.home)
+            .env("RTQ_NO_TRAY", "1")
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(
+            out.status.success(),
+            "rtq {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn state(&self, id: &str) -> String {
+        let json: serde_json::Value =
+            serde_json::from_str(&self.ok(&["status", id, "--json"])).unwrap();
+        json["state"].as_str().unwrap().to_string()
+    }
+
+    fn until(&self, id: &str, state: &str) {
+        let started = Instant::now();
+        while self.state(id) != state {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "task {id} never became {state}; it is {}",
+                self.state(id)
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+impl Drop for Rtq {
+    fn drop(&mut self) {
+        self.run(&["stop"]);
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+fn sleep_command(secs: u32) -> String {
+    if cfg!(windows) {
+        format!("ping -n {} 127.0.0.1 >nul", secs + 1)
+    } else {
+        format!("sleep {secs}")
+    }
+}
+
+#[test]
+fn run_passes_output_and_exit_code_through() {
+    let rtq = Rtq::new("run");
+    let out = rtq.run(&["run", "--shell", "echo hello from the task && exit 3"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("hello from the task"));
+    assert_eq!(rtq.state("1"), "failed");
+}
+
+#[test]
+fn program_arguments_reach_the_program() {
+    let rtq = Rtq::new("args");
+    let program = env!("CARGO_BIN_EXE_rtq");
+    let out = rtq.ok(&["run", "--", program, "--version"]);
+    assert!(out.starts_with("rtq "), "{out}");
+}
+
+#[test]
+fn a_program_that_does_not_exist_fails_with_a_reason() {
+    let rtq = Rtq::new("missing");
+    let out = rtq.run(&["run", "--", "no-such-program-rtq"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot find the program"));
+}
+
+#[test]
+fn tasks_take_turns_and_can_be_cancelled() {
+    let rtq = Rtq::new("turns");
+    let first = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
+    let second = rtq.ok(&["submit", "--shell", "echo second"]);
+    let third = rtq.ok(&["submit", "--shell", "echo third"]);
+    rtq.until(&first, "running");
+    assert_eq!(rtq.state(&second), "queued");
+
+    let timed_out = rtq.run(&["wait", &second, "--timeout", "1s"]);
+    assert_eq!(timed_out.status.code(), Some(124));
+
+    rtq.ok(&["cancel", &third]);
+    assert_eq!(rtq.state(&third), "cancelled");
+    rtq.ok(&["cancel", &first]);
+    rtq.until(&first, "cancelled");
+    rtq.ok(&["wait", &second]);
+    assert_eq!(rtq.run(&["wait", &third]).status.code(), Some(125));
+    assert_eq!(rtq.run(&["status", "99"]).status.code(), Some(127));
+}
+
+#[test]
+fn cancel_ends_the_processes_a_task_started() {
+    let rtq = Rtq::new("tree");
+    let marker = rtq.home.join("marker");
+    // A shell inside the shell, which would write a file if left alive.
+    let inner = if cfg!(windows) {
+        format!("cmd /d /c \"{} && echo x> marker\"", sleep_command(4))
+    } else {
+        format!("sh -c '{} && touch marker'", sleep_command(4))
+    };
+    let id = rtq.ok(&["submit", "--shell", &inner]);
+    rtq.until(&id, "running");
+    std::thread::sleep(Duration::from_secs(1));
+    rtq.ok(&["cancel", &id]);
+    rtq.until(&id, "cancelled");
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(!marker.exists());
+}
+
+#[test]
+fn history_gives_the_next_estimate_and_survives_a_restart() {
+    let rtq = Rtq::new("history");
+    let command = sleep_command(1);
+    rtq.ok(&["run", "--shell", &command]);
+    rtq.ok(&["stop"]);
+    assert!(rtq.ok(&["list"]).contains("rtq is not running"));
+
+    rtq.ok(&["run", "--shell", &command]);
+    let json: serde_json::Value =
+        serde_json::from_str(&rtq.ok(&["status", "2", "--json"])).unwrap();
+    assert_eq!(json["source"], "history");
+    assert!(json["expected_secs"].as_u64().unwrap() >= 1);
+    // The environment is not kept once a task is done.
+    let saved = std::fs::read_to_string(rtq.home.join("tasks/2/task.json")).unwrap();
+    assert!(saved.contains("\"env\": null"), "{saved}");
+}
+
+#[test]
+fn the_web_page_answers_local_names_only() {
+    let rtq = Rtq::new("web");
+    let url = rtq.ok(&["web", "--print"]);
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let get = |host: &str| {
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "GET /api/queue HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let good = get(address);
+    assert!(good.starts_with("HTTP/1.1 200"), "{good}");
+    assert!(good.contains("\"waiting\""));
+    assert!(get("attacker.example").starts_with("HTTP/1.1 403"));
+}
+
+#[test]
+fn cancelling_while_stopped_does_not_start_the_queue() {
+    let rtq = Rtq::new("offline");
+    let first = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
+    let second = rtq.ok(&["submit", "--shell", "echo second"]);
+    rtq.until(&first, "running");
+    rtq.ok(&["stop"]);
+    assert_eq!(rtq.state(&first), "interrupted");
+    rtq.ok(&["cancel", &second]);
+    assert_eq!(rtq.state(&second), "cancelled");
+    assert!(rtq.ok(&["list"]).contains("rtq is not running"));
+}
