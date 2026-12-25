@@ -2,7 +2,7 @@
 //! task logs and changes the settings; it cannot add, stop or reorder tasks.
 
 use std::fs::File;
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
@@ -81,13 +81,29 @@ fn json(value: &impl serde::Serialize) -> ResponseBox {
     }
 }
 
-/// The whole output of a task, read from disk as it is sent.
-fn log(daemon: &Daemon, id: &str) -> ResponseBox {
+/// One task with everything the page shows about it.
+fn task(daemon: &Daemon, id: &str) -> ResponseBox {
     let Ok(id) = id.parse::<u64>() else {
         return text(404, "not found");
     };
-    let opened =
-        File::open(daemon.store.log_path(id)).and_then(|file| Ok((file.metadata()?.len(), file)));
+    match daemon.snapshot(Some(id), 0).find(id) {
+        Some(view) => json(view),
+        None => text(404, format!("There is no task {id}.")),
+    }
+}
+
+/// The output of a task, read from disk as it is sent. `12?from=300` leaves out
+/// the first 300 bytes, so a growing log need not be sent again.
+fn log(daemon: &Daemon, path: &str) -> ResponseBox {
+    let (id, from) = path.split_once("?from=").unwrap_or((path, "0"));
+    let (Ok(id), Ok(from)) = (id.parse::<u64>(), from.parse::<u64>()) else {
+        return text(404, "not found");
+    };
+    let opened = File::open(daemon.store.log_path(id)).and_then(|mut file| {
+        let length = file.metadata()?.len().saturating_sub(from);
+        file.seek(SeekFrom::Start(from))?;
+        Ok((length, file))
+    });
     let Ok((length, file)) = opened else {
         return text(404, format!("Task {id} has no output."));
     };
@@ -122,6 +138,9 @@ fn answer(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> Respon
         (Method::Get, "/") => reply(200, "text/html; charset=utf-8", PAGE),
         (Method::Get, "/api/queue") => json(&daemon.snapshot(None, 30)),
         (Method::Get, "/api/finished") => json(&daemon.snapshot(None, usize::MAX).finished),
+        (Method::Get, url) if url.starts_with("/api/task/") => {
+            task(daemon, &url["/api/task/".len()..])
+        }
         (Method::Get, url) if url.starts_with("/log/") => log(daemon, &url["/log/".len()..]),
         (Method::Get, "/api/settings") => settings(daemon),
         (Method::Post, "/api/settings") => change(daemon, hosts, request),

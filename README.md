@@ -109,7 +109,8 @@ the tray: double-click it to open the queue page, or use the menu to exit. Exiti
 stops the running task; waiting tasks run the next time `rtq` starts.
 
 The page is at <http://127.0.0.1:7878/>. It shows the queue, every finished task
-with its full output, and lets you change every setting below; it cannot add, stop or reorder tasks. It is not reachable
+with its full output, and lets you change every setting below (on its own tab). Click a
+task to see its details and log; it cannot add, stop or reorder tasks. It is not reachable
 from other computers, and other websites cannot send it changes.
 
 ## Settings

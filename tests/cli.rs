@@ -242,6 +242,13 @@ fn the_web_page_keeps_every_finished_task_and_its_log() {
     assert!(log.contains("nosniff"), "{log}");
     assert!(log.contains("output-of-1"), "{log}");
     assert!(get("/log/99").starts_with("HTTP/1.1 404"));
+    let task = get("/api/task/1");
+    assert!(task.contains("\"state\":\"succeeded\""), "{task}");
+    assert!(get("/api/task/99").starts_with("HTTP/1.1 404"));
+    // Past the first bytes, and past the end.
+    assert!(!get("/log/1?from=7").contains("output-of-1"));
+    assert!(get("/log/1?from=7").contains("of-1"));
+    assert!(get("/log/1?from=999999").starts_with("HTTP/1.1 200"));
     assert!(get("/log/../daemon.json").starts_with("HTTP/1.1 404"));
 }
 

@@ -21,6 +21,13 @@
   .badge { color: var(--late); font-weight: 600; }
   progress { width: 100%; height: .4rem; margin-top: .4rem; }
   .warn { color: var(--late); }
+  .card { cursor: pointer; }
+  .card:hover { border-top-color: var(--muted); border-bottom-color: var(--muted); border-right-color: var(--muted); }
+  a.title { color: inherit; text-decoration: none; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: .2rem 1rem; }
+  dt { color: var(--muted); }
+  dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+  pre { border: 1px solid var(--line); border-radius: 6px; padding: .6rem .8rem; max-height: 65vh; overflow: auto; font-size: .82rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   nav { display: flex; gap: 1.2rem; border-bottom: 1px solid var(--line); margin-top: 1rem; }
   nav a { color: var(--muted); text-decoration: none; padding: .35rem 0; border-bottom: 2px solid transparent; }
   nav a[aria-current] { color: inherit; border-bottom-color: currentColor; font-weight: 600; }
@@ -39,6 +46,14 @@
 <h2>Running</h2><div id="running"></div>
 <h2>Waiting</h2><div id="waiting"></div>
 <h2>Finished</h2><div id="finished"></div><button id="more" type="button" hidden></button>
+</main>
+<main id="page-task" hidden>
+<p><a href="#queue">← Back to the queue</a></p>
+<div id="task-head"></div>
+<dl id="task-facts"></dl>
+<h2>Log</h2>
+<p><a id="task-log-link" target="_blank">Open the log on its own</a> <span class="meta" id="task-log-note"></span></p>
+<pre id="task-log"></pre>
 </main>
 <main id="page-settings" hidden><div id="setting-list"></div></main>
 <script>
@@ -65,7 +80,13 @@ function estimate(t) {
 function card(t, position) {
   const c = el('div', 'card ' + t.state + (t.late ? ' late' : ''));
   const top = el('div', 'top');
-  top.append(el('span', 'title', (position ? position + '. ' : '') + '#' + t.id + '  ' + t.title));
+  const title = el('a', 'title', (position ? position + '. ' : '') + '#' + t.id + '  ' + t.title);
+  title.href = '#task/' + t.id;
+  top.append(title);
+  // The whole card opens the task, except where it has a link of its own.
+  c.addEventListener('click', event => {
+    if (!event.target.closest('a') && !String(getSelection())) location.hash = '#task/' + t.id;
+  });
   const time = el('span', 'time');
   if (t.state === 'running') {
     time.textContent = span(t.run_secs) + ' of ' + estimate(t);
@@ -197,20 +218,95 @@ async function loadSettings() {
 }
 loadSettings();
 
-// The tab is part of the address, so a reload or a bookmark keeps it.
-function showTab() {
-  const open = location.hash === '#settings' ? 'settings' : 'queue';
-  for (const name of ['queue', 'settings']) {
-    $('page-' + name).hidden = name !== open;
-    $('tab-' + name).toggleAttribute('aria-current', name === open);
+// One task: its facts, and its log, which is added to while the task runs.
+let openTask = null;
+
+function facts(t) {
+  const when = ms => ms === null ? null : new Date(ms).toLocaleString();
+  return [
+    ['State', t.state + (t.late ? ', late by ' + span(t.overdue_secs) : '')],
+    ['Exit code', t.exit_code],
+    ['Note', t.note],
+    ['Command', t.command],
+    ['Folder', t.cwd],
+    ['Worktree', t.worktree],
+    ['Branch', t.branch],
+    ['Needs', t.needs.join(', ')],
+    ['Added', when(t.submitted_ms)],
+    ['Started', when(t.started_ms)],
+    ['Finished', when(t.finished_ms)],
+    ['Waited', span(t.waited_secs)],
+    ['Ran', t.run_secs === null ? null : span(t.run_secs)],
+    ['Expected', estimate(t)],
+    ['Log file', t.started_ms === null ? null : t.log],
+  ].filter(([, value]) => value !== null && value !== '');
+}
+
+async function refreshTask() {
+  const view = openTask;
+  if (view === null || view.done || view.busy) return;
+  view.busy = true;
+  try {
+    const answer = await fetch('/api/task/' + view.id, { cache: 'no-store' });
+    if (view !== openTask) return;
+    if (!answer.ok) {
+      $('task-head').replaceChildren(el('div', 'warn', await answer.text()));
+      return;
+    }
+    const t = await answer.json();
+    // The state is read before the log, so a finished task's log is complete.
+    const log = t.started_ms === null ? null : await fetch('/log/' + view.id + '?from=' + view.read, { cache: 'no-store' });
+    const bytes = log?.ok ? await log.arrayBuffer() : new ArrayBuffer(0);
+    if (view !== openTask) return;
+    $('task-head').replaceChildren(el('h2', '', 'Task #' + t.id), el('div', 'title', t.title));
+    $('task-facts').replaceChildren(...facts(t).flatMap(([name, value]) => [el('dt', '', name), el('dd', '', value)]));
+    const box = $('task-log');
+    const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 4;
+    view.read += bytes.byteLength;
+    box.hidden = view.read === 0;
+    box.append(view.decoder.decode(bytes, { stream: true }));
+    if (atEnd && t.state === 'running') box.scrollTop = box.scrollHeight;
+    view.done = t.state !== 'queued' && t.state !== 'running';
+    $('task-log-link').hidden = view.read === 0;
+    $('task-log-note').textContent = view.read ? '' : t.state === 'queued' ? 'The task has not started.' : 'No output.';
+  } catch {
+    // The status line already says that rtq does not answer.
+  } finally {
+    view.busy = false;
   }
+}
+
+function show(id) {
+  if (openTask?.id === id) return;
+  openTask = id === null ? null : { id, read: 0, done: false, busy: false, decoder: new TextDecoder() };
+  for (const part of ['task-head', 'task-facts', 'task-log', 'task-log-note']) $(part).replaceChildren();
+  $('task-log').hidden = $('task-log-link').hidden = true;
+  if (id !== null) {
+    $('task-log-link').href = '/log/' + id;
+    refreshTask();
+    scrollTo(0, 0);
+  }
+}
+
+// The view is part of the address, so reload, back and bookmarks work.
+function showTab() {
+  const task = location.hash.match(/^#task\/(\d+)$/);
+  const open = task ? 'task' : location.hash === '#settings' ? 'settings' : 'queue';
+  for (const name of ['queue', 'task', 'settings']) $('page-' + name).hidden = name !== open;
+  for (const name of ['queue', 'settings']) {
+    $('tab-' + name).toggleAttribute('aria-current', name === (task ? 'queue' : open));
+  }
+  show(task ? Number(task[1]) : null);
 }
 window.addEventListener('hashchange', showTab);
 showTab();
 
 // A hidden tab does not poll, so it costs a running benchmark nothing.
 async function loop() {
-  if (!document.hidden) await refresh();
+  if (!document.hidden) {
+    await refresh();
+    await refreshTask();
+  }
   setTimeout(loop, 2000);
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
