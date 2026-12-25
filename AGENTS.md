@@ -16,21 +16,30 @@ also:
 
 ## Layout
 
-| File | What is in it |
+The project is a Cargo workspace. The front ends use `rtq-core` and not each
+other, and the core knows nothing about them. `rtq-cli` puts them together into
+the one program, `rtq`.
+
+| Crate in `crates/` | What is in it |
 | --- | --- |
-| `src/main.rs` | Command line |
-| `src/client.rs` | What the commands do: submit, wait, cancel |
-| `src/daemon.rs` | The background process and the scheduler |
-| `src/sched.rs` | Which task goes next, and the queue as shown. No side effects |
-| `src/store.rs` | Files under `~/.rtq`, settings and run time history |
-| `crates/rtq-sys` | The system calls, behind a safe interface. The only unsafe code |
-| `src/ipc.rs` | Messages between the command line and the background process |
-| `src/web.rs`, `src/web/index.html` | The web page |
-| `src/tray.rs` | The tray icon |
-| `tests/cli.rs` | Tests that run the real program |
+| `rtq-core` | The queue: everything below |
+| `rtq-cli` | The `rtq` command: arguments, what is printed, and the tests that run the real program (`tests/cli.rs`) |
+| `rtq-web` | The web page and its server |
+| `rtq-tray` | The tray icon |
+| `rtq-sys` | The system calls, behind a safe interface. The only unsafe code |
+
+| File in `rtq-core/src` | What is in it |
+| --- | --- |
+| `client.rs` | What a front end can ask for: submit, cancel, stop, the queue |
+| `daemon.rs` | The background process and the scheduler |
+| `sched.rs` | Which task goes next, and the queue as shown. No side effects |
+| `store.rs` | Files under `~/.rtq`, settings and run time history |
+| `ipc.rs` | Messages to and from the background process |
 
 ## Rules the design depends on
 
+- Only one background process runs per queue. Starting another by hand opens the
+  running one's page; the starts that other commands make stay silent.
 - Nothing stops, merges or replaces a task by itself. A late task is only marked.
 - A task keeps running when whoever submitted it goes away.
 - The web page shows tasks and changes settings. It cannot add, stop or reorder

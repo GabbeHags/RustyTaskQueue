@@ -1,10 +1,10 @@
 [package]
 name = "rtq-sys"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 description = "The system calls of rtq behind a safe interface"
-license = "GPL-3.0-only"
-repository = "https://github.com/GabbeHags/RustyTaskQueue"
+license.workspace = true
+repository.workspace = true
 publish = false
 
 [target."cfg(windows)".dependencies]

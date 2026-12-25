@@ -30,6 +30,7 @@ impl Rtq {
             .current_dir(&self.home)
             .env("RTQ_HOME", &self.home)
             .env("RTQ_NO_TRAY", "1")
+            .env("RTQ_NO_BROWSER", "1")
             .output()
             .unwrap()
     }
@@ -265,4 +266,23 @@ fn cancelling_while_stopped_does_not_start_the_queue() {
     rtq.ok(&["cancel", &second]);
     assert_eq!(rtq.state(&second), "cancelled");
     assert!(rtq.ok(&["list"]).contains("rtq is not running"));
+}
+
+#[test]
+fn only_one_instance_runs_and_starting_again_shows_it() {
+    let rtq = Rtq::new("one-instance");
+    let first = rtq.ok(&["start"]);
+    let url = first.rsplit(' ').next().unwrap().to_string();
+
+    // Starting again in any way shows the same page and ends.
+    for args in [&["start"][..], &[], &["daemon"]] {
+        let again = rtq.ok(args);
+        assert!(
+            again.contains("already running") && again.ends_with(&url),
+            "rtq {args:?}: {again}"
+        );
+    }
+
+    // The quiet start that other commands use says nothing.
+    assert_eq!(rtq.ok(&["daemon", "--background"]), "");
 }

@@ -901,18 +901,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "rtq"
+name = "rtq-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "rtq-core",
+ "rtq-tray",
+ "rtq-web",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "rtq-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
  "getrandom",
  "rtq-sys",
  "serde",
  "serde_json",
- "tiny_http",
  "toml",
- "tray-icon",
  "which",
 ]
 
@@ -922,6 +932,26 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "rtq-tray"
+version = "0.1.0"
+dependencies = [
+ "rtq-core",
+ "rtq-sys",
+ "tray-icon",
+]
+
+[[package]]
+name = "rtq-web"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rtq-core",
+ "serde",
+ "serde_json",
+ "tiny_http",
 ]
 
 [[package]]

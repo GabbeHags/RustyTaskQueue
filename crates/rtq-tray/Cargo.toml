@@ -1,0 +1,19 @@
+[package]
+name = "rtq-tray"
+description = "The tray icon of rtq"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[target."cfg(windows)".dependencies]
+rtq-core.workspace = true
+rtq-sys.workspace = true
+tray-icon = "0.29.0"
+
+[target."cfg(not(windows))".dependencies]
+rtq-core.workspace = true
+
+[lints]
+workspace = true

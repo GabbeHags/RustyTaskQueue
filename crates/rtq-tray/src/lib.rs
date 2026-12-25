@@ -1,26 +1,17 @@
 //! The tray icon: shows that rtq is alive, opens the page, and exits rtq.
 
 #[cfg(windows)]
-pub use windows::{open_url, run};
+pub use windows::run;
 
 #[cfg(not(windows))]
-pub use other::{open_url, run};
+pub use other::run;
 
 #[cfg(windows)]
 mod windows {
-    use std::process::Command;
-
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
 
-    use crate::daemon::Daemon;
-
-    pub fn open_url(url: &str) -> std::io::Result<()> {
-        Command::new("rundll32.exe")
-            .args(["url.dll,FileProtocolHandler", url])
-            .spawn()
-            .map(drop)
-    }
+    use rtq_core::daemon::Daemon;
 
     /// A ring of three arcs' worth of colour, drawn here so there is no image file.
     fn icon(busy: bool) -> Option<Icon> {
@@ -86,7 +77,7 @@ mod windows {
         rtq_sys::run_message_loop(1000, || {
             while let Ok(event) = MenuEvent::receiver().try_recv() {
                 if event.id == *open.id() {
-                    let _ = open_url(&url);
+                    let _ = rtq_core::client::open_url(&url);
                 } else if event.id == *exit.id() {
                     // Takes the icon away before the process ends.
                     tray = None;
@@ -99,7 +90,7 @@ mod windows {
                     ..
                 } = event
                 {
-                    let _ = open_url(&url);
+                    let _ = rtq_core::client::open_url(&url);
                 }
             }
             let Some(tray) = &tray else {
@@ -126,18 +117,7 @@ mod windows {
 
 #[cfg(not(windows))]
 mod other {
-    use std::process::Command;
-
-    use crate::daemon::Daemon;
-
-    pub fn open_url(url: &str) -> std::io::Result<()> {
-        let opener = if cfg!(target_os = "macos") {
-            "open"
-        } else {
-            "xdg-open"
-        };
-        Command::new(opener).arg(url).spawn().map(drop)
-    }
+    use rtq_core::daemon::Daemon;
 
     /// There is no tray icon outside Windows yet; `rtq stop` ends rtq.
     pub fn run(_daemon: &Daemon, _web_port: u16) {}

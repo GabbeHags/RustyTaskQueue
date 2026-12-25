@@ -14,7 +14,6 @@ use crate::ipc::{self, Request, Response};
 use crate::model::{Spec, State, Task, now_ms};
 use crate::sched::{self, Snapshot};
 use crate::store::{DaemonInfo, History, Store, write_replace};
-use crate::{tray, web};
 use rtq_sys::{ExternalGuard, ExternalLock, ProcessTree};
 
 struct Running {
@@ -367,11 +366,20 @@ fn serve(daemon: Arc<Daemon>, listener: TcpListener, token: String) {
     }
 }
 
-/// Runs until stopped. Returns at once if another instance holds the lock.
-pub fn run(store: Store) -> Result<()> {
+/// Runs until stopped. Only one instance per queue runs at a time: returns
+/// `false` at once if another holds the lock.
+///
+/// `start_web` starts the web page on the wanted port and returns the port it
+/// got. `main_thread` gets the main thread, which a tray icon needs; when it
+/// returns, the queue carries on without it.
+pub fn run(
+    store: Store,
+    start_web: impl FnOnce(Arc<Daemon>, u16) -> Result<u16>,
+    main_thread: impl FnOnce(&Daemon, u16),
+) -> Result<bool> {
     let lock = File::create(store.daemon_lock())?;
     if lock.try_lock().is_err() {
-        return Ok(());
+        return Ok(false);
     }
     let config = store.config()?;
 
@@ -400,7 +408,7 @@ pub fn run(store: Store) -> Result<()> {
     });
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    let web_port = web::start(daemon.clone(), config.web_port)?;
+    let web_port = start_web(daemon.clone(), config.web_port)?;
     let mut secret = [0u8; 24];
     getrandom::fill(&mut secret).context("cannot make a token")?;
     let info = DaemonInfo {
@@ -417,10 +425,7 @@ pub fn run(store: Store) -> Result<()> {
     let scheduler = daemon.clone();
     let handle = std::thread::spawn(move || scheduler.schedule());
 
-    // The tray needs the main thread; it only returns where there is no tray.
-    if std::env::var_os("RTQ_NO_TRAY").is_none() {
-        tray::run(&daemon, web_port);
-    }
+    main_thread(&daemon, web_port);
     let _ = handle.join();
-    Ok(())
+    Ok(true)
 }

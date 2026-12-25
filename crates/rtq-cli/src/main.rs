@@ -2,30 +2,44 @@
 
 #![forbid(unsafe_code)]
 
-mod client;
-mod daemon;
-mod ipc;
-mod model;
-mod project;
-mod sched;
-mod store;
-mod tray;
-mod web;
+mod report;
 
 use std::path::PathBuf;
 
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use rtq_core::client::{self, SubmitOptions};
+use rtq_core::daemon;
+use rtq_core::model::{Resource, State, parse_duration};
+use rtq_core::store::Store;
 
-use client::{SubmitOptions, WaitOptions, exit};
-use model::{Resource, State, parse_duration};
-use store::Store;
+use report::{WaitOptions, exit};
 
+#[derive(Clone, Copy, ValueEnum)]
+enum Need {
+    Cpu,
+    Gpu,
+    Disk,
+}
+
+impl From<Need> for Resource {
+    fn from(need: Need) -> Resource {
+        match need {
+            Need::Cpu => Resource::Cpu,
+            Need::Gpu => Resource::Gpu,
+            Need::Disk => Resource::Disk,
+        }
+    }
+}
 #[derive(Parser)]
-#[command(version, about = "Queue heavy tasks so they run one at a time")]
+#[command(
+    name = "rtq",
+    version,
+    about = "Queue heavy tasks so they run one at a time"
+)]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Args)]
@@ -38,7 +52,7 @@ struct TaskArgs {
     estimate: Option<u64>,
     /// What the task is heavy on
     #[arg(long, value_delimiter = ',')]
-    needs: Vec<Resource>,
+    needs: Vec<Need>,
     /// Folder to run in (default: the current one)
     #[arg(long)]
     cwd: Option<PathBuf>,
@@ -119,7 +133,7 @@ enum Commands {
         #[arg(long)]
         print: bool,
     },
-    /// Start the background process (submitting a task also does)
+    /// Start rtq, or open the page of the one already running (the default)
     Start,
     /// Stop the background process and the running task
     Stop,
@@ -129,7 +143,11 @@ enum Commands {
         action: Option<ConfigAction>,
     },
     #[command(hide = true)]
-    Daemon,
+    Daemon {
+        /// Started by another command: say and open nothing
+        #[arg(long)]
+        background: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -144,7 +162,7 @@ fn options(task: TaskArgs) -> SubmitOptions {
         shell: task.shell,
         cwd: task.cwd,
         name: task.name,
-        needs: task.needs,
+        needs: task.needs.into_iter().map(Resource::from).collect(),
         estimate_secs: task.estimate,
         key: task.key,
     }
@@ -158,6 +176,16 @@ fn wait_options(wait: WaitArgs) -> WaitOptions {
     }
 }
 
+/// Opens the page of the rtq that is already running.
+fn show_running(store: &Store) -> Result<i32> {
+    let url = client::web_url(store)?;
+    println!("rtq is already running; the queue page is {url}");
+    if std::env::var_os("RTQ_NO_BROWSER").is_none() {
+        client::open_url(&url)?;
+    }
+    Ok(0)
+}
+
 fn execute(command: Commands) -> Result<i32> {
     let store = Store::open()?;
     match command {
@@ -168,9 +196,9 @@ fn execute(command: Commands) -> Result<i32> {
             let id = client::submit(&store, options(task))?;
             // Said first, so the id is known even if the wait is cut off.
             eprintln!("rtq: added task {id} (`rtq wait {id}` resumes the wait)");
-            return client::wait(&store, id, wait_options(wait));
+            return report::wait(&store, id, wait_options(wait));
         }
-        Commands::Wait { id, wait } => return client::wait(&store, id, wait_options(wait)),
+        Commands::Wait { id, wait } => return report::wait(&store, id, wait_options(wait)),
         Commands::Status { id, json } => {
             let snapshot = client::snapshot(&store, Some(id), 0)?;
             let Some(view) = snapshot.find(id) else {
@@ -182,7 +210,7 @@ fn execute(command: Commands) -> Result<i32> {
             } else {
                 println!(
                     "task {id} {}",
-                    client::describe(view, client::position(&snapshot, id))
+                    report::describe(view, client::position(&snapshot, id))
                 );
                 println!("title:   {}", view.title);
                 println!("command: {}", view.command);
@@ -213,7 +241,7 @@ fn execute(command: Commands) -> Result<i32> {
                 println!(
                     "#{:<4} {}  [{}]",
                     view.id,
-                    client::describe(view, place),
+                    report::describe(view, place),
                     view.title
                 );
             }
@@ -225,7 +253,7 @@ fn execute(command: Commands) -> Result<i32> {
                 println!(
                     "#{:<4} {}  [{}]",
                     view.id,
-                    client::describe(view, None),
+                    report::describe(view, None),
                     view.title
                 );
             }
@@ -237,7 +265,7 @@ fn execute(command: Commands) -> Result<i32> {
                 return Ok(exit::NO_SUCH_TASK);
             }
             match tail {
-                Some(lines) => println!("{}", client::tail(&path.display().to_string(), lines)),
+                Some(lines) => println!("{}", report::tail(&path.display().to_string(), lines)),
                 None => {
                     if let Ok(mut file) = std::fs::File::open(&path) {
                         std::io::copy(&mut file, &mut std::io::stdout().lock())?;
@@ -254,10 +282,13 @@ fn execute(command: Commands) -> Result<i32> {
             let url = client::web_url(&store)?;
             println!("{url}");
             if !print {
-                tray::open_url(&url)?;
+                client::open_url(&url)?;
             }
         }
         Commands::Start => {
+            if client::is_running(&store) {
+                return show_running(&store);
+            }
             client::ensure_daemon(&store)?;
             println!(
                 "rtq is running; the queue page is {}",
@@ -292,13 +323,23 @@ fn execute(command: Commands) -> Result<i32> {
                 println!("{} = {value}", setting.key);
             }
         }
-        Commands::Daemon => daemon::run(store)?,
+        Commands::Daemon { background } => {
+            let started = daemon::run(store.clone(), rtq_web::start, |daemon, web_port| {
+                if std::env::var_os("RTQ_NO_TRAY").is_none() {
+                    rtq_tray::run(daemon, web_port);
+                }
+            })?;
+            // Only one runs at a time: a second one shows the first and ends.
+            if !started && !background {
+                return show_running(&store);
+            }
+        }
     }
     Ok(0)
 }
 
 fn main() {
-    let code = execute(Cli::parse().command).unwrap_or_else(|e| {
+    let code = execute(Cli::parse().command.unwrap_or(Commands::Start)).unwrap_or_else(|e| {
         eprintln!("rtq: {e:#}");
         exit::RTQ
     });

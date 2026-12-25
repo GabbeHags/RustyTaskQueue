@@ -1,0 +1,18 @@
+[package]
+name = "rtq-web"
+description = "The web page of rtq"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+rtq-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tiny_http = "0.12.0"
+
+[lints]
+workspace = true
