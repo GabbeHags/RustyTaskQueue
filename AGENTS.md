@@ -17,13 +17,14 @@ also:
 ## Layout
 
 The project is a Cargo workspace. The front ends use `rtq-core` and not each
-other, and the core knows nothing about them. `rtq-cli` puts them together into
-the one program, `rtq`.
+other, and the core knows nothing about them. `rtq-cli` puts them together, and
+the package at the root builds that into the one program, `rtq`. The tests that
+run the real program are in `tests/cli.rs`.
 
 | Crate in `crates/` | What is in it |
 | --- | --- |
 | `rtq-core` | The queue: everything below |
-| `rtq-cli` | The `rtq` command: arguments, what is printed, and the tests that run the real program (`tests/cli.rs`) |
+| `rtq-cli` | The command line: arguments and what is printed |
 | `rtq-web` | The web page and its server |
 | `rtq-tray` | The tray icon |
 | `rtq-sys` | The system calls, behind a safe interface. The only unsafe code |

@@ -11,7 +11,7 @@ Linux and macOS too, but that is untested, and the tray icon is Windows only.
 ## Install
 
 ```powershell
-cargo install --path crates/rtq-cli
+cargo install --path .
 ```
 
 Run `rtq stop` before installing a new version, because a running `rtq` keeps its
