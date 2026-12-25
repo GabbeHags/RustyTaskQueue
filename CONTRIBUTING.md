@@ -43,7 +43,7 @@ depends on.
    the repository.
 2. Keep the branch to one thing.
 3. Add a test for each fix or feature. Unit tests sit next to the code; tests
-   that run the real program are in `crates/rtq-cli/tests/cli.rs`.
+   that run the real program are in `tests/cli.rs`.
 4. Keep each part in its crate (see `AGENTS.md`), and keep the README and
    `AGENTS.md` true.
 5. Write comments that say why, not what.
@@ -79,7 +79,7 @@ temporary folder, set a different `web_port` there, and set `RTQ_NO_TRAY=1`
 unless you are testing the tray icon. Run `rtq stop` in that folder when you are
 done.
 
-A running `rtq` locks its program file. Before `cargo install --path crates/rtq-cli`, check
+A running `rtq` locks its program file. Before `cargo install --path .`, check
 with `rtq list` that no task is running, then run `rtq stop`, which would
 otherwise end that task.
 

@@ -901,6 +901,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rtq"
+version = "0.1.0"
+dependencies = [
+ "rtq-cli",
+ "serde_json",
+]
+
+[[package]]
 name = "rtq-cli"
 version = "0.1.0"
 dependencies = [

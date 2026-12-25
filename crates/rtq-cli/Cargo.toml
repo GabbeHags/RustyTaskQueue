@@ -1,15 +1,11 @@
 [package]
 name = "rtq-cli"
-description = "The rtq command"
+description = "The command line of rtq"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-
-[[bin]]
-name = "rtq"
-path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true

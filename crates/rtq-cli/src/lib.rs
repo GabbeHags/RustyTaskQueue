@@ -1,6 +1,4 @@
-//! `rtq`: heavy tasks take turns.
-
-#![forbid(unsafe_code)]
+//! The command line: its arguments and what it prints.
 
 mod report;
 
@@ -371,10 +369,10 @@ fn execute(command: Commands) -> Result<i32> {
     Ok(0)
 }
 
-fn main() {
-    let code = execute(Cli::parse().command).unwrap_or_else(|e| {
+/// Runs the command given on the command line and returns the exit code.
+pub fn run() -> i32 {
+    execute(Cli::parse().command).unwrap_or_else(|e| {
         eprintln!("rtq: {e:#}");
         exit::RTQ
-    });
-    std::process::exit(code);
+    })
 }
