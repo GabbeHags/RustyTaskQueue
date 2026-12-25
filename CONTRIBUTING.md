@@ -75,7 +75,7 @@ cargo test
 ```
 
 To try a change by hand, never use the queue you work with. Point `RTQ_HOME` at a
-temporary folder, set a different `web_port` there, and set `RTQ_NO_BROWSER=1` and `RTQ_NO_TRAY=1`
+temporary folder, set a different `web_port` there, and set `RTQ_NO_TRAY=1`
 unless you are testing the tray icon. Run `rtq stop` in that folder when you are
 done.
 
