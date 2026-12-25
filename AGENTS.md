@@ -42,6 +42,8 @@ the one program, `rtq`.
   running one's page; the starts that other commands make stay silent.
 - Nothing stops, merges or replaces a task by itself. A late task is only marked.
 - A task keeps running when whoever submitted it goes away.
+- Stopping `rtq` while tasks run or wait needs a yes, or `--yes`. A command never
+  waits for an answer when there is no terminal.
 - The web page shows tasks and changes settings. It cannot add, stop or reorder
   tasks. Every setting has a description, listed in `Config::settings`.
 - The web server answers local host names only, and takes changes only from its

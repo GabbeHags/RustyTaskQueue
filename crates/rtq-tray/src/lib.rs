@@ -41,13 +41,24 @@ mod windows {
         Icon::from_rgba(pixels, SIZE as u32, SIZE as u32).ok()
     }
 
+    /// Whether to exit: asks first when tasks are running or waiting.
+    fn may_exit(daemon: &Daemon) -> bool {
+        let queue = daemon.snapshot(None, 0);
+        rtq_core::client::stop_warning(queue.running.len(), queue.waiting.len()).is_none_or(
+            |warning| {
+                let text = format!("{warning}\n\nExit anyway?");
+                rtq_sys::confirm("Rusty Task Queue", &text)
+            },
+        )
+    }
+
     /// Shows the icon and handles its messages. Returns only if it cannot.
     pub fn run(daemon: &Daemon, web_port: u16) {
         let url = format!("http://127.0.0.1:{web_port}/");
         let menu = Menu::new();
         let status = MenuItem::new("Idle", false, None);
         let open = MenuItem::new("Open queue page", true, None);
-        let exit = MenuItem::new("Exit (stops the running task)", true, None);
+        let exit = MenuItem::new("Exit", true, None);
         let added = menu
             .append(&status)
             .and_then(|()| menu.append(&PredefinedMenuItem::separator()))
@@ -79,9 +90,14 @@ mod windows {
                 if event.id == *open.id() {
                     let _ = rtq_core::client::open_url(&url);
                 } else if event.id == *exit.id() {
-                    // Takes the icon away before the process ends.
-                    tray = None;
-                    daemon.shutdown();
+                    if may_exit(daemon) {
+                        // Takes the icon away before the process ends.
+                        tray = None;
+                        daemon.shutdown();
+                    }
+                    // Exit chosen again while the question was open is not a
+                    // reason to ask again.
+                    while MenuEvent::receiver().try_recv().is_ok() {}
                 }
             }
             while let Ok(event) = TrayIconEvent::receiver().try_recv() {

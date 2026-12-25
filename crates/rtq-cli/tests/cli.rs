@@ -66,7 +66,7 @@ impl Rtq {
 
 impl Drop for Rtq {
     fn drop(&mut self) {
-        self.run(&["stop"]);
+        self.run(&["stop", "--yes"]);
         let _ = std::fs::remove_dir_all(&self.home);
     }
 }
@@ -149,7 +149,7 @@ fn history_gives_the_next_estimate_and_survives_a_restart() {
     let rtq = Rtq::new("history");
     let command = sleep_command(1);
     rtq.ok(&["run", "--shell", &command]);
-    rtq.ok(&["stop"]);
+    rtq.ok(&["stop", "--yes"]);
     assert!(rtq.ok(&["list"]).contains("rtq is not running"));
 
     rtq.ok(&["run", "--shell", &command]);
@@ -261,7 +261,7 @@ fn cancelling_while_stopped_does_not_start_the_queue() {
     let first = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
     let second = rtq.ok(&["submit", "--shell", "echo second"]);
     rtq.until(&first, "running");
-    rtq.ok(&["stop"]);
+    rtq.ok(&["stop", "--yes"]);
     assert_eq!(rtq.state(&first), "interrupted");
     rtq.ok(&["cancel", &second]);
     assert_eq!(rtq.state(&second), "cancelled");
@@ -285,4 +285,25 @@ fn only_one_instance_runs_and_starting_again_shows_it() {
 
     // The quiet start that other commands use says nothing.
     assert_eq!(rtq.ok(&["daemon", "--background"]), "");
+}
+
+#[test]
+fn stopping_with_tasks_is_refused_when_nobody_can_answer() {
+    let rtq = Rtq::new("stop-asks");
+    let running = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
+    rtq.until(&running, "running");
+    rtq.ok(&["submit", "--shell", "echo later"]);
+
+    let refused = rtq.run(&["stop"]);
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(121), "{said}");
+    assert!(
+        said.contains("1 task is running") && said.contains("1 task is waiting"),
+        "{said}"
+    );
+    assert!(said.contains("rtq stop --yes"), "{said}");
+    assert_eq!(rtq.state(&running), "running");
+
+    rtq.ok(&["stop", "--yes"]);
+    assert_eq!(rtq.state(&running), "interrupted");
 }
