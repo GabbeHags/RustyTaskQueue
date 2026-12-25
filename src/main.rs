@@ -275,7 +275,21 @@ fn execute(command: Commands) -> Result<i32> {
                 store.set_config(&key, &value)?;
             }
             println!("# {}", store.config_file().display());
-            print!("{}", toml::to_string(&store.config()?)?);
+            for setting in store.config()?.settings() {
+                println!("\n# {}", setting.description);
+                for (value, meaning) in setting.choices {
+                    println!("#   {value}: {meaning}");
+                }
+                if setting.needs_restart {
+                    println!("# Takes effect when rtq restarts.");
+                }
+                // Printed as TOML, so the output is a valid config file.
+                let value = match setting.kind {
+                    "number" => setting.value,
+                    _ => toml::Value::String(setting.value).to_string(),
+                };
+                println!("{} = {value}", setting.key);
+            }
         }
         Commands::Daemon => daemon::run(store)?,
     }

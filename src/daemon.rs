@@ -144,6 +144,7 @@ impl Daemon {
             let lock = match config.external_lock.as_str() {
                 "" => None,
                 name => match self.wait_for_lock(name) {
+                    Ok(None) => continue,
                     Ok(lock) => lock,
                     Err(e) => {
                         eprintln!("rtq: cannot use external_lock {name}: {e}");
@@ -167,7 +168,12 @@ impl Daemon {
         loop {
             let taken = lock.acquire(500);
             let mut core = self.core();
-            let wanted = core.tasks.values().any(|t| t.state == State::Queued);
+            // Give up when nothing waits or the setting now names another lock.
+            let wanted = core.tasks.values().any(|t| t.state == State::Queued)
+                && self
+                    .store
+                    .config()
+                    .map_or(true, |config| config.external_lock == name);
             core.external_lock_busy = !taken && wanted;
             drop(core);
             if taken {

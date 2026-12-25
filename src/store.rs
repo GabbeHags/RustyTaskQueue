@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::model::Task;
+use crate::platform::ExternalLock;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -39,6 +40,80 @@ impl Default for Config {
             web_port: 7878,
             external_lock: String::new(),
         }
+    }
+}
+
+/// One setting as shown by `rtq config` and the web page.
+#[derive(Clone, Debug, Serialize)]
+pub struct Setting {
+    pub key: &'static str,
+    pub description: &'static str,
+    pub value: String,
+    pub default: String,
+    /// The allowed values and what each does. Empty when any value of `kind` goes.
+    pub choices: &'static [(&'static str, &'static str)],
+    /// "choice", "number" or "text".
+    pub kind: &'static str,
+    pub needs_restart: bool,
+}
+
+const ORDERS: &[(&str, &str)] = &[
+    (
+        "shortest",
+        "The task with the shortest expected time starts first. Waiting raises a task's priority.",
+    ),
+    (
+        "fifo",
+        "First in, first out: tasks start in the order they were added.",
+    ),
+];
+
+impl Config {
+    fn value(&self, key: &str) -> String {
+        match key {
+            "order" => match self.order {
+                Order::Shortest => "shortest".into(),
+                Order::Fifo => "fifo".into(),
+            },
+            "aging" => self.aging.to_string(),
+            "web_port" => self.web_port.to_string(),
+            _ => self.external_lock.clone(),
+        }
+    }
+
+    /// Every setting with its current value and what it does.
+    pub fn settings(&self) -> Vec<Setting> {
+        let default = Config::default();
+        let setting = |key, kind, description| Setting {
+            key,
+            description,
+            value: self.value(key),
+            default: default.value(key),
+            choices: if kind == "choice" { ORDERS } else { &[] },
+            kind,
+            needs_restart: key == "web_port",
+        };
+        vec![
+            setting("order", "choice", "Which waiting task starts next."),
+            setting(
+                "aging",
+                "number",
+                "Only for the shortest order: how many seconds of expected run time one second \
+                 of waiting makes up for. Higher lets long tasks go sooner; 0 ignores waiting.",
+            ),
+            setting(
+                "web_port",
+                "number",
+                "The port of this page. If it is taken, or set to 0, a free port is used.",
+            ),
+            setting(
+                "external_lock",
+                "text",
+                "Windows only: the name of a mutex to hold while a task runs, so that scripts \
+                 which take the same mutex do not run at the same time as rtq's tasks. \
+                 Leave empty for none.",
+            ),
+        ]
     }
 }
 
@@ -164,7 +239,15 @@ impl Store {
                 }
             }
             "web_port" => config.web_port = value.parse().context("web_port is a port number")?,
-            "external_lock" => config.external_lock = value.to_string(),
+            "external_lock" => {
+                let name = value.trim();
+                // A name Windows refuses would stall the queue.
+                if !name.is_empty() {
+                    ExternalLock::open(name)
+                        .with_context(|| format!("cannot use '{name}' as external_lock"))?;
+                }
+                config.external_lock = name.to_string();
+            }
             _ => bail!("unknown setting '{key}' (order, aging, web_port, external_lock)"),
         }
         write_replace(&self.config_file(), toml::to_string(&config)?.as_bytes())
@@ -244,6 +327,26 @@ pub fn write_replace(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_setting_is_listed_and_its_value_can_be_set() {
+        let config = Config::default();
+        let settings = config.settings();
+        let fields = toml::to_string(&config).unwrap().lines().count();
+        assert_eq!(settings.len(), fields);
+        let home = std::env::temp_dir().join(format!("rtq-settings-{}", std::process::id()));
+        fs::create_dir_all(&home).unwrap();
+        let store = Store { home: home.clone() };
+        for setting in settings {
+            assert!(!setting.description.is_empty(), "{}", setting.key);
+            store.set_config(setting.key, &setting.default).unwrap();
+        }
+        assert_eq!(
+            toml::to_string(&store.config().unwrap()).unwrap(),
+            toml::to_string(&config).unwrap()
+        );
+        fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn estimate_is_median_of_last_five() {

@@ -21,6 +21,11 @@
   .badge { color: var(--late); font-weight: 600; }
   progress { width: 100%; height: .4rem; margin-top: .4rem; }
   .warn { color: var(--late); }
+  .setting { border-bottom: 1px solid var(--line); padding: .7rem 0; }
+  .setting label { font-weight: 600; font-family: ui-monospace, monospace; }
+  .setting p { margin: .2rem 0 .4rem; }
+  .setting input, .setting select, .setting button { font: inherit; padding: .15rem .4rem; }
+  .setting input[type=text] { width: 20rem; max-width: 100%; }
 </style>
 </head>
 <body>
@@ -28,7 +33,8 @@
 <div class="sub" id="status">Loading…</div>
 <h2>Running</h2><div id="running"></div>
 <h2>Waiting</h2><div id="waiting"></div>
-<h2>Finished</h2><div id="finished"></div>
+<h2>Finished</h2><div id="finished"></div><button id="more" type="button" hidden></button>
+<h2>Settings</h2><div id="settings"></div>
 <script>
 const $ = id => document.getElementById(id);
 
@@ -65,12 +71,18 @@ function card(t, position) {
   } else {
     time.textContent = t.state + (t.exit_code ? ' (exit ' + t.exit_code + ')' : '') +
       (t.run_secs === null ? '' : ' after ' + span(t.run_secs)) +
-      ', ' + new Date(t.finished_ms).toLocaleTimeString();
+      ', ' + new Date(t.finished_ms).toLocaleString();
   }
   top.append(time);
   c.append(top);
   const where = [t.branch, t.worktree || t.cwd, t.needs.join(' + ')].filter(Boolean).join('  ·  ');
   c.append(el('div', 'meta', where));
+  if (t.started_ms !== null) {
+    const link = el('a', 'meta', t.state === 'running' ? 'Log so far' : 'Full log');
+    link.href = '/log/' + t.id;
+    link.target = '_blank';
+    c.append(link);
+  }
   if (t.title !== t.command) c.append(el('div', 'meta', t.command));
   if (t.note) c.append(el('div', 'meta warn', t.note));
   if (t.state === 'running' && t.expected_secs) {
@@ -88,12 +100,35 @@ function fill(id, tasks, empty, numbered) {
     : [el('div', 'empty', empty)]));
 }
 
+// The page shows the newest finished tasks until asked for all of them. The
+// full list is only fetched again when it has changed.
+let showAll = false;
+let allShown = '';
+let newest = { finished: [], finished_total: 0 };
+
+async function fillFinished(q) {
+  newest = q;
+  const more = $('more');
+  more.hidden = q.finished_total <= q.finished.length;
+  more.textContent = showAll ? 'Show only the newest' : 'Show all ' + q.finished_total + ' finished tasks';
+  if (!showAll) {
+    allShown = '';
+    return fill('finished', q.finished, 'Nothing has finished yet.');
+  }
+  const key = q.finished_total + ':' + (q.finished[0]?.id ?? '');
+  if (key === allShown) return;
+  const all = await (await fetch('/api/finished', { cache: 'no-store' })).json();
+  fill('finished', all, 'Nothing has finished yet.');
+  allShown = key;
+}
+$('more').addEventListener('click', () => { showAll = !showAll; fillFinished(newest); });
+
 async function refresh() {
   try {
     const q = await (await fetch('/api/queue', { cache: 'no-store' })).json();
     fill('running', q.running, q.external_lock_busy ? 'Waiting for the external lock, held outside rtq.' : 'Nothing is running.');
     fill('waiting', q.waiting, 'The queue is empty.', true);
-    fill('finished', q.finished, 'Nothing has finished yet.');
+    await fillFinished(q);
     $('status').textContent = 'Order: ' + (q.order === 'fifo' ? 'first in, first out' : 'shortest first') +
       '. Updated ' + new Date(q.generated_ms).toLocaleTimeString() + '.';
     document.title = (q.running.length ? '▶ ' : '') + (q.waiting.length ? '(' + q.waiting.length + ') ' : '') + 'Rusty Task Queue';
@@ -101,6 +136,60 @@ async function refresh() {
     $('status').textContent = 'rtq is not running. This page shows the last thing it saw.';
   }
 }
+
+// Settings are loaded once and after a save, never by the timer, so that it
+// cannot overwrite what is being typed.
+function settingRow(s) {
+  const row = el('div', 'setting');
+  const label = el('label', '', s.key);
+  label.htmlFor = 'set-' + s.key;
+  row.append(label, el('p', '', s.description));
+  for (const [value, meaning] of s.choices) row.append(el('div', 'meta', value + ': ' + meaning));
+  const input = el(s.kind === 'choice' ? 'select' : 'input');
+  input.id = 'set-' + s.key;
+  if (s.kind === 'choice') for (const [value] of s.choices) input.append(new Option(value));
+  else {
+    input.type = s.kind;
+    if (s.kind === 'number') { input.min = 0; input.step = 'any'; }
+  }
+  input.value = s.value;
+  const save = el('button', '', 'Save');
+  const result = el('span', 'meta');
+  const form = el('form');
+  form.append(input, ' ', save, ' ', result);
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    result.className = 'meta';
+    try {
+      const answer = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: s.key, value: input.value }),
+      });
+      if (!answer.ok) throw new Error(await answer.text());
+      input.value = (await answer.json()).find(x => x.key === s.key).value;
+      result.textContent = s.needs_restart ? 'Saved. Takes effect when rtq restarts.' : 'Saved.';
+      refresh();
+    } catch (error) {
+      result.className = 'meta warn';
+      result.textContent = 'Not saved: ' + error.message;
+    }
+  });
+  const restart = s.needs_restart ? ' Takes effect when rtq restarts.' : '';
+  row.append(form, el('div', 'meta', 'Default: ' + (s.default || 'empty') + '.' + restart));
+  return row;
+}
+
+async function loadSettings() {
+  try {
+    const answer = await fetch('/api/settings', { cache: 'no-store' });
+    if (!answer.ok) throw new Error(await answer.text());
+    $('settings').replaceChildren(...(await answer.json()).map(settingRow));
+  } catch (error) {
+    $('settings').replaceChildren(el('div', 'warn', 'Cannot show the settings: ' + error.message));
+  }
+}
+loadSettings();
 
 // A hidden tab does not poll, so it costs a running benchmark nothing.
 async function loop() {

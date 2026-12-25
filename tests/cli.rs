@@ -182,6 +182,70 @@ fn the_web_page_answers_local_names_only() {
 }
 
 #[test]
+fn only_the_page_itself_can_change_settings() {
+    let rtq = Rtq::new("settings");
+    let url = rtq.ok(&["web", "--print"]);
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let post = |origin: &str, kind: &str, body: &str| {
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "POST /api/settings HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\n\
+             Content-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let own = format!("http://{address}");
+    let change = r#"{"key":"order","value":"shortest"}"#;
+    let json = "application/json";
+    assert!(post("http://attacker.example", json, change).starts_with("HTTP/1.1 403"));
+    assert!(post(&own, "text/plain", change).starts_with("HTTP/1.1 403"));
+    assert!(rtq.ok(&["config"]).contains("order = \"fifo\""));
+
+    let saved = post(&own, json, change);
+    assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
+    assert!(rtq.ok(&["config"]).contains("order = \"shortest\""));
+    let bad = post(&own, json, r#"{"key":"aging","value":"-1"}"#);
+    assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+}
+
+#[test]
+fn the_web_page_keeps_every_finished_task_and_its_log() {
+    let rtq = Rtq::new("logs");
+    for n in 1..=32 {
+        rtq.ok(&["submit", "--shell", &format!("echo output-of-{n} ^& ^<b^>")]);
+    }
+    rtq.ok(&["wait", "32"]);
+    let url = rtq.ok(&["web", "--print"]);
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let get = |path: &str| {
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    assert!(get("/api/queue").contains("\"finished_total\":32"));
+    // The oldest task is past what the queue answer lists, but not this one.
+    assert!(get("/api/finished").contains("output-of-1 "));
+    let log = get("/log/1");
+    assert!(log.starts_with("HTTP/1.1 200"), "{log}");
+    assert!(log.contains("Content-Type: text/plain"), "{log}");
+    assert!(log.contains("nosniff"), "{log}");
+    assert!(log.contains("output-of-1"), "{log}");
+    assert!(get("/log/99").starts_with("HTTP/1.1 404"));
+    assert!(get("/log/../daemon.json").starts_with("HTTP/1.1 404"));
+}
+
+#[test]
 fn cancelling_while_stopped_does_not_start_the_queue() {
     let rtq = Rtq::new("offline");
     let first = rtq.ok(&["submit", "--shell", &sleep_command(30)]);

@@ -108,8 +108,9 @@ The background process starts with the first task. On Windows it puts an icon in
 the tray: double-click it to open the queue page, or use the menu to exit. Exiting
 stops the running task; waiting tasks run the next time `rtq` starts.
 
-The page is at <http://127.0.0.1:7878/> and only shows things. It is not reachable
-from other computers.
+The page is at <http://127.0.0.1:7878/>. It shows the queue, every finished task
+with its full output, and lets you change every setting below; it cannot add, stop or reorder tasks. It is not reachable
+from other computers, and other websites cannot send it changes.
 
 ## Settings
 
@@ -135,7 +136,7 @@ is stored there until the task finishes. Nothing is deleted automatically.
 - An MCP server.
 - Guessing run time from the files to compile or the tests selected.
 - Separate locks for CPU, GPU and disk.
-- Changing the queue from the web page.
+- Changing the queue itself from the web page.
 
 ## License
 

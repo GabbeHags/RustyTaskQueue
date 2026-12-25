@@ -94,8 +94,9 @@ pub struct Snapshot {
     pub external_lock_busy: bool,
     pub running: Vec<View>,
     pub waiting: Vec<View>,
-    /// Newest first.
+    /// Newest first, and at most as many as were asked for.
     pub finished: Vec<View>,
+    pub finished_total: usize,
 }
 
 impl Snapshot {
@@ -159,6 +160,7 @@ pub fn snapshot<'a>(
         }
     }
     finished.sort_by_key(|t| std::cmp::Reverse((t.finished_ms, t.id)));
+    let finished_total = finished.len();
     finished.truncate(finished_limit);
 
     let make = |t: &Task| view(t, history, log_of(t.id), now);
@@ -194,6 +196,7 @@ pub fn snapshot<'a>(
         running,
         waiting,
         finished: finished.into_iter().map(make).collect(),
+        finished_total,
     }
 }
 
