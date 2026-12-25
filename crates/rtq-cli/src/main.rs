@@ -40,7 +40,7 @@ impl From<Need> for Resource {
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Option<Commands>,
+    command: Commands,
 }
 
 #[derive(Args)]
@@ -134,7 +134,7 @@ enum Commands {
         #[arg(long)]
         print: bool,
     },
-    /// Start rtq, or open the page of the one already running (the default)
+    /// Start the background process (submitting a task also does)
     Start,
     /// Stop the background process and the running task
     Stop {
@@ -181,13 +181,11 @@ fn wait_options(wait: WaitArgs) -> WaitOptions {
     }
 }
 
-/// Opens the page of the rtq that is already running.
-fn show_running(store: &Store) -> Result<i32> {
+/// Says where the rtq that is already running is. It opens nothing: only
+/// `rtq web` and the tray icon open the page.
+fn say_running(store: &Store) -> Result<i32> {
     let url = client::web_url(store)?;
     println!("rtq is already running; the queue page is {url}");
-    if std::env::var_os("RTQ_NO_BROWSER").is_none() {
-        client::open_url(&url)?;
-    }
     Ok(0)
 }
 
@@ -319,7 +317,7 @@ fn execute(command: Commands) -> Result<i32> {
         }
         Commands::Start => {
             if client::is_running(&store) {
-                return show_running(&store);
+                return say_running(&store);
             }
             client::ensure_daemon(&store)?;
             println!(
@@ -364,9 +362,9 @@ fn execute(command: Commands) -> Result<i32> {
                     rtq_tray::run(daemon, web_port);
                 }
             })?;
-            // Only one runs at a time: a second one shows the first and ends.
+            // Only one runs at a time: a second one points to the first and ends.
             if !started && !background {
-                return show_running(&store);
+                return say_running(&store);
             }
         }
     }
@@ -374,7 +372,7 @@ fn execute(command: Commands) -> Result<i32> {
 }
 
 fn main() {
-    let code = execute(Cli::parse().command.unwrap_or(Commands::Start)).unwrap_or_else(|e| {
+    let code = execute(Cli::parse().command).unwrap_or_else(|e| {
         eprintln!("rtq: {e:#}");
         exit::RTQ
     });

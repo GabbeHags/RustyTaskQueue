@@ -38,8 +38,9 @@ the one program, `rtq`.
 
 ## Rules the design depends on
 
-- Only one background process runs per queue. Starting another by hand opens the
-  running one's page; the starts that other commands make stay silent.
+- Only one background process runs per queue. Starting another by hand says where
+  the running one is; the starts that other commands make stay silent.
+- The page opens only when asked for: `rtq web` or the tray icon.
 - Nothing stops, merges or replaces a task by itself. A late task is only marked.
 - A task keeps running when whoever submitted it goes away.
 - Stopping `rtq` while tasks run or wait needs a yes, or `--yes`. A command never

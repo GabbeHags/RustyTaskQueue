@@ -40,7 +40,7 @@ rtq list
 | `rtq logs <id> [--tail 50]` | A task's output |
 | `rtq cancel <id>...` | Remove a waiting task or stop a running one |
 | `rtq web` | Open the queue page |
-| `rtq start`, or just `rtq` | Start `rtq`, or open the page of the one already running |
+| `rtq start` | Start the background process |
 | `rtq stop [--yes]` | Stop the background process and the running task |
 | `rtq config [set <key> <value>]` | Show or change settings |
 
@@ -106,7 +106,8 @@ A task that runs longer than expected is marked late. Nothing is stopped for you
 ## The queue page and tray icon
 
 The background process starts with the first task. Only one runs at a time:
-starting `rtq` again opens the running one's page and ends. On Windows it puts an icon in
+starting `rtq` again says that it is running, gives the page's address and ends.
+The page is opened only when you ask, with `rtq web` or from the tray icon. On Windows it puts an icon in
 the tray: double-click it to open the queue page, or use the menu to exit. Exiting
 stops the running task; waiting tasks run the next time `rtq` starts.
 
