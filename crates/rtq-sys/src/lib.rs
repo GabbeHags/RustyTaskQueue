@@ -281,6 +281,11 @@ mod unix {
 
     pub struct ExternalGuard;
 
+    // There is nothing to release, but callers drop it as they do on Windows.
+    impl Drop for ExternalGuard {
+        fn drop(&mut self) {}
+    }
+
     impl ExternalLock {
         pub fn open(_name: &str) -> io::Result<ExternalLock> {
             Err(io::Error::other("external_lock only works on Windows"))

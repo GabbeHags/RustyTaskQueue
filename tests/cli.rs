@@ -219,7 +219,13 @@ fn only_the_page_itself_can_change_settings() {
 fn the_web_page_keeps_every_finished_task_and_its_log() {
     let rtq = Rtq::new("logs");
     for n in 1..=32 {
-        rtq.ok(&["submit", "--shell", &format!("echo output-of-{n} ^& ^<b^>")]);
+        // Characters the shell would act on unless escaped.
+        let line = if cfg!(windows) {
+            format!("echo output-of-{n} ^& ^<b^>")
+        } else {
+            format!("echo 'output-of-{n} & <b>'")
+        };
+        rtq.ok(&["submit", "--shell", &line]);
     }
     rtq.ok(&["wait", "32"]);
     let url = rtq.ok(&["web", "--print"]);

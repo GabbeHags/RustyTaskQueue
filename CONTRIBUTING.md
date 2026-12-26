@@ -23,7 +23,8 @@ fix does not need an issue.
 
 ## Set up
 
-You need a stable Rust toolchain and git. Windows is the system that is tested.
+You need a stable Rust toolchain and git. Pull requests are built and tested on
+Windows and Linux, so code for one system must not break the other.
 
 ```powershell
 git clone https://github.com/GabbeHags/RustyTaskQueue.git
