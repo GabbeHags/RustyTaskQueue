@@ -88,6 +88,10 @@ otherwise end that task.
 Say what changed and why, what you tried by hand, and what you did not check.
 Link the issue with `Closes #<number>`.
 
+`main` takes changes through pull requests only. The same checks run on each
+one and must pass, and it needs the repository owner's approval. The owner cannot
+approve their own pull requests, so they may merge those without one.
+
 The repository owner reviews and decides. Changes are merged by rebase, so each commit
 lands on `main` as it is: keep them few, with subjects that say what they do. The
 branch is deleted after the merge. Do not force-push `main`.
