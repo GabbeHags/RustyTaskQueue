@@ -36,6 +36,7 @@
   .setting p { margin: .2rem 0 .4rem; }
   .setting input, .setting select, .setting button { font: inherit; padding: .15rem .4rem; }
   .setting input[type=text] { width: 20rem; max-width: 100%; }
+  .setting.off > :not(.why) { opacity: .45; }
 </style>
 </head>
 <body>
@@ -164,6 +165,18 @@ async function refresh() {
   }
 }
 
+// Aging only counts in the shortest first order, so otherwise it is greyed out.
+// This follows the order as picked, before it is saved.
+function greyOutAging() {
+  const order = $('set-order');
+  const row = $('set-aging')?.closest('.setting');
+  if (!order || !row) return;
+  const off = order.value === 'fifo';
+  row.classList.toggle('off', off);
+  for (const control of row.querySelectorAll('input, button')) control.disabled = off;
+  row.querySelector('.why').hidden = !off;
+}
+
 // Settings are loaded once and after a save, never by the timer, so that it
 // cannot overwrite what is being typed.
 function settingRow(s) {
@@ -171,6 +184,12 @@ function settingRow(s) {
   const label = el('label', '', s.key);
   label.htmlFor = 'set-' + s.key;
   row.append(label, el('p', '', s.description));
+  if (s.key === 'aging') {
+    const why = el('p', 'why warn', 'Not in use: the order is first in, first out.');
+    why.hidden = true;
+    row.append(why);
+  }
+  if (s.key === 'order') row.addEventListener('change', greyOutAging);
   for (const [value, meaning] of s.choices) row.append(el('div', 'meta', value + ': ' + meaning));
   const input = el(s.kind === 'choice' ? 'select' : 'input');
   input.id = 'set-' + s.key;
@@ -212,6 +231,7 @@ async function loadSettings() {
     const answer = await fetch('/api/settings', { cache: 'no-store' });
     if (!answer.ok) throw new Error(await answer.text());
     $('setting-list').replaceChildren(...(await answer.json()).map(settingRow));
+    greyOutAging();
   } catch (error) {
     $('setting-list').replaceChildren(el('div', 'warn', 'Cannot show the settings: ' + error.message));
   }
