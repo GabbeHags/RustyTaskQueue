@@ -62,6 +62,22 @@ pub fn describe(view: &View, position: Option<usize>) -> String {
     }
 }
 
+/// One task in `rtq list`. It ends like a shell prompt, since ids are shared by
+/// everyone using the queue and the folder tells whose task it is.
+pub fn list_line(view: &View, position: Option<usize>) -> String {
+    let branch = view
+        .branch
+        .as_ref()
+        .map_or(String::new(), |b| format!(" ({b})"));
+    format!(
+        "#{:<4} {}  [{}]  {}{branch}",
+        view.id,
+        describe(view, position),
+        view.title,
+        view.cwd
+    )
+}
+
 /// Copies what was added to the log since `offset`.
 fn copy_new(path: &str, offset: &mut u64) {
     let Ok(mut file) = File::open(path) else {

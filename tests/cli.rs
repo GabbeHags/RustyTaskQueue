@@ -96,6 +96,35 @@ fn program_arguments_reach_the_program() {
 }
 
 #[test]
+fn list_ends_each_line_with_the_folder_and_branch() {
+    let rtq = Rtq::new("list-folder");
+    let repo = rtq.home.join("repo");
+    let plain = rtq.home.join("plain");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feature/x\n").unwrap();
+    let (repo, plain) = (repo.to_str().unwrap(), plain.to_str().unwrap());
+    let command = sleep_command(30);
+
+    let running = rtq.ok(&["submit", "--cwd", repo, "--shell", &command]);
+    let waiting = rtq.ok(&["submit", "--cwd", plain, "--shell", &command]);
+    rtq.until(&running, "running");
+    let ends = |id: &str, end: &str| {
+        let list = rtq.ok(&["list"]);
+        let start = format!("#{id} ");
+        let line = list.lines().find(|l| l.starts_with(&start)).unwrap();
+        assert!(line.ends_with(end), "{list}");
+    };
+    ends(&running, &format!("  {repo} (feature/x)"));
+    // Not in a repository, as long as the temporary folder is not in one.
+    ends(&waiting, &format!("  {plain}"));
+
+    // Finished tasks are listed the same way.
+    rtq.ok(&["cancel", &waiting]);
+    ends(&waiting, &format!("  {plain}"));
+}
+
+#[test]
 fn a_program_that_does_not_exist_fails_with_a_reason() {
     let rtq = Rtq::new("missing");
     let out = rtq.run(&["run", "--", "no-such-program-rtq"]);
