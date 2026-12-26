@@ -14,7 +14,26 @@ also:
 - Do not merge a pull request unless the user asks. Ask before every merge: the
   owner's account can merge without an approval, so nothing else stops you.
 - Do not change the repository's rulesets unless the user asks.
-- Do not stop the user's `rtq` without asking, and never test against their queue.
+- Do not stop or update the user's `rtq` without asking: others may have tasks in
+  it. Never try your changes by hand against their queue.
+
+## Builds and tests go through rtq
+
+When `rtq` is installed, run builds, clippy and tests through it, so they take
+turns with other work on the machine:
+
+```powershell
+rtq run --name "rtq: checks" --estimate 2m --timeout 9m --shell "cargo clippy --all-targets -- -D warnings && cargo test"
+```
+
+- Exit code 124 means it is not finished. Run `rtq wait <id> --timeout 9m`
+  again; do not add the task a second time.
+- The end of the output is printed. Add `--tail 200` to see more.
+- Do not queue a task from inside another task: it would wait for itself. The
+  tests are safe, as each uses a queue of its own.
+- Keep `cargo install` outside `rtq`: it replaces the program that is running.
+
+Without `rtq`, run the same commands directly.
 
 ## Layout
 
