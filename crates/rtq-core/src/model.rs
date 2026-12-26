@@ -78,6 +78,13 @@ pub struct Spec {
     pub branch: Option<String>,
     /// The submitter's environment. Removed from disk when the task finishes.
     pub env: Option<BTreeMap<String, String>>,
+    /// The variables given with `--env` or `--secret-env`, as they may be
+    /// shown: hidden values are already replaced.
+    #[serde(default)]
+    pub set_env: BTreeMap<String, String>,
+    /// The names in `env`, kept once that is removed.
+    #[serde(default)]
+    pub env_names: Vec<String>,
     /// The `rtq` command that added the task, with its flags. Tasks added
     /// before this was recorded do not have it.
     #[serde(default)]
@@ -90,6 +97,35 @@ pub struct Spec {
 impl Spec {
     pub fn command_line(&self) -> String {
         self.command.join(" ")
+    }
+
+    /// Removes the values of the environment, which may hold secrets, and
+    /// keeps the names.
+    pub fn forget_env(&mut self) {
+        if let Some(env) = self.env.take() {
+            self.env_names = env.into_keys().collect();
+        }
+    }
+
+    /// Every variable of the task, as it may be shown. There is no value for an
+    /// inherited variable of a finished task.
+    pub fn environment(&self) -> Vec<(String, Option<String>)> {
+        let shown = |name: &String, value: Option<&String>| match self.set_env.get(name) {
+            Some(given) => Some(given.clone()),
+            None if value.is_some() && is_secret_name(name) => Some(HIDDEN.into()),
+            None => value.cloned(),
+        };
+        match &self.env {
+            Some(env) => env
+                .iter()
+                .map(|(name, value)| (name.clone(), shown(name, Some(value))))
+                .collect(),
+            None => self
+                .env_names
+                .iter()
+                .map(|name| (name.clone(), shown(name, None)))
+                .collect(),
+        }
     }
 
     pub fn title(&self) -> String {
@@ -191,6 +227,43 @@ mod tests {
         for name in ["PATH", "RUST_LOG", "CARGO_TERM_COLOR"] {
             assert!(!is_secret_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn a_finished_task_keeps_names_and_only_the_given_values() {
+        let pairs = |list: &[(&str, &str)]| {
+            list.iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let mut spec = Spec {
+            env: Some(pairs(&[
+                ("GIVEN", "a"),
+                ("HOME", "b"),
+                ("HUSH", "c"),
+                ("NPM_TOKEN", "d"),
+            ])),
+            set_env: pairs(&[("GIVEN", "a"), ("HUSH", HIDDEN)]),
+            ..Spec::default()
+        };
+        let shown = |spec: &Spec| {
+            spec.environment()
+                .into_iter()
+                .map(|(n, v)| format!("{n}={}", v.unwrap_or("?".into())))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            shown(&spec),
+            ["GIVEN=a", "HOME=b", "HUSH=****", "NPM_TOKEN=****"]
+        );
+        spec.forget_env();
+        // Cancelling or finishing again must not lose the names.
+        spec.forget_env();
+        assert_eq!(spec.env, None);
+        assert_eq!(
+            shown(&spec),
+            ["GIVEN=a", "HOME=?", "HUSH=****", "NPM_TOKEN=?"]
+        );
     }
 
     #[test]

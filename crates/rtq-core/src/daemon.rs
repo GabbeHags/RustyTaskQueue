@@ -127,6 +127,12 @@ impl Daemon {
         snapshot
     }
 
+    /// The variables of one task, apart from the snapshot: they are too many to
+    /// send with every list.
+    pub fn environment(&self, id: u64) -> Option<Vec<(String, Option<String>)>> {
+        Some(self.core().tasks.get(&id)?.spec.environment())
+    }
+
     fn submit(&self, spec: Spec) -> Result<u64> {
         let mut core = self.core();
         let task = Task::new(core.next_id, spec);
@@ -313,7 +319,7 @@ fn finish(task: &mut Task, state: State, code: Option<i32>) {
     task.state = state;
     task.exit_code = code;
     task.finished_ms = Some(now_ms());
-    task.spec.env = None;
+    task.spec.forget_env();
 }
 
 fn start(spec: &Spec, log: &std::path::Path) -> Result<(std::process::Child, ProcessTree)> {

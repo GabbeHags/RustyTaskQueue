@@ -33,6 +33,7 @@
   dt { color: var(--muted); }
   dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
   dl.options { margin: 0; }
+  #task-env dd { overflow-wrap: anywhere; white-space: pre-wrap; }
   pre { border: 1px solid var(--line); border-radius: 6px; padding: .6rem .8rem; max-height: 65vh; overflow: auto; font-size: .82rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   nav { display: flex; gap: 1.2rem; border-bottom: 1px solid var(--line); margin-top: 1rem; }
   nav a { color: var(--muted); text-decoration: none; padding: .35rem 0; border-bottom: 2px solid transparent; }
@@ -65,6 +66,10 @@
 <p><a href="#queue">← Back to the queue</a></p>
 <div id="task-head"></div>
 <dl id="task-facts"></dl>
+<details id="task-env" hidden>
+  <summary></summary>
+  <dl></dl>
+</details>
 <h2>Log</h2>
 <p><a id="task-log-link" target="_blank">Open the log on its own</a> <span class="meta" id="task-log-note"></span></p>
 <pre id="task-log"></pre>
@@ -338,6 +343,25 @@ function optionList(t) {
   return list;
 }
 
+function variableList(variables) {
+  const list = el('dl', 'options');
+  list.append(...variables.flatMap(([name, value]) => [el('dt', '', name), el('dd', '', value)]));
+  return list;
+}
+
+// Kept apart from the facts, which are redrawn while the task runs: that would
+// close it again.
+function fillEnvironment(view, env) {
+  const text = JSON.stringify(env);
+  if (view.env === text) return;
+  view.env = text;
+  const box = $('task-env');
+  box.hidden = env.length === 0;
+  box.querySelector('summary').textContent = 'All environment variables (' + env.length + ')';
+  box.querySelector('dl').replaceChildren(...env.flatMap(([name, value]) =>
+    [el('dt', '', name), value === null ? el('dd', 'meta', 'value not kept') : el('dd', '', value)]));
+}
+
 // A fact's value is text, or an element such as the list of options.
 function factValue(value) {
   if (!(value instanceof Node)) return el('dd', '', value);
@@ -363,6 +387,7 @@ function facts(t) {
     ['Command', t.command],
     ['rtq options', optionList(t)],
     ['rtq command', t.rtq_command ?? 'Not recorded'],
+    ['Set variables', Object.keys(t.set_env).length ? variableList(Object.entries(t.set_env)) : 'None'],
     ['Folder', t.cwd],
     ['Worktree', t.worktree],
     ['Branch', t.branch],
@@ -395,6 +420,7 @@ async function refreshTask() {
     if (view !== openTask) return;
     $('task-head').replaceChildren(el('h2', '', 'Task #' + t.id), el('div', 'title', t.title));
     $('task-facts').replaceChildren(...facts(t).flatMap(([name, value]) => [el('dt', '', name), factValue(value)]));
+    fillEnvironment(view, t.env);
     const box = $('task-log');
     const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 4;
     view.read += bytes.byteLength;
@@ -415,7 +441,8 @@ function show(id) {
   if (openTask?.id === id) return;
   openTask = id === null ? null : { id, read: 0, done: false, busy: false, decoder: new TextDecoder() };
   for (const part of ['task-head', 'task-facts', 'task-log', 'task-log-note']) $(part).replaceChildren();
-  $('task-log').hidden = $('task-log-link').hidden = true;
+  $('task-log').hidden = $('task-log-link').hidden = $('task-env').hidden = true;
+  $('task-env').open = false;
   if (id !== null) {
     $('task-log-link').href = '/log/' + id;
     refreshTask();

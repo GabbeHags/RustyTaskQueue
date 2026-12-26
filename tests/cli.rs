@@ -516,3 +516,53 @@ fn given_variables_win_over_inherited_ones_and_find_the_program() {
     let out = rtq.ok(&args);
     assert!(out.contains("found given"), "{out}");
 }
+
+#[test]
+fn the_view_of_one_task_has_its_environment_without_secrets() {
+    let rtq = Rtq::new("env-view");
+    let url = rtq.ok(&["web", "--print"]);
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let get = |path: &str| {
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let id = rtq.ok(&[
+        "submit",
+        "--env",
+        "PLAIN=seen-value",
+        "--secret-env",
+        "HUSH=hidden-value",
+        "--shell",
+        &format!("echo started && {}", sleep_command(30)),
+    ]);
+    // A cancel that comes while the process is being started is lost, so wait
+    // for a sign that it runs.
+    let started = Instant::now();
+    while !get("/log/1").contains("started") {
+        assert!(started.elapsed() < Duration::from_secs(20), "no output");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let task = get("/api/task/1");
+    // Inherited by every command here.
+    assert!(task.contains(r#"["RTQ_NO_TRAY","1"]"#), "{task}");
+    assert!(task.contains(r#"["PLAIN","seen-value"]"#), "{task}");
+    assert!(task.contains(r#"["HUSH","****"]"#), "{task}");
+    assert!(!task.contains("hidden-value"), "{task}");
+    // The lists are asked for often, so they leave the environment out.
+    assert!(!get("/api/queue").contains("RTQ_NO_TRAY"));
+
+    rtq.ok(&["cancel", &id]);
+    rtq.until(&id, "cancelled");
+    let task = get("/api/task/1");
+    assert!(task.contains(r#"["RTQ_NO_TRAY",null]"#), "{task}");
+    assert!(task.contains(r#"["PLAIN","seen-value"]"#), "{task}");
+    assert!(!task.contains("hidden-value"), "{task}");
+}

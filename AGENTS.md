@@ -71,10 +71,11 @@ run the real program are in `tests/cli.rs`.
   add, cancel or reorder tasks. Every setting has a description, listed in `Config::settings`.
 - The web server answers local host names only, and takes changes only from its
   own page. Task text and logs are always shown as text, never as HTML.
-- A task's environment may hold secrets. It is never shown, and it is removed
-  from disk when the task finishes. Values given with `--env` are shown, unless
-  `--secret-env` or the name marks them as secret; hide those before anything is
-  saved.
+- A task's environment may hold secrets. Only the web page's view of one task
+  shows it, with values hidden where the name marks them as secret, and the
+  values are removed from disk when the task finishes; the names are kept. Values
+  given with `--env` are kept and shown, unless `--secret-env` or the name marks
+  them as secret; hide those before anything is saved.
 - Logs and run times are deleted only over a limit the user set, both unlimited by
   default. A change that deletes anything needs a yes first.
 - `unsafe` lives only in `crates/rtq-sys`, which offers safe functions. The rest

@@ -113,6 +113,12 @@ This also hides some harmless ones, such as `GIT_AUTHOR_NAME`.
   terminal instead; the task inherits it.
 - Names are matched without regard to case on Windows, and with it on Linux.
 
+On the web page, a task's view lists the variables set with these two options. A
+drop-down below holds every variable of the task. An inherited one is shown as
+`****` if its name marks it as secret, **but any other secret you have in your
+environment is shown as it is**. Once the task has finished, only the names of
+inherited variables are kept.
+
 Things to know:
 
 - A task cannot ask you anything. It gets no input.
@@ -258,7 +264,8 @@ Open it with `rtq web` or from the tray icon. It is normally at
 
 - **Queue** shows what is running, what is waiting and everything finished.
   Click a task to see its details: state, the command that ran, the `rtq` command
-  that added it, folder, branch, times and output.
+  that added it, folder, branch,
+  [environment variables](#environment-variables), times and output.
 - **Settings** changes the settings.
 - **Restart** and **Stop** act on `rtq` itself, and ask first when tasks are
   running or waiting. After a restart the page reconnects by itself. After a
@@ -310,9 +317,10 @@ Everything is in the folder `.rtq` in your home folder:
 
 Nothing is deleted unless you set a [limit](#settings).
 
-**Secrets:** the environment variables of a task are saved in `task.json` until
-it finishes. Its command and its output are kept for as long as the task is. Do
-not put passwords or tokens in the command itself; see
+**Secrets:** the values of a task's environment variables are saved in
+`task.json` until it finishes, and can be read in its view on the web page. Its
+command and its output are kept for as long as the task is. Do not put passwords
+or tokens in the command itself; see
 [environment variables](#environment-variables).
 
 Set `RTQ_HOME` to use another folder. Each folder is a separate queue with its

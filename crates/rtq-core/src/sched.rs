@@ -1,5 +1,7 @@
 //! Which task goes next, and what the queue looks like from outside. No side effects.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Resource, State, Task};
@@ -95,6 +97,10 @@ pub struct View {
     /// The options given in it, if they were recorded.
     #[serde(default)]
     pub rtq_options: Option<Vec<(String, String)>>,
+    /// The variables given with `--env` or `--secret-env`, hidden values
+    /// replaced.
+    #[serde(default)]
+    pub set_env: BTreeMap<String, String>,
     pub cwd: String,
     pub worktree: Option<String>,
     pub branch: Option<String>,
@@ -154,6 +160,7 @@ pub fn view(task: &Task, history: &History, log: String, now: u64) -> View {
         command: task.spec.command_line(),
         rtq_command: task.spec.rtq_command.clone(),
         rtq_options: task.spec.rtq_options.clone(),
+        set_env: task.spec.set_env.clone(),
         cwd: task.spec.cwd.clone(),
         worktree: task.spec.worktree.clone(),
         branch: task.spec.branch.clone(),
