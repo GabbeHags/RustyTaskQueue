@@ -52,7 +52,7 @@ run the real program are in `tests/cli.rs`.
 
 | File in `rtq-core/src` | What is in it |
 | --- | --- |
-| `client.rs` | What a front end can ask for: submit, cancel, stop, the queue |
+| `client.rs` | What a front end can ask for: submit, resubmit, cancel, stop, the queue |
 | `daemon.rs` | The background process and the scheduler |
 | `sched.rs` | Which task goes next, and the queue as shown. No side effects |
 | `store.rs` | Files under `~/.rtq`, settings and run time history |

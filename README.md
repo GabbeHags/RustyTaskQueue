@@ -40,6 +40,7 @@ rtq list
 | --- | --- |
 | `rtq submit [options] -- <program> [args]` | Add a task, print its id |
 | `rtq run [options] -- <program> [args]` | Add a task and wait for it |
+| `rtq resubmit <id> [options]` | Add a task again with some options changed |
 | `rtq wait <id> [--timeout 9m] [--follow]` | Wait for a task |
 | `rtq status <id> [--json]` | Where one task stands |
 | `rtq list [--json]` | Running, waiting and recently finished tasks |

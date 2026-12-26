@@ -103,6 +103,17 @@ enum Commands {
         #[command(flatten)]
         wait: WaitArgs,
     },
+    /// Add a task again with some options changed, cancelling it if it has not
+    /// ended, and print the new id
+    #[command(
+        after_help = "Options left out, and the command, are the old task's. The new task \
+                      joins the end of the queue."
+    )]
+    Resubmit {
+        id: u64,
+        #[command(flatten)]
+        task: TaskArgs,
+    },
     /// Wait for a task that was added earlier
     Wait {
         id: u64,
@@ -336,6 +347,18 @@ fn execute(command: Commands) -> Result<i32> {
             // Said first, so the id is known even if the wait is cut off.
             eprintln!("rtq: added task {id} (`rtq wait {id}` resumes the wait)");
             return report::wait(&store, id, wait_options(wait));
+        }
+        Commands::Resubmit { id, task } => {
+            let Some(old) = store.load_task(id) else {
+                eprintln!("rtq: there is no task {id}");
+                return Ok(exit::NO_SUCH_TASK);
+            };
+            let (new, cancelled) = client::resubmit(&store, &old, options(task))?;
+            // Kept off stdout, which holds only the new id, as for `submit`.
+            if let Some(message) = cancelled {
+                eprintln!("rtq: {message}");
+            }
+            println!("{new}");
         }
         Commands::Wait { id, wait } => return report::wait(&store, id, wait_options(wait)),
         Commands::Status { id, json } => {
