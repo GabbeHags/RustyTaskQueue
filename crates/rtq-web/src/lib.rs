@@ -49,6 +49,9 @@ pub fn start(daemon: Arc<Daemon>, wanted: u16) -> Result<u16> {
 struct Change {
     key: String,
     value: String,
+    /// Set once the person has agreed to what the change deletes.
+    #[serde(default)]
+    confirmed: bool,
 }
 
 fn header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
@@ -166,6 +169,13 @@ fn change(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> Respon
     let Ok(change) = serde_json::from_str::<Change>(&body) else {
         return text(400, "expected a key and a value");
     };
+    if !change.confirmed {
+        match daemon.store.deletion_warning(&change.key, &change.value) {
+            Ok(Some(warning)) => return text(409, warning),
+            Ok(None) => {}
+            Err(e) => return text(400, format!("{e:#}")),
+        }
+    }
     match daemon.store.set_config(&change.key, &change.value) {
         Ok(()) => settings(daemon),
         Err(e) => text(400, format!("{e:#}")),

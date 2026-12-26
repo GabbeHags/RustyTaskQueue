@@ -54,7 +54,8 @@ run the real program are in `tests/cli.rs`.
   own page. Task text and logs are always shown as text, never as HTML.
 - A task's environment may hold secrets. It is never shown, and it is removed
   from disk when the task finishes.
-- Logs are not deleted automatically.
+- Logs and run times are deleted only over a limit the user set, both unlimited by
+  default. A change that deletes anything needs a yes first.
 - `unsafe` lives only in `crates/rtq-sys`, which offers safe functions. The rest
   of the project forbids it.
 - Windows comes first. Keep code for one system behind `cfg` so that others can

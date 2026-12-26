@@ -312,3 +312,40 @@ fn stopping_with_tasks_is_refused_when_nobody_can_answer() {
     rtq.ok(&["stop", "--yes"]);
     assert_eq!(rtq.state(&running), "interrupted");
 }
+
+#[test]
+fn a_limit_deletes_the_oldest_tasks_only_after_a_yes() {
+    let rtq = Rtq::new("limits");
+    for word in ["one", "two", "three"] {
+        rtq.ok(&["run", "--shell", &format!("echo {word}")]);
+    }
+
+    // Room for the newest task and a little more, but not for two.
+    let newest: u64 = std::fs::read_dir(rtq.home.join("tasks/3"))
+        .unwrap()
+        .map(|e| e.unwrap().metadata().unwrap().len())
+        .sum();
+    let limit = ((newest + 100) as f64 / f64::from(1u32 << 30)).to_string();
+    let refused = rtq.run(&["config", "set", "keep_logs_gb", &limit]);
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(121), "{said}");
+    assert!(said.contains("2 finished tasks"), "{said}");
+    assert!(said.contains("--yes"), "{said}");
+    assert!(rtq.ok(&["config"]).contains("keep_logs_gb = 0\n"));
+
+    rtq.ok(&["config", "set", "keep_logs_gb", &limit, "--yes"]);
+    let started = Instant::now();
+    while rtq.run(&["status", "2"]).status.code() != Some(127) {
+        assert!(started.elapsed() < Duration::from_secs(30), "not deleted");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(!rtq.home.join("tasks/1").exists());
+    assert_eq!(rtq.state("3"), "succeeded");
+    // Deleting logs keeps the run times.
+    let history = std::fs::read_to_string(rtq.home.join("history.jsonl")).unwrap();
+    assert_eq!(history.lines().count(), 3);
+
+    // Ids are not reused, also after a restart.
+    rtq.ok(&["stop", "--yes"]);
+    assert_eq!(rtq.ok(&["submit", "--shell", "echo four"]), "4");
+}

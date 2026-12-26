@@ -155,8 +155,14 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum ConfigAction {
-    /// Set order, aging or web_port
-    Set { key: String, value: String },
+    /// Set order, aging, web_port, keep_logs_gb or keep_history
+    Set {
+        key: String,
+        value: String,
+        /// Do not ask, even when the change deletes logs or history
+        #[arg(short, long)]
+        yes: bool,
+    },
 }
 
 fn options(task: TaskArgs) -> SubmitOptions {
@@ -187,6 +193,21 @@ fn say_running(store: &Store) -> Result<i32> {
     Ok(0)
 }
 
+/// Shows a warning and asks for a yes. Without a terminal there is nobody to
+/// answer, such as when an agent runs it, and waiting would hang: then it prints
+/// `refused` and the answer is no.
+fn ask(warning: &str, question: &str, refused: &str) -> Result<bool> {
+    eprintln!("{warning}");
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        eprintln!("{refused}");
+        return Ok(false);
+    }
+    eprint!("{question} [y/N] ");
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
+}
+
 /// Asks before stopping when there are tasks. Returns the exit code when rtq
 /// must not be stopped.
 fn confirm_stop(store: &Store) -> Result<Option<i32>> {
@@ -198,20 +219,9 @@ fn confirm_stop(store: &Store) -> Result<Option<i32>> {
     let Some(warning) = client::stop_warning(snapshot.running.len(), snapshot.waiting.len()) else {
         return Ok(None);
     };
-    eprintln!("{warning}");
-    // With nobody to answer, such as when an agent runs it, waiting would hang.
-    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        eprintln!("rtq: not stopped; `rtq stop --yes` stops anyway");
-        return Ok(Some(exit::RTQ));
-    }
-    eprint!("Stop rtq anyway? [y/N] ");
-    let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer)?;
-    if matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
-        return Ok(None);
-    }
-    eprintln!("rtq: not stopped");
-    Ok(Some(exit::RTQ))
+    let refused = "rtq: not stopped; `rtq stop --yes` stops anyway";
+    let yes = ask(&warning, "Stop rtq anyway?", refused)?;
+    Ok((!yes).then_some(exit::RTQ))
 }
 
 fn execute(command: Commands) -> Result<i32> {
@@ -331,7 +341,15 @@ fn execute(command: Commands) -> Result<i32> {
             }
         }
         Commands::Config { action } => {
-            if let Some(ConfigAction::Set { key, value }) = action {
+            if let Some(ConfigAction::Set { key, value, yes }) = action {
+                if !yes && let Some(warning) = store.deletion_warning(&key, &value)? {
+                    let refused = format!(
+                        "rtq: not changed; `rtq config set {key} {value} --yes` changes it anyway"
+                    );
+                    if !ask(&warning, "Save this and delete them?", &refused)? {
+                        return Ok(exit::RTQ);
+                    }
+                }
                 store.set_config(&key, &value)?;
             }
             println!("# {}", store.config_file().display());
