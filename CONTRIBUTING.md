@@ -38,6 +38,10 @@ depends on.
 
 ## Make the change
 
+Only the repository owner can create branches here. Everyone else forks the
+repository on GitHub, works on a branch in the fork and opens a pull request from
+it to `main`.
+
 1. Start a branch from an up-to-date `main`, named for the change (`task-view`,
    `fix-cancel-race`). Use a separate git worktree when other work is going on in
    the repository.
