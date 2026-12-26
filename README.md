@@ -60,6 +60,8 @@ Options for `submit` and `run`:
 | `--cwd <dir>` | Folder to run in |
 | `--shell "<line>"` | Run a command line through `cmd` (or `sh`) instead of a program |
 | `--key <text>` | Tasks with the same key share run time history |
+| `--env NAME=VALUE` | Set an environment variable for the command (repeatable) |
+| `--secret-env NAME=VALUE` | The same, and hide the value (repeatable) |
 
 A task runs in the folder and with the environment it was submitted from. A
 script is read when its task starts, not when it is submitted, so do not reuse a

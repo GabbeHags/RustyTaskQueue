@@ -49,6 +49,17 @@ impl State {
     }
 }
 
+/// The text shown and saved in place of a hidden value.
+pub const HIDDEN: &str = "****";
+
+/// Whether a variable's name says that its value is likely secret.
+pub fn is_secret_name(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    ["TOKEN", "SECRET", "PASS", "KEY", "AUTH"]
+        .iter()
+        .any(|word| name.contains(word))
+}
+
 /// What the submitter asked for.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Spec {
@@ -165,6 +176,22 @@ pub fn format_secs(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_names() {
+        for name in [
+            "GITHUB_TOKEN",
+            "client_secret",
+            "PGPASSWORD",
+            "ApiKey",
+            "AUTH",
+        ] {
+            assert!(is_secret_name(name), "{name}");
+        }
+        for name in ["PATH", "RUST_LOG", "CARGO_TERM_COLOR"] {
+            assert!(!is_secret_name(name), "{name}");
+        }
+    }
 
     #[test]
     fn durations() {

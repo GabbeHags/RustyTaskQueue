@@ -64,6 +64,11 @@ pub struct SubmitOptions {
     pub needs: Vec<Resource>,
     pub estimate_secs: Option<u64>,
     pub key: Option<String>,
+    /// `NAME=VALUE` variables for the command, added to those it is submitted
+    /// with.
+    pub env: Vec<String>,
+    /// The same, for values that must not be shown.
+    pub secret_env: Vec<String>,
     pub rtq_command: Option<String>,
     pub rtq_options: Option<Vec<(String, String)>>,
 }
@@ -87,11 +92,24 @@ fn build_spec(options: SubmitOptions) -> Result<Spec> {
     let key = options
         .key
         .unwrap_or_else(|| project::history_key(&project, &cwd, &command.join(" ")));
-    let env: BTreeMap<String, String> = std::env::vars_os()
+    let mut env: BTreeMap<String, String> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         // Windows keeps hidden per-drive variables whose names start with "=".
         .filter(|(k, _)| !k.starts_with('='))
         .collect();
+    for (option, assignments) in [
+        ("--env", &options.env),
+        ("--secret-env", &options.secret_env),
+    ] {
+        for assignment in assignments {
+            // The text is left out: it may be a secret typed without its name.
+            let (name, value) = assignment
+                .split_once('=')
+                .filter(|(name, _)| !name.is_empty())
+                .with_context(|| format!("{option} needs NAME=VALUE"))?;
+            set_variable(&mut env, name, value);
+        }
+    }
     Ok(Spec {
         command,
         shell,
@@ -106,6 +124,15 @@ fn build_spec(options: SubmitOptions) -> Result<Spec> {
         rtq_command: options.rtq_command,
         rtq_options: options.rtq_options,
     })
+}
+
+/// Sets a variable, replacing one of the same name. Windows does not tell
+/// upper and lower case apart in these names.
+fn set_variable(env: &mut BTreeMap<String, String>, name: &str, value: &str) {
+    if cfg!(windows) {
+        env.retain(|old, _| !old.eq_ignore_ascii_case(name));
+    }
+    env.insert(name.to_string(), value.to_string());
 }
 
 pub fn submit(store: &Store, options: SubmitOptions) -> Result<u64> {
@@ -246,7 +273,15 @@ pub fn position(snapshot: &Snapshot, id: u64) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::stop_warning;
+    use super::{BTreeMap, set_variable, stop_warning};
+
+    #[test]
+    fn a_given_variable_replaces_the_inherited_one() {
+        let mut env = BTreeMap::from([("Path".to_string(), "old".to_string())]);
+        set_variable(&mut env, "PATH", "new");
+        assert_eq!(env["PATH"], "new");
+        assert_eq!(env.len(), if cfg!(windows) { 1 } else { 2 });
+    }
 
     #[test]
     fn stopping_is_only_questioned_when_there_are_tasks() {

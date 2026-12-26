@@ -445,3 +445,74 @@ fn a_task_keeps_the_rtq_command_that_added_it() {
         r#"rtq run --name "say hello" --shell "echo hello""#
     );
 }
+
+#[test]
+fn a_task_gets_the_given_variables_and_secrets_are_not_kept() {
+    let rtq = Rtq::new("env");
+    let echo = if cfg!(windows) {
+        "echo %PLAIN% %MY_TOKEN% %HUSH%"
+    } else {
+        "echo $PLAIN $MY_TOKEN $HUSH"
+    };
+    let output = rtq.ok(&[
+        "run",
+        "--env",
+        "PLAIN=seen-value",
+        "--env",
+        "MY_TOKEN=first-hidden",
+        "--secret-env=HUSH=second-hidden",
+        "--shell",
+        echo,
+    ]);
+    // The command has the real values.
+    assert!(
+        output.contains("seen-value first-hidden second-hidden"),
+        "{output}"
+    );
+
+    let status = rtq.ok(&["status", "1", "--json"]);
+    let saved = std::fs::read_to_string(rtq.home.join("tasks/1/task.json")).unwrap();
+    let history = std::fs::read_to_string(rtq.home.join("history.jsonl")).unwrap();
+    for text in [&status, &saved, &history] {
+        assert!(!text.contains("first-hidden"), "{text}");
+        assert!(!text.contains("second-hidden"), "{text}");
+    }
+    assert!(status.contains("MY_TOKEN=****"), "{status}");
+    assert!(status.contains("PLAIN=seen-value"), "{status}");
+
+    // A mistake does not repeat what may be a secret.
+    let refused = rtq.run(&["submit", "--secret-env", "no-name-here", "--shell", "echo"]);
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(121), "{said}");
+    assert!(said.contains("--secret-env needs NAME=VALUE"), "{said}");
+    assert!(!said.contains("no-name-here"), "{said}");
+}
+
+#[test]
+fn given_variables_win_over_inherited_ones_and_find_the_program() {
+    let rtq = Rtq::new("env-path");
+    let tools = rtq.home.join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    // A link on Linux, as running a file that was just written can fail.
+    #[cfg(windows)]
+    std::fs::write(tools.join("rtq-tool.cmd"), "@echo found %RTQ_NO_TRAY%\r\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/bin/sh", tools.join("rtq-tool")).unwrap();
+
+    let path = format!("PATH={}", tools.display());
+    // Every command here inherits RTQ_NO_TRAY=1.
+    let mut args = vec![
+        "run",
+        "--env",
+        &path,
+        "--env",
+        "RTQ_NO_TRAY=given",
+        "--",
+        "rtq-tool",
+    ];
+    if cfg!(unix) {
+        args.extend(["-c", "echo found $RTQ_NO_TRAY"]);
+    }
+    let out = rtq.ok(&args);
+    assert!(out.contains("found given"), "{out}");
+}

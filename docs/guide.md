@@ -71,6 +71,8 @@ Everything after `--` is the program and its arguments. The `--` is required.
 | `--cwd <folder>` | The folder to run in. Default: the current one |
 | `--shell "<line>"` | Run a command line through the shell, instead of `--` and a program |
 | `--key <text>` | Tasks with the same key share their run time history |
+| `--env NAME=VALUE` | Set an [environment variable](#environment-variables) for the command. Repeatable |
+| `--secret-env NAME=VALUE` | The same, and hide the value. Repeatable |
 
 A task runs in that folder with the environment variables it was added from. The
 program is looked up in that `PATH`, so scripts such as `npm.cmd` are found.
@@ -87,6 +89,29 @@ To run PowerShell, name it:
 ```powershell
 rtq run -- powershell -NoProfile -File .\build.ps1
 ```
+
+### Environment variables
+
+A task already gets the variables of the terminal or agent that added it. `--env`
+adds more, and wins over an inherited one, `PATH` included:
+
+```powershell
+rtq run --env RUST_LOG=debug --secret-env DEPLOY=abc123 -- cargo test
+```
+
+A value is hidden, and shown as `****`, when it is given with `--secret-env`, or
+when the name contains `TOKEN`, `SECRET`, `PASS`, `KEY` or `AUTH` in any case.
+This also hides some harmless ones, such as `GIT_AUTHOR_NAME`.
+
+- A hidden value is not in the `rtq` command or the options that are saved and
+  shown, on the web page or by `rtq status`.
+- The command gets the real value. Until the task finishes, it is kept with the
+  rest of its environment in `tasks/<number>/task.json`.
+- What the program prints is not filtered.
+- The value is still in your shell's history, and in the list of running
+  processes while `rtq` adds the task. To avoid that, set the variable in your
+  terminal instead; the task inherits it.
+- Names are matched without regard to case on Windows, and with it on Linux.
 
 Things to know:
 
@@ -287,7 +312,8 @@ Nothing is deleted unless you set a [limit](#settings).
 
 **Secrets:** the environment variables of a task are saved in `task.json` until
 it finishes. Its command and its output are kept for as long as the task is. Do
-not put passwords or tokens on a command line.
+not put passwords or tokens in the command itself; see
+[environment variables](#environment-variables).
 
 Set `RTQ_HOME` to use another folder. Each folder is a separate queue with its
 own background process, and separate queues do not wait for each other.
