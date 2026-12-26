@@ -1,8 +1,13 @@
 # Installing Rusty Task Queue (`rtq`)
 
+- [Install from a GitHub release](#install-from-a-github-release)
 - [Build from source](#build-from-source)
 - [Update from source](#update-from-source)
-- [Install from a GitHub release](#install-from-a-github-release)
+
+## Install from a GitHub release
+
+Not available yet: there are no releases to download. The steps will be described
+here when there are. Until then, [build from source](#build-from-source).
 
 ## Build from source
 
@@ -46,8 +51,3 @@ rtq start
 ```
 
 Your settings, history and logs are kept. Waiting tasks stay in the queue.
-
-## Install from a GitHub release
-
-Not available yet: there are no releases to download. The steps will be described
-here when there are. Until then, [build from source](#build-from-source).
