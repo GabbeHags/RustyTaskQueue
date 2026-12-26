@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use crate::envfile;
 use crate::ipc::{self, Request, Response};
+use crate::lookup;
 use crate::model::{HIDDEN, Resource, Spec, State, is_secret_name, now_ms};
 use crate::project;
 use crate::sched::{self, Snapshot};
@@ -56,6 +58,10 @@ pub(crate) fn spawn_daemon(store: &Store, more: &[&str]) -> Result<()> {
     rtq_sys::spawn_detached(command).context("cannot start the background process")
 }
 
+/// The env file that is looked for from the task's folder upwards. Not `.env`,
+/// which often holds settings and secrets meant for something else.
+const ENV_FILE: &str = ".rtq.env";
+
 pub struct SubmitOptions {
     pub command: Vec<String>,
     pub shell: Option<String>,
@@ -64,8 +70,11 @@ pub struct SubmitOptions {
     pub needs: Vec<Resource>,
     pub estimate_secs: Option<u64>,
     pub key: Option<String>,
+    /// A file of variables for the command, instead of the one that would be
+    /// found.
+    pub env_file: Option<PathBuf>,
     /// `NAME=VALUE` variables for the command, added to those it is submitted
-    /// with.
+    /// with. They win over those of an env file.
     pub env: Vec<String>,
     /// The same, for values that must not be shown.
     pub secret_env: Vec<String>,
@@ -73,7 +82,7 @@ pub struct SubmitOptions {
     pub rtq_options: Option<Vec<(String, String)>>,
 }
 
-fn build_spec(options: SubmitOptions) -> Result<Spec> {
+fn build_spec(store: &Store, options: SubmitOptions) -> Result<Spec> {
     let (command, shell) = match options.shell {
         Some(line) => (vec![line], true),
         None => (options.command, false),
@@ -98,6 +107,14 @@ fn build_spec(options: SubmitOptions) -> Result<Spec> {
         .filter(|(k, _)| !k.starts_with('='))
         .collect();
     let mut set_env = BTreeMap::new();
+    let setting = store.config()?.env_file;
+    if let Some(file) = lookup::find(options.env_file.as_deref(), &cwd, ENV_FILE, &setting)? {
+        let variables = envfile::parse(&file.text)
+            .with_context(|| format!("bad env file {}", file.path.display()))?;
+        for (name, value) in variables {
+            add_variable(&mut env, &mut set_env, name, value, false);
+        }
+    }
     for (option, assignments) in [
         ("--env", &options.env),
         ("--secret-env", &options.secret_env),
@@ -108,9 +125,8 @@ fn build_spec(options: SubmitOptions) -> Result<Spec> {
                 .split_once('=')
                 .filter(|(name, _)| !name.is_empty())
                 .with_context(|| format!("{option} needs NAME=VALUE"))?;
-            set_variable(&mut env, name, value);
-            let hidden = option == "--secret-env" || is_secret_name(name);
-            set_variable(&mut set_env, name, if hidden { HIDDEN } else { value });
+            let secret = option == "--secret-env";
+            add_variable(&mut env, &mut set_env, name, value, secret);
         }
     }
     Ok(Spec {
@@ -131,6 +147,20 @@ fn build_spec(options: SubmitOptions) -> Result<Spec> {
     })
 }
 
+/// Gives the task a variable: `env` gets its value, and `set_env` what may be
+/// shown of it.
+fn add_variable(
+    env: &mut BTreeMap<String, String>,
+    set_env: &mut BTreeMap<String, String>,
+    name: &str,
+    value: &str,
+    secret: bool,
+) {
+    set_variable(env, name, value);
+    let hidden = secret || is_secret_name(name);
+    set_variable(set_env, name, if hidden { HIDDEN } else { value });
+}
+
 /// Sets a variable, replacing one of the same name. Windows does not tell
 /// upper and lower case apart in these names.
 fn set_variable(env: &mut BTreeMap<String, String>, name: &str, value: &str) {
@@ -141,7 +171,7 @@ fn set_variable(env: &mut BTreeMap<String, String>, name: &str, value: &str) {
 }
 
 pub fn submit(store: &Store, options: SubmitOptions) -> Result<u64> {
-    let spec = build_spec(options)?;
+    let spec = build_spec(store, options)?;
     let info = ensure_daemon(store)?;
     match ipc::call(&info, Request::Submit(Box::new(spec)))? {
         Response::Submitted(id) => Ok(id),

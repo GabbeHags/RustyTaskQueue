@@ -667,3 +667,74 @@ fn the_view_of_one_task_has_its_environment_without_secrets() {
     assert!(task.contains(r#"["PLAIN","seen-value"]"#), "{task}");
     assert!(!task.contains("hidden-value"), "{task}");
 }
+
+#[test]
+fn a_task_gets_the_variables_of_one_env_file() {
+    let rtq = Rtq::new("env-file");
+    let project = rtq.home.join("project");
+    let deep = project.join("src");
+    std::fs::create_dir_all(&deep).unwrap();
+    let write = |path: &std::path::Path, text: &str| std::fs::write(path, text).unwrap();
+    // Not looked for.
+    write(&deep.join(".env"), "FROM=plain\n");
+    write(&rtq.home.join("set.env"), "FROM=setting\n");
+    write(&rtq.home.join("given.env"), "FROM=given\n");
+    let echo = if cfg!(windows) {
+        "echo [%FROM%] [%MY_TOKEN%] [%RTQ_NO_TRAY%]"
+    } else {
+        "echo [$FROM] [$MY_TOKEN] [$RTQ_NO_TRAY]"
+    };
+    let cwd = deep.display().to_string();
+    let run = |more: &[&str]| {
+        let mut args = vec!["run", "--cwd", &cwd, "--shell", echo];
+        args.extend(more);
+        rtq.ok(&args)
+    };
+
+    let set = rtq.home.join("set.env").display().to_string();
+    rtq.ok(&["config", "set", "env_file", &set]);
+    assert!(run(&[]).contains("[setting]"));
+
+    write(
+        &project.join(".rtq.env"),
+        "FROM=found\nMY_TOKEN=file-hidden\nRTQ_NO_TRAY=from-file\n",
+    );
+    // The file wins over what is inherited, and the command has the real values.
+    let out = run(&[]);
+    assert!(out.contains("[found] [file-hidden] [from-file]"), "{out}");
+    // `--env` wins over the file.
+    let out = run(&["--env", "FROM=typed"]);
+    assert!(out.contains("[typed] [file-hidden]"), "{out}");
+    // A given path is relative to the caller, not to the task's folder.
+    let out = run(&["--env-file", "given.env"]);
+    assert!(out.contains("[given]"), "{out}");
+
+    let status = rtq.ok(&["status", "2", "--json"]);
+    let saved = std::fs::read_to_string(rtq.home.join("tasks/2/task.json")).unwrap();
+    for text in [&status, &saved] {
+        assert!(!text.contains("file-hidden"), "{text}");
+    }
+    assert!(
+        status.contains("MY_TOKEN=****") || status.contains(r#""MY_TOKEN": "****""#),
+        "{status}"
+    );
+
+    // A chosen file that cannot be used stops the task from being added.
+    let refused = |args: &[&str], says: &str| {
+        let out = rtq.run(args);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(121), "{said}");
+        assert!(said.contains(says), "{said}");
+        assert!(!said.contains("bad-hidden"), "{said}");
+    };
+    refused(
+        &["submit", "--env-file", "missing.env", "--shell", "echo"],
+        "cannot read",
+    );
+    write(&project.join(".rtq.env"), "bad-hidden\n");
+    refused(
+        &["submit", "--cwd", &cwd, "--shell", "echo"],
+        "line 1 is not NAME=VALUE",
+    );
+    assert_eq!(rtq.run(&["status", "5"]).status.code(), Some(127));
+}

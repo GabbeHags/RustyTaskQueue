@@ -57,6 +57,7 @@ run the real program are in `tests/cli.rs`.
 | `sched.rs` | Which task goes next, and the queue as shown. No side effects |
 | `store.rs` | Files under `~/.rtq`, settings and run time history |
 | `lookup.rs` | Which env file or other such file a task takes |
+| `envfile.rs` | The format of an env file |
 | `script.rs` | Which script a command runs, and reading it |
 | `ipc.rs` | Messages to and from the background process |
 
@@ -77,7 +78,7 @@ run the real program are in `tests/cli.rs`.
 - A task's environment may hold secrets. Only the web page's view of one task
   shows it, with values hidden where the name marks them as secret, and the
   values are removed from disk when the task finishes; the names are kept. Values
-  given with `--env` are kept and shown, unless `--secret-env` or the name marks
+  given with `--env` or an env file are kept and shown, unless `--secret-env` or the name marks
   them as secret; hide those before anything is saved.
 - Logs and run times are deleted only over a limit the user set, both unlimited by
   default. A change that deletes anything needs a yes first.

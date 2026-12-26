@@ -4,6 +4,7 @@
 
 pub mod client;
 pub mod daemon;
+mod envfile;
 mod ipc;
 pub mod lookup;
 pub mod model;

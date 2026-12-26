@@ -60,10 +60,13 @@ Options for `submit` and `run`:
 | `--cwd <dir>` | Folder to run in |
 | `--shell "<line>"` | Run a command line through `cmd` (or `sh`) instead of a program |
 | `--key <text>` | Tasks with the same key share run time history |
+| `--env-file <path>` | Add the variables of a file of `NAME=VALUE` lines |
 | `--env NAME=VALUE` | Set an environment variable for the command (repeatable) |
 | `--secret-env NAME=VALUE` | The same, and hide the value (repeatable) |
 
-A task runs in the folder and with the environment it was submitted from. A
+A task runs in the folder and with the environment it was submitted from.
+Variables in a `.rtq.env` file in that folder or above are added to it; see
+[env files](docs/guide.md#env-files). A
 script is read when its task starts, not when it is submitted, so do not reuse a
 temporary script's file name for another task. The web page shows that script, and
 a copy of it is kept with the task.
@@ -141,6 +144,7 @@ cannot send it changes.
 | `web_port` | `7878` | Port of the queue page (applies after a restart) |
 | `keep_logs_gb` | `0` | GB of finished tasks and their logs to keep, such as `0.5`; `0` keeps all |
 | `keep_history` | `0` | Kinds of task to keep run times for; `0` keeps all |
+| `env_file` | empty | Env file for tasks without `--env-file` or `.rtq.env` |
 
 `aging` stops long tasks from waiting forever when the order is `shortest`.
 Each minute a task waits counts as this many minutes off its expected time, which
