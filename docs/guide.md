@@ -146,6 +146,19 @@ from another terminal. `run` prints it before it starts waiting. If you lost it,
 | `--follow` | Print the output while the task runs |
 | `--tail <lines>` | How many lines of output to print at the end. Default 20, `0` for none |
 
+When `--timeout` passes, `rtq` says how far the task has got. For a running task
+that is how long it has run, how long it is expected to take, and the last two
+lines of its output that are not blank (none with `--tail 0`, and `--follow` has
+printed them already). For a waiting task it is its place in the queue, when it
+should start, how long it is expected to run and how long it has waited.
+
+```text
+rtq: task 7 running for 9m 00s of 12m 00s (history)
+   Compiling rtq-web v0.1.0
+   Compiling rtq-cli v0.1.0
+rtq: still not finished; continue with `rtq wait 7`
+```
+
 An agent whose commands are cut off after some minutes should use `--timeout` a
 little below that limit, and call `rtq wait` again after exit code 124.
 

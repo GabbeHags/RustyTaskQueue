@@ -114,6 +114,12 @@ fn tasks_take_turns_and_can_be_cancelled() {
 
     let timed_out = rtq.run(&["wait", &second, "--timeout", "1s"]);
     assert_eq!(timed_out.status.code(), Some(124));
+    let said = String::from_utf8_lossy(&timed_out.stderr);
+    let last = said.lines().rev().nth(1).unwrap();
+    assert!(last.contains("queued at position 1"), "{said}");
+    assert!(last.contains("expected to run unknown time"), "{said}");
+    assert!(last.contains("waiting for "), "{said}");
+    assert!(timed_out.stdout.is_empty());
 
     rtq.ok(&["cancel", &third]);
     assert_eq!(rtq.state(&third), "cancelled");
@@ -122,6 +128,37 @@ fn tasks_take_turns_and_can_be_cancelled() {
     rtq.ok(&["wait", &second]);
     assert_eq!(rtq.run(&["wait", &third]).status.code(), Some(125));
     assert_eq!(rtq.run(&["status", "99"]).status.code(), Some(127));
+}
+
+#[test]
+fn a_timed_out_wait_shows_how_far_a_running_task_has_got() {
+    let rtq = Rtq::new("progress");
+    // Ends on a blank line, which says nothing about how far it has got.
+    let blank = if cfg!(windows) { "echo." } else { "echo" };
+    let command = format!(
+        "echo one&& echo two&& echo three&& {blank}&& {}",
+        sleep_command(30)
+    );
+    let id = rtq.ok(&["submit", "--estimate", "5m", "--shell", &command]);
+    let started = Instant::now();
+    while !rtq.ok(&["logs", &id]).contains("three") {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let timed_out = rtq.run(&["wait", &id, "--timeout", "1s"]);
+    assert_eq!(timed_out.status.code(), Some(124));
+    let said = String::from_utf8_lossy(&timed_out.stderr);
+    let last = said.lines().rev().nth(1).unwrap();
+    assert!(last.contains("running for "), "{said}");
+    assert!(last.contains(" of 5m 00s (guess)"), "{said}");
+    let shown = String::from_utf8_lossy(&timed_out.stdout);
+    let lines: Vec<&str> = shown.lines().map(str::trim).collect();
+    assert_eq!(lines, ["two", "three"]);
+
+    let none = rtq.run(&["wait", &id, "--timeout", "0", "--tail", "0"]);
+    assert_eq!(none.status.code(), Some(124));
+    assert!(none.stdout.is_empty());
 }
 
 #[test]
