@@ -128,6 +128,8 @@ from other computers, and other websites cannot send it changes.
 | `order` | `shortest` | `shortest` or `fifo` |
 | `aging` | `1.0` | Keeps long tasks from waiting forever, see below |
 | `web_port` | `7878` | Port of the queue page (applies after a restart) |
+| `keep_logs_gb` | `0` | GB of finished tasks and their logs to keep, such as `0.5`; `0` keeps all |
+| `keep_history` | `0` | Kinds of task to keep run times for; `0` keeps all |
 
 `aging` stops long tasks from waiting forever when the order is `shortest`.
 Each minute a task waits counts as this many minutes off its expected time, which
@@ -135,11 +137,17 @@ moves it forward in the queue. Higher favours tasks that have waited long, lower
 favours short tasks, and `0` turns it off. It has no effect when the order is
 `fifo`.
 
+Over `keep_logs_gb`, the tasks that finished longest ago are deleted with their
+logs until the rest fit, within seconds of going over, though never sooner than
+10 seconds after they ended. Over `keep_history`, the kind of task whose last successful run is
+oldest is forgotten. Deleting a log keeps the run times. Lowering a limit asks
+first; without a terminal, `rtq config set` needs `--yes`.
+
 ## Files
 
 Everything is under `~/.rtq` (set `RTQ_HOME` to move it): the settings, the run
 time history, and one folder per task with its output. The environment of a task
-is stored there until the task finishes. Nothing is deleted automatically.
+is stored there until the task finishes. Nothing is deleted unless you set a limit.
 
 ## Not yet
 

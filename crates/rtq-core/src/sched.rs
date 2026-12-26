@@ -56,6 +56,32 @@ pub fn order<'a>(
     queued
 }
 
+/// The ids of the finished tasks to delete so that the rest fit in `limit`
+/// bytes, those that finished longest ago first. `tasks` pairs each with its
+/// size. Waiting and running tasks do not count.
+pub fn over_limit<'a>(
+    tasks: impl IntoIterator<Item = (&'a Task, u64)>,
+    limit: Option<u64>,
+) -> Vec<u64> {
+    let Some(limit) = limit else {
+        return Vec::new();
+    };
+    let mut finished: Vec<(&Task, u64)> = tasks
+        .into_iter()
+        .filter(|(t, _)| t.state.is_finished())
+        .collect();
+    finished.sort_by_key(|(t, _)| (t.finished_ms, t.id));
+    let mut total: u64 = finished.iter().map(|(_, bytes)| bytes).sum();
+    let mut over = Vec::new();
+    for (task, bytes) in finished {
+        if total <= limit {
+            break;
+        }
+        total -= bytes;
+        over.push(task.id);
+    }
+    over
+}
 /// One task as shown by `rtq list`, `rtq status` and the web page.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct View {

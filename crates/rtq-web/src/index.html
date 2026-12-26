@@ -207,11 +207,20 @@ function settingRow(s) {
     event.preventDefault();
     result.className = 'meta';
     try {
-      const answer = await fetch('/api/settings', {
+      const send = confirmed => fetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ key: s.key, value: input.value }),
+        body: JSON.stringify({ key: s.key, value: input.value, confirmed }),
       });
+      let answer = await send(false);
+      // The change would delete something, so it needs a yes.
+      if (answer.status === 409) {
+        if (!confirm(await answer.text() + '\n\nSave anyway?')) {
+          result.textContent = 'Not saved.';
+          return;
+        }
+        answer = await send(true);
+      }
       if (!answer.ok) throw new Error(await answer.text());
       input.value = (await answer.json()).find(x => x.key === s.key).value;
       result.textContent = s.needs_restart ? 'Saved. Takes effect when rtq restarts.' : 'Saved.';

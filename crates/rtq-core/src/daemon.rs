@@ -6,14 +6,18 @@ use std::io::Write;
 use std::net::{Ipv4Addr, TcpListener};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
 use crate::ipc::{self, Request, Response};
 use crate::model::{Spec, State, Task, now_ms};
 use crate::sched::{self, Snapshot};
-use crate::store::{DaemonInfo, History, Store, write_replace};
+use crate::store::{self, DaemonInfo, History, Store, write_replace};
 use rtq_sys::ProcessTree;
+
+/// A finished task is not deleted sooner than this after it ended.
+const KEEP_AT_LEAST_MS: u64 = 10_000;
 
 struct Running {
     tree: Arc<ProcessTree>,
@@ -23,6 +27,8 @@ struct Running {
 struct Core {
     tasks: BTreeMap<u64, Task>,
     history: History,
+    /// The disk use of finished tasks, filled in when there is a limit.
+    sizes: BTreeMap<u64, u64>,
     next_id: u64,
     running: BTreeMap<u64, Running>,
     stopping: bool,
@@ -43,6 +49,57 @@ impl Daemon {
     fn save(&self, task: &Task) {
         if let Err(e) = self.store.save_task(task) {
             eprintln!("rtq: cannot save task {}: {e:#}", task.id);
+        }
+    }
+
+    /// Deletes what is over the limits in the settings.
+    fn tidy(&self) {
+        // With settings that cannot be read, nothing is deleted.
+        let Ok(config) = self.store.config() else {
+            return;
+        };
+        let mut core = self.core();
+        let core = &mut *core;
+        if let Some(limit) = store::limit_bytes(config.keep_logs_gb) {
+            let now = now_ms();
+            // A finished task stops growing, so it is measured only once.
+            let settled = |t: &Task| {
+                t.state.is_finished()
+                    && now.saturating_sub(t.finished_ms.unwrap_or(0)) >= KEEP_AT_LEAST_MS
+            };
+            for task in core.tasks.values().filter(|t| settled(t)) {
+                core.sizes
+                    .entry(task.id)
+                    .or_insert_with(|| self.store.task_bytes(task.id));
+            }
+            let sized = core
+                .tasks
+                .values()
+                .filter(|t| t.state.is_finished())
+                .map(|t| {
+                    let bytes = core.sizes.get(&t.id).copied();
+                    (t, bytes.unwrap_or_else(|| self.store.task_bytes(t.id)))
+                });
+            for id in sched::over_limit(sized, Some(limit)) {
+                // Whoever waits for a task must get to see how it ended.
+                if !core.tasks.get(&id).is_some_and(settled) {
+                    continue;
+                }
+                match self.store.remove_task(id) {
+                    Ok(()) => {
+                        core.tasks.remove(&id);
+                        core.sizes.remove(&id);
+                    }
+                    Err(e) => eprintln!("rtq: {e:#}"),
+                }
+            }
+        }
+        let keep = usize::try_from(config.keep_history).unwrap_or(usize::MAX);
+        if keep > 0 && core.history.len() > keep {
+            match self.store.trim_history(keep) {
+                Ok(()) => core.history = self.store.history(),
+                Err(e) => eprintln!("rtq: cannot trim the history: {e:#}"),
+            }
         }
     }
 
@@ -354,6 +411,7 @@ pub fn run(
     }
     let core = Core {
         history: store.history(),
+        sizes: BTreeMap::new(),
         next_id: store.last_id() + 1,
         tasks,
         running: BTreeMap::new(),
@@ -382,6 +440,13 @@ pub fn run(
     std::thread::spawn(move || serve(server, listener, token));
     let scheduler = daemon.clone();
     let handle = std::thread::spawn(move || scheduler.schedule());
+    let tidier = daemon.clone();
+    std::thread::spawn(move || {
+        loop {
+            tidier.tidy();
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
 
     main_thread(&daemon, web_port);
     let _ = handle.join();

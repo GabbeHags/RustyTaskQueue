@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::model::Task;
+use crate::sched;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -26,6 +27,10 @@ pub struct Config {
     /// Seconds of expected run time that one second of waiting makes up for.
     pub aging: f64,
     pub web_port: u16,
+    /// How many GB of finished tasks and their logs to keep; 0 keeps all.
+    pub keep_logs_gb: f64,
+    /// How many kinds of task to keep run times for; 0 keeps all.
+    pub keep_history: u64,
     /// A setting that was removed. It is still read, so that a config file which
     /// has it keeps loading, and it is not written back.
     #[serde(rename = "external_lock", skip_serializing)]
@@ -38,6 +43,8 @@ impl Default for Config {
             order: Order::default(),
             aging: 1.0,
             web_port: 7878,
+            keep_logs_gb: 0.0,
+            keep_history: 0,
             removed_external_lock: serde::de::IgnoredAny,
         }
     }
@@ -77,6 +84,8 @@ impl Config {
             },
             "aging" => self.aging.to_string(),
             "web_port" => self.web_port.to_string(),
+            "keep_logs_gb" => self.keep_logs_gb.to_string(),
+            "keep_history" => self.keep_history.to_string(),
             _ => String::new(),
         }
     }
@@ -109,7 +118,36 @@ impl Config {
                 "number",
                 "The port of this page. If it is taken, or set to 0, a free port is used.",
             ),
+            setting(
+                "keep_logs_gb",
+                "number",
+                "How many GB (1024 MB) of finished tasks and their logs to keep. Decimals such as \
+                 0.5 work. Over the limit, the tasks that finished longest ago are deleted for good, \
+                 also one that is larger than the limit by itself. Running and waiting tasks are \
+                 never removed and do not count. 0 keeps all.",
+            ),
+            setting(
+                "keep_history",
+                "number",
+                "How many kinds of task to keep run times for, which the time estimates use. Over \
+                 the limit, the kind whose last successful run is oldest is forgotten for good. \
+                 0 keeps all.",
+            ),
         ]
+    }
+}
+
+/// The limit in bytes that `keep_logs_gb` stands for; `None` for no limit.
+pub fn limit_bytes(gb: f64) -> Option<u64> {
+    (gb > 0.0).then(|| (gb * f64::from(1u32 << 30)) as u64)
+}
+
+/// A number of bytes as a person would say it.
+fn size(bytes: u64) -> String {
+    let units = [("GB", 1u64 << 30), ("MB", 1 << 20), ("KB", 1 << 10)];
+    match units.iter().find(|(_, unit)| bytes >= *unit) {
+        Some((name, unit)) => format!("{:.1} {name}", bytes as f64 / *unit as f64),
+        None => format!("{bytes} bytes"),
     }
 }
 
@@ -193,14 +231,42 @@ impl Store {
         tasks
     }
 
+    /// How much disk a task takes: its log and what is known about it.
+    pub fn task_bytes(&self, id: u64) -> u64 {
+        fs::read_dir(self.task_dir(id))
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok()?.metadata().ok())
+            .map(|m| m.len())
+            .sum()
+    }
+
+    /// Deletes a task and its log. Its id is not used again.
+    pub fn remove_task(&self, id: u64) -> Result<()> {
+        if id > self.removed_id() {
+            write_replace(&self.home.join("last_id"), id.to_string().as_bytes())?;
+        }
+        let dir = self.task_dir(id);
+        fs::remove_dir_all(&dir).with_context(|| format!("cannot remove {}", dir.display()))
+    }
+
+    /// The highest id among removed tasks.
+    fn removed_id(&self) -> u64 {
+        fs::read_to_string(self.home.join("last_id"))
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
     /// The highest id ever used, including folders without a readable task file.
     pub fn last_id(&self) -> u64 {
-        fs::read_dir(self.home.join("tasks"))
+        let present = fs::read_dir(self.home.join("tasks"))
             .into_iter()
             .flatten()
             .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
             .max()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        present.max(self.removed_id())
     }
 
     pub fn config_file(&self) -> PathBuf {
@@ -219,6 +285,56 @@ impl Store {
     }
 
     pub fn set_config(&self, key: &str, value: &str) -> Result<()> {
+        let config = self.changed_config(key, value)?;
+        write_replace(&self.config_file(), toml::to_string(&config)?.as_bytes())
+    }
+
+    /// What saving a setting would delete, to ask before doing it. `None` when
+    /// it deletes nothing that the current settings would keep.
+    pub fn deletion_warning(&self, key: &str, value: &str) -> Result<Option<String>> {
+        let old = self.config()?;
+        let new = self.changed_config(key, value)?;
+        let extra = |have: usize, keep: u64| match keep {
+            0 => 0,
+            keep => have.saturating_sub(usize::try_from(keep).unwrap_or(usize::MAX)),
+        };
+        Ok(match key {
+            "keep_logs_gb" => {
+                let tasks = self.load_tasks();
+                let sized: Vec<(&Task, u64)> = tasks
+                    .iter()
+                    .filter(|t| t.state.is_finished())
+                    .map(|t| (t, self.task_bytes(t.id)))
+                    .collect();
+                let over = |gb| sched::over_limit(sized.clone(), limit_bytes(gb));
+                let goes = over(new.keep_logs_gb);
+                (goes.len() > over(old.keep_logs_gb).len()).then(|| {
+                    let bytes: u64 = sized
+                        .iter()
+                        .filter(|(t, _)| goes.contains(&t.id))
+                        .map(|(_, bytes)| bytes)
+                        .sum();
+                    let tasks = match goes.len() {
+                        1 => "1 finished task and its log".into(),
+                        n => format!("{n} finished tasks and their logs"),
+                    };
+                    format!("{tasks}, {} in all, will be deleted for good.", size(bytes))
+                })
+            }
+            "keep_history" => {
+                let have = self.history().len();
+                let goes = extra(have, new.keep_history);
+                (goes > extra(have, old.keep_history)).then(|| match goes {
+                    1 => "The run times of 1 kind of task will be deleted for good.".into(),
+                    n => format!("The run times of {n} kinds of task will be deleted for good."),
+                })
+            }
+            _ => None,
+        })
+    }
+
+    /// The current settings with one of them changed.
+    fn changed_config(&self, key: &str, value: &str) -> Result<Config> {
         let mut config = self.config()?;
         match key {
             "order" => {
@@ -235,9 +351,22 @@ impl Store {
                 }
             }
             "web_port" => config.web_port = value.parse().context("web_port is a port number")?,
-            _ => bail!("unknown setting '{key}' (order, aging, web_port)"),
+            "keep_logs_gb" => {
+                config.keep_logs_gb = value.parse().context("keep_logs_gb is a number")?;
+                if !(config.keep_logs_gb >= 0.0 && config.keep_logs_gb.is_finite()) {
+                    bail!("keep_logs_gb must be zero or more");
+                }
+            }
+            "keep_history" => {
+                config.keep_history = value.parse().context("keep_history is a whole number")?;
+            }
+            _ => {
+                bail!(
+                    "unknown setting '{key}' (order, aging, web_port, keep_logs_gb, keep_history)"
+                )
+            }
         }
-        write_replace(&self.config_file(), toml::to_string(&config)?.as_bytes())
+        Ok(config)
     }
 
     /// Records how long a successful task took.
@@ -255,15 +384,37 @@ impl Store {
         Ok(())
     }
 
-    pub fn history(&self) -> History {
+    fn runs(&self) -> Vec<HistoryEntry> {
         let text = fs::read_to_string(self.home.join("history.jsonl")).unwrap_or_default();
-        History::from_runs(text.lines().filter_map(|line| {
-            let entry: HistoryEntry = serde_json::from_str(line).ok()?;
-            Some((entry.key, entry.secs))
-        }))
+        text.lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    pub fn history(&self) -> History {
+        History::from_runs(self.runs().into_iter().map(|e| (e.key, e.secs)))
+    }
+
+    /// Forgets all but the `keep` kinds of task that ran most recently.
+    pub fn trim_history(&self, keep: usize) -> Result<()> {
+        let runs = self.runs();
+        // When each kind last ran; the place in the file settles a tie.
+        let mut last = std::collections::HashMap::new();
+        for (place, run) in runs.iter().enumerate() {
+            last.insert(run.key.as_str(), (run.at_ms, place));
+        }
+        let mut newest: Vec<_> = last.into_iter().collect();
+        newest.sort_by_key(|(_, when)| std::cmp::Reverse(*when));
+        let kept: std::collections::HashSet<&str> =
+            newest.into_iter().take(keep).map(|(key, _)| key).collect();
+        let mut text = String::new();
+        for run in runs.iter().filter(|r| kept.contains(r.key.as_str())) {
+            text.push_str(&serde_json::to_string(run)?);
+            text.push('\n');
+        }
+        write_replace(&self.home.join("history.jsonl"), text.as_bytes())
     }
 }
-
 /// Run times of earlier successful tasks, by key.
 #[derive(Clone, Debug, Default)]
 pub struct History {
@@ -286,6 +437,15 @@ impl History {
         if times.len() > 5 {
             times.remove(0);
         }
+    }
+
+    /// How many kinds of task have run times.
+    pub fn len(&self) -> usize {
+        self.runs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty()
     }
 
     /// The median of the last five runs.
@@ -353,5 +513,45 @@ mod tests {
         assert_eq!(config.order, Order::Fifo);
         assert!(!toml::to_string(&config).unwrap().contains("external_lock"));
         assert!(toml::from_str::<Config>("no_such_setting = 1").is_err());
+    }
+
+    fn scratch(name: &str) -> Store {
+        let home = std::env::temp_dir().join(format!("rtq-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join("tasks")).unwrap();
+        Store { home }
+    }
+
+    #[test]
+    fn trimming_history_forgets_the_kinds_that_ran_longest_ago() {
+        let store = scratch("trim");
+        for (key, at) in [("a", 1), ("b", 2), ("c", 3), ("a", 4)] {
+            store.record_run(key, at, at).unwrap();
+        }
+        assert_eq!(
+            store
+                .deletion_warning("keep_history", "2")
+                .unwrap()
+                .unwrap(),
+            "The run times of 1 kind of task will be deleted for good."
+        );
+        assert_eq!(store.deletion_warning("keep_history", "3").unwrap(), None);
+        assert_eq!(store.deletion_warning("keep_history", "0").unwrap(), None);
+        store.trim_history(2).unwrap();
+        let history = store.history();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history.estimate("b"), None);
+        assert_eq!(history.estimate("a"), Some(4));
+        fs::remove_dir_all(store.home).unwrap();
+    }
+
+    #[test]
+    fn the_id_of_a_removed_task_is_not_used_again() {
+        let store = scratch("ids");
+        fs::create_dir_all(store.task_dir(7)).unwrap();
+        store.remove_task(7).unwrap();
+        assert!(!store.task_dir(7).exists());
+        assert_eq!(store.last_id(), 7);
+        fs::remove_dir_all(store.home).unwrap();
     }
 }
