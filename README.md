@@ -9,6 +9,8 @@ Windows is supported first. The queue, command line and web page are built and
 tested on Linux too. macOS is untested. The tray icon is Windows
 only.
 
+The [user guide](docs/guide.md) describes everything you need to use it.
+
 ## Install
 
 ```powershell

@@ -1,0 +1,370 @@
+# Using Rusty Task Queue (`rtq`)
+
+This guide is for people and AI agents who use `rtq`. To work on `rtq` itself, see
+[CONTRIBUTING.md](../CONTRIBUTING.md).
+
+- [What it is for](#what-it-is-for)
+- [Install and update](#install-and-update)
+- [First steps](#first-steps)
+- [Adding tasks](#adding-tasks)
+- [Waiting for a task](#waiting-for-a-task)
+- [All commands](#all-commands)
+- [Exit codes](#exit-codes)
+- [Which task runs next](#which-task-runs-next)
+- [Time estimates](#time-estimates)
+- [Settings](#settings)
+- [The web page](#the-web-page)
+- [The tray icon](#the-tray-icon)
+- [Stopping, restarting and crashes](#stopping-restarting-and-crashes)
+- [Logs, history and files](#logs-history-and-files)
+- [Windows and Linux](#windows-and-linux)
+- [Tell your agents](#tell-your-agents)
+- [Common problems](#common-problems)
+
+## What it is for
+
+Builds, test suites and benchmarks that run at the same time slow each other
+down, and make measurements noisy. This happens easily when several agents work
+in different worktrees. `rtq` puts such tasks in one queue per user account and
+runs them one at a time. You can see what runs, what waits and how long it is
+expected to take.
+
+`rtq` only controls what is added to it. A command started directly runs at once.
+
+## Install and update
+
+You need [Rust](https://rustup.rs/) 1.101 or newer. In a copy of the repository:
+
+```powershell
+cargo install --path .
+```
+
+This puts `rtq` in Cargo's `bin` folder (`~/.cargo/bin`), which rustup adds to
+your `PATH`.
+
+To update, stop `rtq` first, because a running `rtq` keeps its program file
+locked. Wait until no task is running, then:
+
+```powershell
+rtq stop
+git pull
+cargo install --path .
+rtq start
+```
+
+Your settings, history and logs are kept.
+
+## First steps
+
+```powershell
+rtq submit --name "build" --estimate 4m -- cargo build --release
+```
+
+This adds a task and prints its number, such as `1`, at once. The first task also
+starts `rtq` in the background; there is nothing else to set up.
+
+```powershell
+rtq list
+rtq wait 1
+rtq web
+```
+
+`list` shows the queue, `wait 1` waits for task 1 and prints the end of its
+output, and `web` opens the queue page.
+
+To add a task and wait for it in one go:
+
+```powershell
+rtq run -- cargo test
+```
+
+## Adding tasks
+
+```text
+rtq submit [options] -- <program> [arguments]
+rtq run    [options] -- <program> [arguments]
+```
+
+Everything after `--` is the program and its arguments. The `--` is required.
+
+| Option | Meaning |
+| --- | --- |
+| `--name <title>` | A short title for the queue. Without it the command is shown |
+| `--estimate <time>` | Your guess of the run time: `45s`, `5m`, `1h30m`, or seconds |
+| `--needs cpu,gpu,disk` | What the task is heavy on. It is only shown, and does not change what runs |
+| `--cwd <folder>` | The folder to run in. Default: the current one |
+| `--shell "<line>"` | Run a command line through the shell, instead of `--` and a program |
+| `--key <text>` | Tasks with the same key share their run time history |
+
+A task runs in that folder with the environment variables it was added from. The
+program is looked up in that `PATH`, so scripts such as `npm.cmd` are found.
+
+Use `--shell` for things only a shell can do, such as `&&`, pipes or redirection:
+
+```powershell
+rtq run --shell "cargo build && cargo test"
+```
+
+On Windows the line runs in `cmd`, not in PowerShell. On Linux it runs in `sh`.
+To run PowerShell, name it:
+
+```powershell
+rtq run -- powershell -NoProfile -File .\build.ps1
+```
+
+Things to know:
+
+- A task cannot ask you anything. It gets no input.
+- A script or file is read when its task starts, not when it is added. Do not
+  change it, or reuse its name for another task, while it waits.
+- A task must not add another task and wait for it. The second one cannot start
+  before the first ends, so both wait for ever.
+
+## Waiting for a task
+
+A task belongs to `rtq`, not to the terminal or agent that added it. Closing the
+terminal, pressing Ctrl+C on `wait` or losing the agent does not stop it.
+
+```powershell
+rtq wait 7 --timeout 9m
+```
+
+The number printed when a task is added is all you need to pick it up again, also
+from another terminal. `run` prints it before it starts waiting. If you lost it,
+`rtq list` shows it.
+
+| Option of `run` and `wait` | Meaning |
+| --- | --- |
+| `--timeout <time>` | Give up waiting after this long, with exit code 124. The task goes on |
+| `--follow` | Print the output while the task runs |
+| `--tail <lines>` | How many lines of output to print at the end. Default 20, `0` for none |
+
+An agent whose commands are cut off after some minutes should use `--timeout` a
+little below that limit, and call `rtq wait` again after exit code 124.
+
+## All commands
+
+| Command | What it does |
+| --- | --- |
+| `rtq submit [options] -- <program> [args]` | Add a task and print its number |
+| `rtq run [options] -- <program> [args]` | Add a task and wait for it |
+| `rtq wait <number> [--timeout 9m] [--follow] [--tail 20]` | Wait for a task |
+| `rtq list [--finished 5] [--json]` | Running, waiting and recently finished tasks. `rtq queue` is the same |
+| `rtq status <number> [--json]` | One task |
+| `rtq logs <number> [--tail 50]` | A task's output, all of it unless `--tail` is given |
+| `rtq cancel <number>...` | Remove waiting tasks, or stop the running one |
+| `rtq web [--print]` | Open the queue page, or only print its address |
+| `rtq start` | Start the background process |
+| `rtq stop [--yes]` | Stop the background process and the running task |
+| `rtq config` | Show the settings, each with a description |
+| `rtq config set <key> <value> [--yes]` | Change a setting |
+| `rtq --version` | The version |
+
+`rtq help <command>` lists the options of a command.
+
+`list`, `status`, `logs`, `wait` and `config` do not start `rtq`. When it is not
+running they read what is on disk. `submit`, `run`, `web` and `start` start it.
+
+`--json` gives the same information for programs to read. There, `command` is
+what ran and `rtq_command` is the `rtq` command that added the task.
+
+## Exit codes
+
+`run` and `wait` end with these:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | The task succeeded |
+| 121 | `rtq` could not do it, or is not running |
+| 124 | `--timeout` passed. The task is still waiting or running |
+| 125 | The task was cancelled or interrupted |
+| 127 | There is no task with that number |
+| other | The task failed; this is its own exit code, or 1 if it could not start |
+
+A task's own exit code may be one of these numbers. The line `rtq` prints says
+which it was. A mistake in the `rtq` command itself, such as an unknown option,
+gives 2.
+
+A task ends as one of: `succeeded`, `failed`, `cancelled`, or `interrupted`
+(`rtq` stopped while it ran). A task that ended is not started again; add it anew.
+
+## Which task runs next
+
+Only one task runs at a time. The running one is never paused or pushed aside.
+The setting `order` decides which waiting task is next:
+
+- `shortest` (default): the one with the shortest expected time. So that long
+  tasks also get their turn, waiting counts: each minute a task has waited takes
+  `aging` minutes off its expected time. A task with no expected time is placed
+  in the middle of the known ones.
+- `fifo`: first in, first out.
+
+For example, with `aging` at 1, a 10 minute task that has waited 8 minutes goes
+before a new 3 minute task.
+
+## Time estimates
+
+The expected time of a task is, in this order:
+
+1. your `--estimate`;
+2. else the median of the last five successful runs with the same key;
+3. else unknown.
+
+The key is by default made of the repository, the folder inside it and the
+command. All worktrees of one repository therefore share history. Outside a git
+repository it is the folder and the command. If the command differs each time,
+for example because it names a temporary file, give a `--key`.
+
+A task that runs longer than expected is marked late. Nothing is stopped for you.
+The times shown for when a waiting task starts are guesses, and say "at least"
+when a task ahead has no estimate or is late.
+
+## Settings
+
+Change them on the web page (tab `Settings`) or with `rtq config set`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `order` | `shortest` | `shortest` or `fifo`, see [above](#which-task-runs-next) |
+| `aging` | `1` | How much waiting counts in the `shortest` order. `0` turns it off. Not used with `fifo` |
+| `web_port` | `7878` | The port of the web page. If it is taken, or `0`, a free port is used. Applies after a restart |
+| `keep_logs_gb` | `0` | How many GB of finished tasks and logs to keep, such as `0.5`. `0` keeps all |
+| `keep_history` | `0` | How many kinds of task keep their run times. `0` keeps all |
+
+```powershell
+rtq config set keep_logs_gb 2
+```
+
+The two limits delete for good:
+
+- Over `keep_logs_gb`, the tasks that finished longest ago are removed with their
+  logs until the rest fit, also a single one that is larger than the limit.
+  Waiting and running tasks are not counted or removed, and a task is kept for at
+  least 10 seconds after it ends.
+- Over `keep_history`, the kind of task whose last successful run is oldest is
+  forgotten, so it has no estimate next time. Removing logs does not remove run
+  times.
+
+A change that would delete something asks first. Where nobody can answer, such as
+when an agent runs it, `rtq config set` changes nothing unless given `--yes`.
+
+The settings are kept in `config.toml` in the [`rtq` folder](#logs-history-and-files).
+
+## The web page
+
+Open it with `rtq web` or from the tray icon. It is normally at
+<http://127.0.0.1:7878/>. It is only reachable from your own computer.
+
+- **Queue** shows what is running, what is waiting and everything finished.
+  Click a task to see its details: state, the command that ran, the `rtq` command
+  that added it, folder, branch, times and output.
+- **Settings** changes the settings.
+- **Restart** and **Stop** act on `rtq` itself, and ask first when tasks are
+  running or waiting. After a restart the page reconnects by itself. After a
+  stop, start `rtq` again with `rtq start`.
+
+The page cannot add, cancel or reorder tasks.
+
+The `rtq` command of a task is put together from what `rtq` received, so quotes
+can differ from what you typed. Tasks added with an older version say
+`Not recorded`.
+
+## The tray icon
+
+On Windows, `rtq` shows an icon in the notification area. It is green while a
+task runs. Its menu shows how many tasks run and wait, opens the queue page
+(as does a double-click) and has `Exit`, which stops `rtq`.
+
+Set the environment variable `RTQ_NO_TRAY` before `rtq` starts to have no icon.
+
+## Stopping, restarting and crashes
+
+`rtq stop`, `Exit` in the tray and `Stop` or `Restart` on the web page all stop
+the running task. It ends as `interrupted`. Waiting tasks stay, and run when
+`rtq` runs again.
+
+When tasks are running or waiting, you are asked first. Where nobody can answer,
+`rtq stop` leaves `rtq` running; `rtq stop --yes` stops without asking.
+
+Cancel one task with `rtq cancel <number>`. This also ends the programs that task
+started.
+
+`rtq` does not start by itself after you restart the computer. The next
+`rtq start`, `submit`, `run` or `web` starts it, and the waiting tasks run.
+
+If `rtq` ends unexpectedly, the task that was running is marked `interrupted` the
+next time. On Windows its programs end with `rtq`. On Linux they may keep
+running, so look for them before you add the task again.
+
+## Logs, history and files
+
+Everything is in the folder `.rtq` in your home folder:
+
+| Path | Contents |
+| --- | --- |
+| `config.toml` | The settings |
+| `history.jsonl` | Run times of successful tasks |
+| `tasks/<number>/output.log` | A task's output, normal and error output together |
+| `tasks/<number>/task.json` | What was asked and how it went |
+
+Nothing is deleted unless you set a [limit](#settings).
+
+**Secrets:** the environment variables of a task are saved in `task.json` until
+it finishes. Its command and its output are kept for as long as the task is. Do
+not put passwords or tokens on a command line.
+
+Set `RTQ_HOME` to use another folder. Each folder is a separate queue with its
+own background process, and separate queues do not wait for each other.
+
+## Windows and Linux
+
+| | Windows | Linux |
+| --- | --- | --- |
+| Queue, commands and web page | Yes | Yes |
+| Tray icon | Yes | No; use `rtq stop` or the web page |
+| `--shell` runs in | `cmd` | `sh` |
+| Tasks end if `rtq` crashes | Yes | No |
+
+macOS is untested.
+
+## Tell your agents
+
+Add this to your agents' instruction file, for example `AGENTS.md`:
+
+```markdown
+## Heavy tasks go through rtq
+
+Run builds, test suites, benchmarks and other heavy work through `rtq`, never
+directly, so they take turns across all agents and worktrees.
+
+- `rtq run --name "<short title>" --estimate <time> --timeout 9m -- <program> <args>`
+- Exit code 124 means it is not finished. Run `rtq wait <number> --timeout 9m`
+  again. Do not add the task a second time.
+- `--estimate` is optional. Leave it out when you have no idea.
+- When a script has a temporary name, add `--key <stable name>`.
+- Do not queue a task from inside another task: it would wait for itself.
+```
+
+## Common problems
+
+**`unexpected argument ... found`.** The `--` before the program is missing. A
+PowerShell function or script that passes arguments on can remove it; write it as
+`'--'` there.
+
+**A task never starts.** Look at `rtq list`. Another task is running, perhaps one
+that hangs or waits for input it cannot get. `rtq cancel <number>` stops it.
+
+**`cannot find the program`.** The program is not on the `PATH` of the terminal
+that added the task. Commands built into a shell, such as `echo` or `dir`, need
+`--shell`.
+
+**`rtq is not running, so task <number> cannot progress`.** It was stopped while
+you waited. `rtq start` starts it again.
+
+**`cargo install` says access is denied.** `rtq` is running. Run `rtq stop`.
+
+**The page is not at port 7878.** Another program uses the port. `rtq web --print`
+gives the right address.
+
+**A task has no estimate although it ran before.** Only successful runs count,
+and the key must be the same: same repository, folder and command.
