@@ -5,6 +5,7 @@
 pub mod client;
 pub mod daemon;
 mod ipc;
+pub mod lookup;
 pub mod model;
 mod project;
 pub mod sched;
