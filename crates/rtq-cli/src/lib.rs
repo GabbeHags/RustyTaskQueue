@@ -150,6 +150,9 @@ enum Commands {
         /// Started by another command: say and open nothing
         #[arg(long)]
         background: bool,
+        /// Wait for the one that is running to end, to take its place
+        #[arg(long)]
+        take_over: bool,
     },
 }
 
@@ -369,12 +372,23 @@ fn execute(command: Commands) -> Result<i32> {
                 println!("{} = {value}", setting.key);
             }
         }
-        Commands::Daemon { background } => {
-            let started = daemon::run(store.clone(), rtq_web::start, |daemon, web_port| {
-                if std::env::var_os("RTQ_NO_TRAY").is_none() {
-                    rtq_tray::run(daemon, web_port);
-                }
-            })?;
+        Commands::Daemon {
+            background,
+            take_over,
+        } => {
+            if background {
+                daemon::detached();
+            }
+            let started = daemon::run(
+                store.clone(),
+                take_over,
+                rtq_web::start,
+                |daemon, web_port| {
+                    if std::env::var_os("RTQ_NO_TRAY").is_none() {
+                        rtq_tray::run(daemon, web_port);
+                    }
+                },
+            )?;
             // Only one runs at a time: a second one points to the first and ends.
             if !started && !background {
                 return say_running(&store);

@@ -349,3 +349,86 @@ fn a_limit_deletes_the_oldest_tasks_only_after_a_yes() {
     rtq.ok(&["stop", "--yes"]);
     assert_eq!(rtq.ok(&["submit", "--shell", "echo four"]), "4");
 }
+
+#[test]
+fn the_page_can_restart_and_stop_rtq() {
+    let rtq = Rtq::new("control");
+    // A fixed port, so the page stays at the same address over a restart.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    rtq.ok(&["config", "set", "web_port", &port.to_string()]);
+    let running = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
+    rtq.until(&running, "running");
+    let later = rtq.ok(&["submit", "--shell", "echo later"]);
+    let address = format!("127.0.0.1:{port}");
+    let send = |request: String| {
+        let mut stream = TcpStream::connect(&address).ok()?;
+        stream.write_all(request.as_bytes()).ok()?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).ok()?;
+        Some(answer)
+    };
+    let post = |origin: &str, body: &str| {
+        send(format!(
+            "POST /api/control HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .unwrap()
+    };
+    let pid = || {
+        let answer = send(format!(
+            "GET /api/instance HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        ))?;
+        answer
+            .split_once("\"pid\":")
+            .map(|(_, rest)| rest.to_string())
+    };
+    let own = format!("http://{address}");
+
+    let stop = r#"{"action":"stop","confirmed":true}"#;
+    assert!(post("http://attacker.example", stop).starts_with("HTTP/1.1 403"));
+    let asked = post(&own, r#"{"action":"restart"}"#);
+    assert!(asked.starts_with("HTTP/1.1 409"), "{asked}");
+    assert!(asked.contains("run after the restart"), "{asked}");
+    assert_eq!(rtq.state(&running), "running");
+
+    // A browser keeps a connection open between requests. It has to end with
+    // the process that accepted it, or the page waits on it for good.
+    let mut kept = TcpStream::connect(&address).unwrap();
+    kept.set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let ask = format!("GET /api/instance HTTP/1.1\r\nHost: {address}\r\n\r\n");
+    kept.write_all(ask.as_bytes()).unwrap();
+    assert!(kept.read(&mut [0; 1024]).unwrap() > 0);
+
+    let first = pid().unwrap();
+    let restarted = post(&own, r#"{"action":"restart","confirmed":true}"#);
+    assert!(restarted.starts_with("HTTP/1.1 200"), "{restarted}");
+    let started = Instant::now();
+    while pid().is_none_or(|now| now == first) {
+        assert!(started.elapsed() < Duration::from_secs(20), "no restart");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(rtq.state(&running), "interrupted");
+    let mut rest = Vec::new();
+    if let Err(e) = kept.read_to_end(&mut rest) {
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        assert!(!matches!(e.kind(), TimedOut | WouldBlock), "still open");
+    }
+    // What waited runs in the new process.
+    rtq.ok(&["wait", &later]);
+
+    // With nothing queued, stopping needs no confirmation.
+    let stopped = post(&own, r#"{"action":"stop"}"#);
+    assert!(stopped.starts_with("HTTP/1.1 200"), "{stopped}");
+    let started = Instant::now();
+    while !rtq.ok(&["list"]).contains("rtq is not running") {
+        assert!(started.elapsed() < Duration::from_secs(20), "no stop");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}

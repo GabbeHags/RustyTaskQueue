@@ -33,13 +33,7 @@ pub fn ensure_daemon(store: &Store) -> Result<DaemonInfo> {
         return Ok(info);
     }
     store.config()?;
-    let mut command = Command::new(std::env::current_exe()?);
-    command
-        .args(["daemon", "--background"])
-        .env("RTQ_HOME", &store.home)
-        // Not the caller's folder: Windows cannot delete a folder in use.
-        .current_dir(&store.home);
-    rtq_sys::spawn_detached(command).context("cannot start the background process")?;
+    spawn_daemon(store, &[])?;
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(15) {
         std::thread::sleep(Duration::from_millis(100));
@@ -48,6 +42,18 @@ pub fn ensure_daemon(store: &Store) -> Result<DaemonInfo> {
         }
     }
     bail!("the background process did not start; run `rtq daemon` to see why")
+}
+
+/// Starts a background process without waiting for it.
+pub(crate) fn spawn_daemon(store: &Store, more: &[&str]) -> Result<()> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args(["daemon", "--background"])
+        .args(more)
+        .env("RTQ_HOME", &store.home)
+        // Not the caller's folder: Windows cannot delete a folder in use.
+        .current_dir(&store.home);
+    rtq_sys::spawn_detached(command).context("cannot start the background process")
 }
 
 pub struct SubmitOptions {
@@ -163,6 +169,19 @@ pub fn cancel(store: &Store, id: u64) -> Result<String> {
 /// What stopping now would do to the tasks, to ask before doing it. `None` when
 /// nothing runs or waits.
 pub fn stop_warning(running: usize, waiting: usize) -> Option<String> {
+    warning(running, waiting, "will stay queued until rtq starts again")
+}
+
+/// The same, for stopping and starting again at once.
+pub fn restart_warning(running: usize, waiting: usize) -> Option<String> {
+    warning(
+        running,
+        waiting,
+        "will stay queued and run after the restart",
+    )
+}
+
+fn warning(running: usize, waiting: usize, then: &str) -> Option<String> {
     if running + waiting == 0 {
         return None;
     }
@@ -175,10 +194,7 @@ pub fn stop_warning(running: usize, waiting: usize) -> Option<String> {
         ));
     }
     if waiting > 0 {
-        lines.push(format!(
-            "{waiting} {} waiting and will stay queued until rtq starts again.",
-            plural(waiting)
-        ));
+        lines.push(format!("{waiting} {} waiting and {then}.", plural(waiting)));
     }
     Some(lines.join("\n"))
 }

@@ -6,10 +6,11 @@ use std::io::Write;
 use std::net::{Ipv4Addr, TcpListener};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
+use crate::client;
 use crate::ipc::{self, Request, Response};
 use crate::model::{Spec, State, Task, now_ms};
 use crate::sched::{self, Snapshot};
@@ -165,6 +166,21 @@ impl Daemon {
     /// Stops the running task and ends this process. Queued tasks stay on disk
     /// and run the next time rtq starts.
     pub fn shutdown(&self) -> ! {
+        self.stop_tasks();
+        std::process::exit(0);
+    }
+
+    /// Like `shutdown`, and then another background process takes over. It
+    /// waits for this one to be gone, so only one runs at a time.
+    pub fn restart(&self) -> ! {
+        self.stop_tasks();
+        if let Err(e) = client::spawn_daemon(&self.store, &["--take-over"]) {
+            eprintln!("rtq: cannot restart: {e:#}");
+        }
+        std::process::exit(0);
+    }
+
+    fn stop_tasks(&self) {
         {
             let mut core = self.core();
             core.stopping = true;
@@ -179,7 +195,6 @@ impl Daemon {
             }
             let _ = std::fs::remove_file(self.store.daemon_file());
         }
-        std::process::exit(0);
     }
 
     fn schedule(&self) {
@@ -382,20 +397,32 @@ fn serve(daemon: Arc<Daemon>, listener: TcpListener, token: String) {
     }
 }
 
+/// To be called first in a process started in the background: it has no
+/// console or pipes of its own to print to.
+pub fn detached() {
+    rtq_sys::close_std_handles();
+}
+
 /// Runs until stopped. Only one instance per queue runs at a time: returns
-/// `false` at once if another holds the lock.
+/// `false` if another holds the lock, at once, or with `take_over` after giving
+/// it some seconds to end.
 ///
 /// `start_web` starts the web page on the wanted port and returns the port it
 /// got. `main_thread` gets the main thread, which a tray icon needs; when it
 /// returns, the queue carries on without it.
 pub fn run(
     store: Store,
+    take_over: bool,
     start_web: impl FnOnce(Arc<Daemon>, u16) -> Result<u16>,
     main_thread: impl FnOnce(&Daemon, u16),
 ) -> Result<bool> {
     let lock = File::create(store.daemon_lock())?;
-    if lock.try_lock().is_err() {
-        return Ok(false);
+    let asked = Instant::now();
+    while lock.try_lock().is_err() {
+        if !take_over || asked.elapsed() > Duration::from_secs(15) {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
     let config = store.config()?;
 

@@ -17,11 +17,9 @@ mod windows {
     use std::os::windows::process::CommandExt;
     use std::process::{Child, Command, Stdio};
 
-    use windows_sys::Win32::Foundation::{
-        HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
-    };
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Console::{
-        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -138,15 +136,12 @@ mod windows {
 
     /// Starts a process that outlives the one that starts it.
     pub fn spawn_detached(mut command: Command) -> io::Result<()> {
-        // Otherwise the new process inherits the caller's output pipes, and a
-        // caller that reads them to the end waits for as long as it lives.
-        for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-            // SAFETY: changing a flag on our own handles; failure is harmless.
-            let handle = unsafe { GetStdHandle(id) };
-            // SAFETY: as above.
-            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
-        }
+        // The new process gets none of our handles. It would otherwise hold the
+        // caller's output pipes open, so that a caller reading them to the end
+        // waits for as long as it lives, and keep the web connections of the
+        // process it replaces from closing.
         command
+            .inherit_handles(false)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -159,6 +154,17 @@ mod windows {
             command.spawn()?;
         }
         Ok(())
+    }
+
+    /// For a process started by `spawn_detached`: its standard handle values
+    /// stand for nothing it was given, so it lets go of them and what it prints
+    /// is dropped.
+    pub fn close_std_handles() {
+        for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: only changes which handle the process uses for this; a
+            // null handle means none, and nothing is closed.
+            unsafe { SetStdHandle(id, std::ptr::null_mut()) };
+        }
     }
 
     /// Shows a yes or no question in a window of its own, with "No" selected,
@@ -219,6 +225,9 @@ mod unix {
 
         pub fn release(self) {}
     }
+
+    /// Nothing to do here: the handles given by `spawn_detached` are real ones.
+    pub fn close_std_handles() {}
 
     pub fn spawn_detached(mut command: Command) -> io::Result<()> {
         command
