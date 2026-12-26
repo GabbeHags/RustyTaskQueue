@@ -1,0 +1,53 @@
+# Installing Rusty Task Queue (`rtq`)
+
+- [Build from source](#build-from-source)
+- [Update from source](#update-from-source)
+- [Install from a GitHub release](#install-from-a-github-release)
+
+## Build from source
+
+You need:
+
+- [Git](https://git-scm.com/downloads).
+- [Rust](https://rustup.rs/) 1.101 or newer. If you already have Rust, run
+  `rustup update stable`.
+- A linker. On Windows, the Rust installer offers to install the Visual Studio
+  build tools. On Linux, install your distribution's C build tools, such as
+  `build-essential` on Debian and Ubuntu.
+
+Get the code and install it:
+
+```powershell
+git clone https://github.com/GabbeHags/RustyTaskQueue.git
+cd RustyTaskQueue
+cargo install --path .
+```
+
+This builds everything and puts `rtq` in Cargo's `bin` folder (`~/.cargo/bin`).
+The Rust installer adds that folder to your `PATH`. Open a new terminal and check
+that it works:
+
+```powershell
+rtq --version
+```
+
+## Update from source
+
+A running `rtq` keeps its program file locked, so it has to be stopped first.
+Stopping also stops the running task, so wait until `rtq list` shows none.
+
+In your copy of the repository:
+
+```powershell
+rtq stop
+git pull
+cargo install --path .
+rtq start
+```
+
+Your settings, history and logs are kept. Waiting tasks stay in the queue.
+
+## Install from a GitHub release
+
+Not available yet: there are no releases to download. The steps will be described
+here when there are. Until then, [build from source](#build-from-source).
