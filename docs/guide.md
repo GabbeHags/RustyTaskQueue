@@ -81,6 +81,7 @@ Everything after `--` is the program and its arguments. The `--` is required.
 | `--cwd <folder>` | The folder to run in. Default: the current one |
 | `--shell "<line>"` | Run a command line through the shell, instead of `--` and a program |
 | `--key <text>` | Tasks with the same key share their run time history |
+| `--env-file <path>` | Add the variables of an [env file](#env-files) |
 | `--env NAME=VALUE` | Set an [environment variable](#environment-variables) for the command. Repeatable |
 | `--secret-env NAME=VALUE` | The same, and hide the value. Repeatable |
 
@@ -102,15 +103,16 @@ rtq run -- powershell -NoProfile -File .\build.ps1
 
 ### Environment variables
 
-A task already gets the variables of the terminal or agent that added it. `--env`
-adds more, and wins over an inherited one, `PATH` included:
+A task already gets the variables of the terminal or agent that added it. An
+[env file](#env-files) and `--env` add more. `--env` wins over both, also for
+`PATH`:
 
 ```powershell
 rtq run --env RUST_LOG=debug --secret-env DEPLOY=abc123 -- cargo test
 ```
 
 A value is hidden, and shown as `****`, when it is given with `--secret-env`, or
-when the name contains `TOKEN`, `SECRET`, `PASS`, `KEY` or `AUTH` in any case.
+when the name, also one from an env file, contains `TOKEN`, `SECRET`, `PASS`, `KEY` or `AUTH` in any case.
 This also hides some harmless ones, such as `GIT_AUTHOR_NAME`.
 
 - A hidden value is not in the `rtq` command or the options that are saved and
@@ -123,11 +125,47 @@ This also hides some harmless ones, such as `GIT_AUTHOR_NAME`.
   terminal instead; the task inherits it.
 - Names are matched without regard to case on Windows, and with it on Linux.
 
-On the web page, a task's view lists the variables set with these two options. A
-drop-down below holds every variable of the task. An inherited one is shown as
+On the web page, a task's view lists the variables set with these two options or
+by an env file. A drop-down below holds every variable of the task. An inherited one is shown as
 `****` if its name marks it as secret, **but any other secret you have in your
 environment is shown as it is**. Once the task has finished, only the names of
 inherited variables are kept.
+
+### Env files
+
+Variables that every build in a project should get, such as those of a compiler
+cache, can be kept in a file instead of being set in each shell. Put a file called
+`.rtq.env` in the project's folder:
+
+```text
+# Lines that start with # are comments.
+RUSTC_WRAPPER=sccache
+RUST_TEST_THREADS=4
+CARGO_TARGET_DIR="D:\shared target"
+```
+
+A task takes one file, the first of these. Files are never merged.
+
+1. The file given with `--env-file <path>`, relative to where you are.
+2. Else the first `.rtq.env` found in the task's folder (`--cwd`) or a folder
+   above it.
+3. Else the file named in the setting `env_file`, which is a full path.
+
+A plain `.env` is not looked for, as it often holds settings and secrets meant for
+something else. Name it with `--env-file .env` if you want it.
+
+- A variable of the file wins over an inherited one, and `--env` and
+  `--secret-env` win over the file.
+- Each line is `NAME=VALUE`, and may start with `export `. A value is taken as
+  written: there are no escapes and no `$NAME` or `%NAME%` expansion.
+- Quotes around a whole value are removed. Without them, a `#` after a space
+  starts a comment. A value cannot span lines.
+- The file is UTF-8. It is read when the task is added, so later changes do not
+  reach that task.
+- If the chosen file cannot be read, or has a line of another form, the task is
+  not added.
+- A `.rtq.env` that came with a folder can set any variable, `PATH` included.
+  Look at it before you run tasks in a folder that you do not trust.
 
 Things to know:
 
@@ -260,6 +298,7 @@ Change them on the web page (tab `Settings`) or with `rtq config set`.
 | `web_port` | `7878` | The port of the web page. If it is taken, or `0`, a free port is used. Applies after a restart |
 | `keep_logs_gb` | `0` | How many GB of finished tasks and logs to keep, such as `0.5`. `0` keeps all |
 | `keep_history` | `0` | How many kinds of task keep their run times. `0` keeps all |
+| `env_file` | empty | The full path of an [env file](#env-files) for tasks that have no other |
 
 ```powershell
 rtq config set keep_logs_gb 2

@@ -78,8 +78,8 @@ pub struct Spec {
     pub branch: Option<String>,
     /// The submitter's environment. Removed from disk when the task finishes.
     pub env: Option<BTreeMap<String, String>>,
-    /// The variables given with `--env` or `--secret-env`, as they may be
-    /// shown: hidden values are already replaced.
+    /// The variables given with `--env`, `--secret-env` or an env file, as they
+    /// may be shown: hidden values are already replaced.
     #[serde(default)]
     pub set_env: BTreeMap<String, String>,
     /// The names in `env`, kept once that is removed.

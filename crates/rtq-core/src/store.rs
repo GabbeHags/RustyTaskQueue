@@ -32,6 +32,8 @@ pub struct Config {
     pub keep_logs_gb: f64,
     /// How many kinds of task to keep run times for; 0 keeps all.
     pub keep_history: u64,
+    /// The env file of tasks that have none of their own; empty for none.
+    pub env_file: String,
     /// A setting that was removed. It is still read, so that a config file which
     /// has it keeps loading, and it is not written back.
     #[serde(rename = "external_lock", skip_serializing)]
@@ -46,6 +48,7 @@ impl Default for Config {
             web_port: 7878,
             keep_logs_gb: 0.0,
             keep_history: 0,
+            env_file: String::new(),
             removed_external_lock: serde::de::IgnoredAny,
         }
     }
@@ -87,6 +90,7 @@ impl Config {
             "web_port" => self.web_port.to_string(),
             "keep_logs_gb" => self.keep_logs_gb.to_string(),
             "keep_history" => self.keep_history.to_string(),
+            "env_file" => self.env_file.clone(),
             _ => String::new(),
         }
     }
@@ -133,6 +137,13 @@ impl Config {
                 "How many kinds of task to keep run times for, which the time estimates use. Over \
                  the limit, the kind whose last successful run is oldest is forgotten for good. \
                  0 keeps all.",
+            ),
+            setting(
+                "env_file",
+                "text",
+                "The full path of a file of NAME=VALUE lines, whose variables are added to a new \
+                 task. It is only used when the task has no --env-file and there is no .rtq.env in \
+                 its folder or above. Empty for none.",
             ),
         ]
     }
@@ -376,11 +387,16 @@ impl Store {
             "keep_history" => {
                 config.keep_history = value.parse().context("keep_history is a whole number")?;
             }
-            _ => {
-                bail!(
-                    "unknown setting '{key}' (order, aging, web_port, keep_logs_gb, keep_history)"
-                )
+            "env_file" => {
+                if !value.is_empty() && !Path::new(value).is_absolute() {
+                    bail!("env_file is a full path, or empty");
+                }
+                config.env_file = value.to_string();
             }
+            _ => bail!(
+                "unknown setting '{key}' \
+                 (order, aging, web_port, keep_logs_gb, keep_history, env_file)"
+            ),
         }
         Ok(config)
     }

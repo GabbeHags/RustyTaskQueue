@@ -62,6 +62,9 @@ struct TaskArgs {
     /// Tasks with the same key share run time history (default: repository and command)
     #[arg(long)]
     key: Option<String>,
+    /// Add the variables of this file instead of those of `.rtq.env`
+    #[arg(long, value_name = "PATH")]
+    env_file: Option<PathBuf>,
     /// Set an environment variable for the command (repeatable)
     #[arg(long, value_name = "NAME=VALUE")]
     env: Vec<String>,
@@ -165,7 +168,7 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum ConfigAction {
-    /// Set order, aging, web_port, keep_logs_gb or keep_history
+    /// Set order, aging, web_port, keep_logs_gb, keep_history or env_file
     Set {
         key: String,
         value: String,
@@ -184,6 +187,7 @@ fn options(task: TaskArgs) -> SubmitOptions {
         needs: task.needs.into_iter().map(Resource::from).collect(),
         estimate_secs: task.estimate,
         key: task.key,
+        env_file: task.env_file,
         env: task.env,
         secret_env: task.secret_env,
         rtq_command: Some(as_typed(std::env::args_os().skip(1))),
