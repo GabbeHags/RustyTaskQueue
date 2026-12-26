@@ -18,6 +18,9 @@ cargo install --path .
 Run `rtq stop` before installing a new version, because a running `rtq` keeps its
 program file locked.
 
+[Installing](docs/install.md) has the requirements and each step of building and
+updating.
+
 ## Use
 
 ```powershell
