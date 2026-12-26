@@ -261,6 +261,47 @@ fn the_web_page_keeps_every_finished_task_and_its_log() {
 }
 
 #[test]
+fn the_script_of_a_task_is_kept_as_it_was_when_it_started() {
+    let rtq = Rtq::new("script");
+    let (name, command) = if cfg!(windows) {
+        ("job.cmd", ["cmd", "/c", ".\\job.cmd"])
+    } else {
+        ("job.sh", ["sh", "-e", "job.sh"])
+    };
+    let file = rtq.home.join(name);
+    std::fs::write(&file, "echo first-version\n").unwrap();
+    let blocker = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
+    let id = rtq.ok(&["submit", "--", command[0], command[1], command[2]]);
+    let url = rtq.ok(&["web", "--print"]);
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let script = || {
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "GET /api/script/{id} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    };
+
+    // While the task waits, the file as it is now.
+    assert!(script().contains("first-version"), "{}", script());
+    std::fs::write(&file, "echo second-version\n").unwrap();
+    assert!(script().contains("second-version"), "{}", script());
+    assert!(script().contains("\"as_now\":true"), "{}", script());
+
+    rtq.ok(&["cancel", &blocker]);
+    rtq.ok(&["wait", &id]);
+    std::fs::remove_file(&file).unwrap();
+    assert!(script().contains("second-version"), "{}", script());
+    assert!(script().contains("\"as_now\":false"), "{}", script());
+    let copy = rtq.home.join("tasks").join(&id).join("script.json");
+    assert!(copy.is_file());
+}
+
+#[test]
 fn cancelling_while_stopped_does_not_start_the_queue() {
     let rtq = Rtq::new("offline");
     let first = rtq.ok(&["submit", "--shell", &sleep_command(30)]);

@@ -70,6 +70,11 @@
   <summary></summary>
   <dl></dl>
 </details>
+<details id="task-script" hidden>
+  <summary></summary>
+  <p class="meta"></p>
+  <pre></pre>
+</details>
 <h2>Log</h2>
 <p><a id="task-log-link" target="_blank">Open the log on its own</a> <span class="meta" id="task-log-note"></span></p>
 <pre id="task-log"></pre>
@@ -362,6 +367,25 @@ function fillEnvironment(view, env) {
     [el('dt', '', name), value === null ? el('dd', 'meta', 'value not kept') : el('dd', '', value)]));
 }
 
+// Kept apart from the facts, which are redrawn while the task runs: that would
+// close it again.
+function fillScript(view, script) {
+  const text = JSON.stringify(script);
+  if (view.script === text) return;
+  view.script = text;
+  const box = $('task-script');
+  box.hidden = script === null;
+  if (script === null) return;
+  const name = script.path.split(/[\\/]/).pop();
+  box.querySelector('summary').textContent = 'Script ' + name;
+  const version = script.text === null ? ''
+    : script.as_now ? ', as the file is now' : ', as it was when the task started';
+  box.querySelector('p').textContent = script.note ? script.path + ': ' + script.note : script.path + version;
+  const code = box.querySelector('pre');
+  code.hidden = script.text === null;
+  code.textContent = script.text ?? '';
+}
+
 // A fact's value is text, or an element such as the list of options.
 function factValue(value) {
   if (!(value instanceof Node)) return el('dd', '', value);
@@ -417,7 +441,17 @@ async function refreshTask() {
     // The state is read before the log, so a finished task's log is complete.
     const log = t.started_ms === null ? null : await fetch('/log/' + view.id + '?from=' + view.read, { cache: 'no-store' });
     const bytes = log?.ok ? await log.arrayBuffer() : new ArrayBuffer(0);
+    // A waiting task's script may still change; after that it is the copy.
+    let script;
+    if (!view.scriptKept) {
+      const answer = await fetch('/api/script/' + view.id, { cache: 'no-store' });
+      if (answer.ok) script = await answer.json();
+    }
     if (view !== openTask) return;
+    if (script !== undefined) {
+      fillScript(view, script);
+      view.scriptKept = t.state !== 'queued' && !script?.as_now;
+    }
     $('task-head').replaceChildren(el('h2', '', 'Task #' + t.id), el('div', 'title', t.title));
     $('task-facts').replaceChildren(...facts(t).flatMap(([name, value]) => [el('dt', '', name), factValue(value)]));
     fillEnvironment(view, t.env);
@@ -441,8 +475,9 @@ function show(id) {
   if (openTask?.id === id) return;
   openTask = id === null ? null : { id, read: 0, done: false, busy: false, decoder: new TextDecoder() };
   for (const part of ['task-head', 'task-facts', 'task-log', 'task-log-note']) $(part).replaceChildren();
-  $('task-log').hidden = $('task-log-link').hidden = $('task-env').hidden = true;
-  $('task-env').open = false;
+  $('task-log').hidden = $('task-log-link').hidden = true;
+  $('task-env').hidden = $('task-script').hidden = true;
+  $('task-env').open = $('task-script').open = false;
   if (id !== null) {
     $('task-log-link').href = '/log/' + id;
     refreshTask();

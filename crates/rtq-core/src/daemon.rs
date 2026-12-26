@@ -14,6 +14,7 @@ use crate::client;
 use crate::ipc::{self, Request, Response};
 use crate::model::{Spec, State, Task, now_ms};
 use crate::sched::{self, Snapshot};
+use crate::script::{self, Script};
 use crate::store::{self, DaemonInfo, History, Store, write_replace};
 use rtq_sys::ProcessTree;
 
@@ -174,6 +175,25 @@ impl Daemon {
         }
     }
 
+    /// The script a task runs, if its command names one.
+    pub fn script(&self, id: u64) -> Option<Script> {
+        // Cloned, so that the queue is not held while files are read.
+        let task = self.core().tasks.get(&id)?.clone();
+        script::shown(&task, self.store.load_script(id))
+    }
+
+    /// Copies the task's script, before it can change or disappear.
+    fn keep_script(&self, id: u64, spec: &Spec) {
+        let Some(path) = script::find(spec) else {
+            return;
+        };
+        let mut copy = Script::read(&path);
+        copy.as_now = false;
+        if let Err(e) = self.store.save_script(id, &copy) {
+            eprintln!("rtq: cannot keep the script of task {id}: {e:#}");
+        }
+    }
+
     /// Stops the running task and ends this process. Queued tasks stay on disk
     /// and run the next time rtq starts.
     pub fn shutdown(&self) -> ! {
@@ -246,6 +266,7 @@ impl Daemon {
     }
 
     fn run(&self, id: u64, spec: Spec) {
+        self.keep_script(id, &spec);
         let started = start(&spec, self.store.log_path(id).as_path());
         let (mut child, tree) = match started {
             Ok((child, tree)) => (child, Arc::new(tree)),
@@ -347,18 +368,7 @@ fn build_command(spec: &Spec) -> Result<Command> {
     }
     // Look the program up in the submitter's PATH. This also finds `npm.cmd`
     // and other scripts, which plain process creation on Windows does not.
-    let path = spec.env.as_ref().and_then(|env| {
-        env.iter()
-            .find(|(k, _)| {
-                if cfg!(windows) {
-                    k.eq_ignore_ascii_case("PATH")
-                } else {
-                    *k == "PATH"
-                }
-            })
-            .map(|(_, v)| v.clone())
-    });
-    let program = which::which_in(first, path, &spec.cwd)
+    let program = which::which_in(first, spec.search_path(), &spec.cwd)
         .with_context(|| format!("cannot find the program '{first}'"))?;
     let mut command = Command::new(program);
     command.args(&spec.command[1..]);

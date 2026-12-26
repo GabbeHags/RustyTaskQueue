@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::Task;
 use crate::sched;
+use crate::script::Script;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -198,6 +199,21 @@ impl Store {
 
     pub fn log_path(&self, id: u64) -> PathBuf {
         self.task_dir(id).join("output.log")
+    }
+
+    fn script_path(&self, id: u64) -> PathBuf {
+        self.task_dir(id).join("script.json")
+    }
+
+    /// Keeps the script as a task ran it. It is in the task's folder, so it
+    /// counts toward `keep_logs_gb` and is removed with the task.
+    pub fn save_script(&self, id: u64, script: &Script) -> Result<()> {
+        write_replace(&self.script_path(id), &serde_json::to_vec(script)?)
+    }
+
+    pub fn load_script(&self, id: u64) -> Option<Script> {
+        let bytes = fs::read(self.script_path(id)).ok()?;
+        serde_json::from_slice(&bytes).ok()
     }
 
     pub fn daemon_file(&self) -> PathBuf {
