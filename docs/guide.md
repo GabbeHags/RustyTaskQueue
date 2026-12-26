@@ -48,6 +48,16 @@ rtq web
 `list` shows the queue, `wait 1` waits for task 1 and prints the end of its
 output, and `web` opens the queue page.
 
+Each line of `list` ends like a shell prompt, with the folder the task runs in and
+then its branch, so that you can tell your tasks from others':
+
+```text
+#1    running for 1m 05s of 4m 00s (guess)  [build]  /path/to/folder (branch_name)
+```
+
+The branch is the one that was checked out when the task was added. A folder that
+is not in a git repository has no parentheses.
+
 To add a task and wait for it in one go:
 
 ```powershell

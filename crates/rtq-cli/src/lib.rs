@@ -370,24 +370,14 @@ fn execute(command: Commands) -> Result<i32> {
             }
             for view in snapshot.running.iter().chain(&snapshot.waiting) {
                 let place = client::position(&snapshot, view.id);
-                println!(
-                    "#{:<4} {}  [{}]",
-                    view.id,
-                    report::describe(view, place),
-                    view.title
-                );
+                println!("{}", report::list_line(view, place));
             }
             for view in snapshot
                 .finished
                 .iter()
                 .filter(|v| v.state != State::Queued)
             {
-                println!(
-                    "#{:<4} {}  [{}]",
-                    view.id,
-                    report::describe(view, None),
-                    view.title
-                );
+                println!("{}", report::list_line(view, None));
             }
         }
         Commands::Logs { id, tail } => {
