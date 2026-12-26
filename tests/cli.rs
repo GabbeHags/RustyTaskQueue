@@ -540,15 +540,9 @@ fn the_view_of_one_task_has_its_environment_without_secrets() {
         "--secret-env",
         "HUSH=hidden-value",
         "--shell",
-        &format!("echo started && {}", sleep_command(30)),
+        &sleep_command(30),
     ]);
-    // A cancel that comes while the process is being started is lost, so wait
-    // for a sign that it runs.
-    let started = Instant::now();
-    while !get("/log/1").contains("started") {
-        assert!(started.elapsed() < Duration::from_secs(20), "no output");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    rtq.until(&id, "running");
 
     let task = get("/api/task/1");
     // Inherited by every command here.

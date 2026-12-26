@@ -1,6 +1,6 @@
 //! The background process. It owns the queue and runs one task at a time.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Write;
 use std::net::{Ipv4Addr, TcpListener};
@@ -32,6 +32,9 @@ struct Core {
     sizes: BTreeMap<u64, u64>,
     next_id: u64,
     running: BTreeMap<u64, Running>,
+    /// Cancelled while their process was being started, so there was nothing
+    /// to end yet.
+    cancel_early: BTreeSet<u64>,
     stopping: bool,
 }
 
@@ -162,6 +165,8 @@ impl Daemon {
                 if let Some(running) = core.running.get_mut(&id) {
                     running.cancelled = true;
                     running.tree.kill();
+                } else {
+                    core.cancel_early.insert(id);
                 }
                 Ok(format!("task {id} is being stopped"))
             }
@@ -256,10 +261,7 @@ impl Daemon {
         {
             let mut core = self.core();
             // A cancel or shutdown may have arrived while the process started.
-            let cancelled = core
-                .tasks
-                .get(&id)
-                .is_some_and(|t| t.state != State::Running);
+            let cancelled = core.cancel_early.remove(&id);
             if cancelled || core.stopping {
                 tree.kill();
             }
@@ -267,7 +269,7 @@ impl Daemon {
                 id,
                 Running {
                     tree: tree.clone(),
-                    cancelled: false,
+                    cancelled,
                 },
             );
         }
@@ -296,6 +298,8 @@ impl Daemon {
     fn complete(&self, id: u64, state: State, code: Option<i32>, note: Option<String>) {
         let mut core = self.core();
         let core = &mut *core;
+        // Left behind when the process never started, or had already ended.
+        core.cancel_early.remove(&id);
         let Some(task) = core.tasks.get_mut(&id) else {
             return;
         };
@@ -454,6 +458,7 @@ pub fn run(
         next_id: store.last_id() + 1,
         tasks,
         running: BTreeMap::new(),
+        cancel_early: BTreeSet::new(),
         stopping: false,
     };
     let daemon = Arc::new(Daemon {
@@ -490,4 +495,50 @@ pub fn run(
     main_thread(&daemon, web_port);
     let _ = handle.join();
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cancel_while_the_task_starts_is_not_lost() {
+        let home = std::env::temp_dir().join(format!("rtq-early-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let daemon = Daemon {
+            store: Store { home: home.clone() },
+            core: Mutex::new(Core {
+                tasks: BTreeMap::new(),
+                history: History::default(),
+                sizes: BTreeMap::new(),
+                next_id: 1,
+                running: BTreeMap::new(),
+                cancel_early: BTreeSet::new(),
+                stopping: false,
+            }),
+            changed: Condvar::new(),
+        };
+        let sleep = if cfg!(windows) {
+            "ping -n 31 127.0.0.1 >nul"
+        } else {
+            "sleep 30"
+        };
+        let id = daemon
+            .submit(Spec {
+                command: vec![sleep.into()],
+                shell: true,
+                cwd: home.display().to_string(),
+                ..Spec::default()
+            })
+            .unwrap();
+
+        // Marked as running, but no process is there to end yet.
+        let (_, spec) = daemon.take_next().unwrap();
+        daemon.cancel(id).unwrap();
+        daemon.run(id, spec);
+
+        let state = daemon.core().tasks[&id].state;
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(state, State::Cancelled);
+    }
 }
