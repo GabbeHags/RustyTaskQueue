@@ -56,6 +56,7 @@ run the real program are in `tests/cli.rs`.
 | `daemon.rs` | The background process and the scheduler |
 | `sched.rs` | Which task goes next, and the queue as shown. No side effects |
 | `store.rs` | Files under `~/.rtq`, settings and run time history |
+| `lookup.rs` | Which env file or other such file a task takes |
 | `script.rs` | Which script a command runs, and reading it |
 | `ipc.rs` | Messages to and from the background process |
 
