@@ -27,6 +27,7 @@
   dl { display: grid; grid-template-columns: max-content 1fr; gap: .2rem 1rem; }
   dt { color: var(--muted); }
   dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+  dl.options { margin: 0; }
   pre { border: 1px solid var(--line); border-radius: 6px; padding: .6rem .8rem; max-height: 65vh; overflow: auto; font-size: .82rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   nav { display: flex; gap: 1.2rem; border-bottom: 1px solid var(--line); margin-top: 1rem; }
   nav a { color: var(--muted); text-decoration: none; padding: .35rem 0; border-bottom: 2px solid transparent; }
@@ -322,6 +323,24 @@ loadSettings();
 // One task: its facts, and its log, which is added to while the task runs.
 let openTask = null;
 
+// The options the task was added with, by name. Tasks added before they were
+// recorded have only the whole command, so there is no list to show.
+function optionList(t) {
+  if (!t.rtq_options) return null;
+  if (t.rtq_options.length === 0) return 'None';
+  const list = el('dl', 'options');
+  list.append(...t.rtq_options.flatMap(([name, value]) => [el('dt', '', name), el('dd', '', value)]));
+  return list;
+}
+
+// A fact's value is text, or an element such as the list of options.
+function factValue(value) {
+  if (!(value instanceof Node)) return el('dd', '', value);
+  const dd = el('dd', '');
+  dd.append(value);
+  return dd;
+}
+
 function facts(t) {
   const when = ms => ms === null ? null : new Date(ms).toLocaleString();
   return [
@@ -329,6 +348,7 @@ function facts(t) {
     ['Exit code', t.exit_code],
     ['Note', t.note],
     ['Command', t.command],
+    ['rtq options', optionList(t)],
     ['rtq command', t.rtq_command ?? 'Not recorded'],
     ['Folder', t.cwd],
     ['Worktree', t.worktree],
@@ -361,7 +381,7 @@ async function refreshTask() {
     const bytes = log?.ok ? await log.arrayBuffer() : new ArrayBuffer(0);
     if (view !== openTask) return;
     $('task-head').replaceChildren(el('h2', '', 'Task #' + t.id), el('div', 'title', t.title));
-    $('task-facts').replaceChildren(...facts(t).flatMap(([name, value]) => [el('dt', '', name), el('dd', '', value)]));
+    $('task-facts').replaceChildren(...facts(t).flatMap(([name, value]) => [el('dt', '', name), factValue(value)]));
     const box = $('task-log');
     const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 4;
     view.read += bytes.byteLength;

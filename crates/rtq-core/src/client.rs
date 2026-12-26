@@ -65,6 +65,7 @@ pub struct SubmitOptions {
     pub estimate_secs: Option<u64>,
     pub key: Option<String>,
     pub rtq_command: Option<String>,
+    pub rtq_options: Option<Vec<(String, String)>>,
 }
 
 fn build_spec(options: SubmitOptions) -> Result<Spec> {
@@ -103,6 +104,7 @@ fn build_spec(options: SubmitOptions) -> Result<Spec> {
         branch: project.branch,
         env: Some(env),
         rtq_command: options.rtq_command,
+        rtq_options: options.rtq_options,
     })
 }
 
