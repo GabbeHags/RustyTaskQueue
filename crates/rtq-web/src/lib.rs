@@ -9,11 +9,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, ResponseBox, Server, StatusCode};
 
 use rtq_core::client;
 use rtq_core::daemon::Daemon;
+use rtq_core::sched::View;
 
 const PAGE: &str = include_str!("index.html");
 
@@ -118,8 +119,17 @@ fn task(daemon: &Daemon, id: &str) -> ResponseBox {
     let Ok(id) = id.parse::<u64>() else {
         return text(404, "not found");
     };
+    #[derive(Serialize)]
+    struct Detail<'a> {
+        #[serde(flatten)]
+        view: &'a View,
+        env: Vec<(String, Option<String>)>,
+    }
     match daemon.snapshot(Some(id), 0).find(id) {
-        Some(view) => json(view),
+        Some(view) => json(&Detail {
+            view,
+            env: daemon.environment(id).unwrap_or_default(),
+        }),
         None => text(404, format!("There is no task {id}.")),
     }
 }

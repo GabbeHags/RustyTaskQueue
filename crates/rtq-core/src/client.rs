@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::ipc::{self, Request, Response};
-use crate::model::{Resource, Spec, State, now_ms};
+use crate::model::{HIDDEN, Resource, Spec, State, is_secret_name, now_ms};
 use crate::project;
 use crate::sched::{self, Snapshot};
 use crate::store::{DaemonInfo, Store};
@@ -97,6 +97,7 @@ fn build_spec(options: SubmitOptions) -> Result<Spec> {
         // Windows keeps hidden per-drive variables whose names start with "=".
         .filter(|(k, _)| !k.starts_with('='))
         .collect();
+    let mut set_env = BTreeMap::new();
     for (option, assignments) in [
         ("--env", &options.env),
         ("--secret-env", &options.secret_env),
@@ -108,6 +109,8 @@ fn build_spec(options: SubmitOptions) -> Result<Spec> {
                 .filter(|(name, _)| !name.is_empty())
                 .with_context(|| format!("{option} needs NAME=VALUE"))?;
             set_variable(&mut env, name, value);
+            let hidden = option == "--secret-env" || is_secret_name(name);
+            set_variable(&mut set_env, name, if hidden { HIDDEN } else { value });
         }
     }
     Ok(Spec {
@@ -121,6 +124,8 @@ fn build_spec(options: SubmitOptions) -> Result<Spec> {
         worktree: project.worktree.map(|p| p.display().to_string()),
         branch: project.branch,
         env: Some(env),
+        set_env,
+        env_names: Vec::new(),
         rtq_command: options.rtq_command,
         rtq_options: options.rtq_options,
     })
@@ -185,7 +190,7 @@ pub fn cancel(store: &Store, id: u64) -> Result<String> {
         }
         task.state = State::Cancelled;
         task.finished_ms = Some(now_ms());
-        task.spec.env = None;
+        task.spec.forget_env();
         store.save_task(&task)?;
         return Ok(format!("task {id} removed from the queue"));
     }

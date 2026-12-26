@@ -156,7 +156,8 @@ first; without a terminal, `rtq config set` needs `--yes`.
 
 Everything is under `~/.rtq` (set `RTQ_HOME` to move it): the settings, the run
 time history, and one folder per task with its output. The environment of a task
-is stored there until the task finishes. Nothing is deleted unless you set a limit.
+is stored there until the task finishes; after that, the names of its variables
+and the values given with `--env` stay. Nothing is deleted unless you set a limit.
 
 ## Not yet
 
