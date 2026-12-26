@@ -823,3 +823,83 @@ fn resubmit_cancels_the_task_and_keeps_what_was_not_changed() {
 
     assert_eq!(rtq.run(&["resubmit", "99"]).status.code(), Some(127));
 }
+
+#[test]
+fn a_refused_command_is_only_added_with_force() {
+    let rtq = Rtq::new("deny");
+    std::fs::write(
+        rtq.home.join("refused"),
+        "# too slow\necho (all|everything)\n",
+    )
+    .unwrap();
+    let submit = [
+        "submit",
+        "--deny-file",
+        "refused",
+        "--shell",
+        "echo everything",
+    ];
+    let out = rtq.run(&submit);
+    assert_eq!(out.status.code(), Some(121));
+    let error = String::from_utf8_lossy(&out.stderr);
+    for part in ["echo (all|everything)", "refused", "--force"] {
+        assert!(error.contains(part), "{error}");
+    }
+    // Nothing was added, so the first task that gets in is task 1.
+    let mut forced = submit.to_vec();
+    forced.insert(1, "--force");
+    assert_eq!(rtq.ok(&forced), "1");
+    let out = rtq.run(&[
+        "run",
+        "--deny-file",
+        "no-such-file",
+        "--force",
+        "--shell",
+        "echo",
+    ]);
+    assert_eq!(out.status.code(), Some(121));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot read"));
+}
+
+#[test]
+fn the_refusal_file_comes_from_the_folder_and_else_from_the_settings() {
+    let rtq = Rtq::new("deny-lookup");
+    let set = rtq.home.join("set");
+    std::fs::write(&set, "from-settings").unwrap();
+    rtq.ok(&["config", "set", "deny_file", set.to_str().unwrap()]);
+    let refused = |args: &[&str]| {
+        let out = rtq.run(args);
+        assert_eq!(out.status.code(), Some(121));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let error = refused(&["submit", "--shell", "echo from-settings"]);
+    assert!(error.contains("`from-settings`"), "{error}");
+
+    // A file at the task's folder or above takes the place of the setting's.
+    let deep = rtq.home.join("project").join("deep");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(rtq.home.join("project").join(".rtq-deny"), "from-folder").unwrap();
+    let cwd = deep.to_str().unwrap();
+    let error = refused(&["submit", "--cwd", cwd, "--shell", "echo from-folder"]);
+    assert!(error.contains(".rtq-deny"), "{error}");
+    let other = ["submit", "--cwd", cwd, "--shell", "echo from-settings"];
+    assert_eq!(rtq.ok(&other), "1");
+}
+
+#[test]
+fn a_task_that_is_added_again_is_checked_again() {
+    let rtq = Rtq::new("deny-resubmit");
+    let blocker = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
+    rtq.until(&blocker, "running");
+    std::fs::write(rtq.home.join(".rtq-deny"), "slow").unwrap();
+    let first = rtq.ok(&["submit", "--force", "--shell", "echo slow"]);
+
+    // A refusal leaves the old task where it was.
+    let out = rtq.run(&["resubmit", &first]);
+    assert_eq!(out.status.code(), Some(121));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--force"));
+    assert_eq!(rtq.state(&first), "queued");
+
+    rtq.ok(&["resubmit", &first, "--force"]);
+    assert_eq!(rtq.state(&first), "cancelled");
+}

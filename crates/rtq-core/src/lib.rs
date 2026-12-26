@@ -4,6 +4,7 @@
 
 pub mod client;
 pub mod daemon;
+mod deny;
 mod envfile;
 mod ipc;
 pub mod lookup;
