@@ -106,6 +106,19 @@ pub fn tail(path: &str, lines: usize) -> String {
     all[all.len().saturating_sub(lines)..].join("\n")
 }
 
+/// At most two of the last lines that say something: a build often ends on blank ones.
+fn latest(path: &str, lines: usize) -> String {
+    let text = tail(path, usize::MAX);
+    let mut latest: Vec<&str> = text
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(lines.min(2))
+        .collect();
+    latest.reverse();
+    latest.join("\n")
+}
+
 pub struct WaitOptions {
     pub timeout_secs: Option<u64>,
     pub follow: bool,
@@ -144,11 +157,23 @@ pub fn wait(store: &Store, id: u64, options: WaitOptions) -> Result<i32> {
                 _ => exit::STOPPED,
             });
         }
-        // Report changes only, so an agent's output stays short.
+        let timed_out = options
+            .timeout_secs
+            .is_some_and(|t| started.elapsed().as_secs() >= t);
+        // Report changes only, so an agent's output stays short. A timeout says
+        // where the task stands again, as the last report may be from long ago.
         let place = position(&snapshot, id);
         let report = (view.state, place, view.late);
-        if last_report != Some(report) || (interactive && started.elapsed().as_secs() % 30 == 0) {
-            eprintln!("rtq: task {id} {}", describe(view, place));
+        if timed_out
+            || last_report != Some(report)
+            || (interactive && started.elapsed().as_secs() % 30 == 0)
+        {
+            let waited = if timed_out && view.state == State::Queued {
+                format!(", waiting for {}", format_secs(view.waited_secs))
+            } else {
+                String::new()
+            };
+            eprintln!("rtq: task {id} {}{waited}", describe(view, place));
             last_report = Some(report);
         }
         unreachable = if snapshot.daemon_running {
@@ -162,10 +187,14 @@ pub fn wait(store: &Store, id: u64, options: WaitOptions) -> Result<i32> {
             );
             return Ok(exit::RTQ);
         }
-        if options
-            .timeout_secs
-            .is_some_and(|t| started.elapsed().as_secs() >= t)
-        {
+        if timed_out {
+            // With --follow the output is on the screen already.
+            if view.state == State::Running && !options.follow {
+                let text = latest(&view.log, options.tail);
+                if !text.is_empty() {
+                    println!("{text}");
+                }
+            }
             eprintln!("rtq: still not finished; continue with `rtq wait {id}`");
             return Ok(exit::WAIT_TIMEOUT);
         }
