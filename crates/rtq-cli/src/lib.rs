@@ -6,7 +6,8 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::parser::ValueSource;
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use rtq_core::client::{self, SubmitOptions};
 use rtq_core::daemon;
 use rtq_core::model::{Resource, State, parse_duration};
@@ -178,7 +179,36 @@ fn options(task: TaskArgs) -> SubmitOptions {
         estimate_secs: task.estimate,
         key: task.key,
         rtq_command: Some(as_typed(std::env::args_os().skip(1))),
+        rtq_options: given_options(std::env::args_os()),
     }
+}
+
+/// The options written in an `rtq submit` or `rtq run` command, each with its
+/// value as typed. Defaults are left out, and so is the program after `--`.
+fn given_options(args: impl Iterator<Item = std::ffi::OsString>) -> Option<Vec<(String, String)>> {
+    let command = Cli::command();
+    let matches = command.clone().try_get_matches_from(args).ok()?;
+    let (name, matches) = matches.subcommand()?;
+    let options = command.find_subcommand(name)?.get_arguments();
+    Some(
+        options
+            .filter_map(|option| {
+                let long = option.get_long()?;
+                let id = option.get_id().as_str();
+                if matches.value_source(id) != Some(ValueSource::CommandLine) {
+                    return None;
+                }
+                let value = if option.get_action().takes_values() {
+                    let values = matches.get_raw(id)?;
+                    let values: Vec<_> = values.map(|v| v.to_string_lossy()).collect();
+                    values.join(",")
+                } else {
+                    "yes".into()
+                };
+                Some((long.to_string(), value))
+            })
+            .collect(),
+    )
 }
 
 /// The `rtq` command this process was started with. The shell has already taken
@@ -445,5 +475,34 @@ mod tests {
             as_typed(args.into_iter().map(Into::into)),
             r#"rtq submit --name "full build" --shell "echo \"a\" && b" """#
         );
+    }
+
+    #[test]
+    fn only_the_options_that_were_given_are_listed() {
+        let list = |args: &[&str]| given_options(args.iter().map(Into::into)).unwrap();
+        let args = [
+            "rtq",
+            "run",
+            "--estimate",
+            "4m",
+            "--needs",
+            "cpu,disk",
+            "--follow",
+            "--timeout=9m",
+            "--",
+            "cargo",
+            "--release",
+        ];
+        let expected = [
+            ("estimate", "4m"),
+            ("needs", "cpu,disk"),
+            ("timeout", "9m"),
+            ("follow", "yes"),
+        ];
+        assert_eq!(
+            list(&args),
+            expected.map(|(name, value)| (name.to_string(), value.to_string()))
+        );
+        assert_eq!(list(&["rtq", "submit", "--", "cargo"]), []);
     }
 }

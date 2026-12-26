@@ -71,6 +71,9 @@ pub struct Spec {
     /// before this was recorded do not have it.
     #[serde(default)]
     pub rtq_command: Option<String>,
+    /// The options given in that command, by name, with their values as typed.
+    #[serde(default)]
+    pub rtq_options: Option<Vec<(String, String)>>,
 }
 
 impl Spec {
