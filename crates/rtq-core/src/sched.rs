@@ -89,6 +89,9 @@ pub struct View {
     pub state: State,
     pub title: String,
     pub command: String,
+    /// The `rtq` command that added the task, if it was recorded.
+    #[serde(default)]
+    pub rtq_command: Option<String>,
     pub cwd: String,
     pub worktree: Option<String>,
     pub branch: Option<String>,
@@ -146,6 +149,7 @@ pub fn view(task: &Task, history: &History, log: String, now: u64) -> View {
         state: task.state,
         title: task.spec.title(),
         command: task.spec.command_line(),
+        rtq_command: task.spec.rtq_command.clone(),
         cwd: task.spec.cwd.clone(),
         worktree: task.spec.worktree.clone(),
         branch: task.spec.branch.clone(),

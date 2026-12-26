@@ -118,10 +118,10 @@ says so; `rtq stop --yes` stops without asking.
 
 The page is at <http://127.0.0.1:7878/>. It shows the queue, every finished task
 with its full output, and lets you change every setting below (on its own tab). Click a
-task to see its details and log; it cannot add, cancel or reorder tasks. Its `Stop`
-and `Restart` buttons act on `rtq` itself, and ask first when tasks are running
-or waiting. It is not reachable
-from other computers, and other websites cannot send it changes.
+task to see its details, the `rtq` command that added it and its log; it cannot add, cancel
+or reorder tasks. Its `Stop` and `Restart` buttons act on `rtq` itself, and ask first when
+tasks are running or waiting. It is not reachable from other computers, and other websites
+cannot send it changes.
 
 ## Settings
 

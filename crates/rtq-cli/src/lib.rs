@@ -177,7 +177,28 @@ fn options(task: TaskArgs) -> SubmitOptions {
         needs: task.needs.into_iter().map(Resource::from).collect(),
         estimate_secs: task.estimate,
         key: task.key,
+        rtq_command: Some(as_typed(std::env::args_os().skip(1))),
     }
+}
+
+/// The `rtq` command this process was started with. The shell has already taken
+/// the quotes off the arguments, so they are put back where one needs them.
+fn as_typed(args: impl Iterator<Item = std::ffi::OsString>) -> String {
+    let mut line = String::from("rtq");
+    for arg in args {
+        let arg = arg.to_string_lossy();
+        let plain = !arg.is_empty()
+            && !arg.contains(|c: char| c.is_whitespace() || "\"'&|<>^;()$`".contains(c));
+        line.push(' ');
+        if plain {
+            line.push_str(&arg);
+        } else {
+            line.push('"');
+            line.push_str(&arg.replace('"', "\\\""));
+            line.push('"');
+        }
+    }
+    line
 }
 
 fn wait_options(wait: WaitArgs) -> WaitOptions {
@@ -404,4 +425,25 @@ pub fn run() -> i32 {
         eprintln!("rtq: {e:#}");
         exit::RTQ
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_command_is_shown_with_quotes_where_an_argument_needs_them() {
+        let args = [
+            "submit",
+            "--name",
+            "full build",
+            "--shell",
+            "echo \"a\" && b",
+            "",
+        ];
+        assert_eq!(
+            as_typed(args.into_iter().map(Into::into)),
+            r#"rtq submit --name "full build" --shell "echo \"a\" && b" """#
+        );
+    }
 }

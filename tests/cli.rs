@@ -432,3 +432,16 @@ fn the_page_can_restart_and_stop_rtq() {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+#[test]
+fn a_task_keeps_the_rtq_command_that_added_it() {
+    let rtq = Rtq::new("typed");
+    rtq.ok(&["run", "--name", "say hello", "--shell", "echo hello"]);
+    let json: serde_json::Value =
+        serde_json::from_str(&rtq.ok(&["status", "1", "--json"])).unwrap();
+    assert_eq!(json["command"], "echo hello");
+    assert_eq!(
+        json["rtq_command"],
+        r#"rtq run --name "say hello" --shell "echo hello""#
+    );
+}

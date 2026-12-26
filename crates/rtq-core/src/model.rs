@@ -67,6 +67,10 @@ pub struct Spec {
     pub branch: Option<String>,
     /// The submitter's environment. Removed from disk when the task finishes.
     pub env: Option<BTreeMap<String, String>>,
+    /// The `rtq` command that added the task, with its flags. Tasks added
+    /// before this was recorded do not have it.
+    #[serde(default)]
+    pub rtq_command: Option<String>,
 }
 
 impl Spec {

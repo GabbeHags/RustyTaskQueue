@@ -64,6 +64,7 @@ pub struct SubmitOptions {
     pub needs: Vec<Resource>,
     pub estimate_secs: Option<u64>,
     pub key: Option<String>,
+    pub rtq_command: Option<String>,
 }
 
 fn build_spec(options: SubmitOptions) -> Result<Spec> {
@@ -101,6 +102,7 @@ fn build_spec(options: SubmitOptions) -> Result<Spec> {
         worktree: project.worktree.map(|p| p.display().to_string()),
         branch: project.branch,
         env: Some(env),
+        rtq_command: options.rtq_command,
     })
 }
 
