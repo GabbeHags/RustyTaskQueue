@@ -89,9 +89,10 @@ Add this to your agent's instruction file, for example `AGENTS.md`:
 Run builds, test suites, benchmarks and game or A/B runs through `rtq`, never
 directly, so they take turns across all agents and worktrees.
 
-- `rtq run --name "<short title>" --estimate <time> --timeout 9m -- <program> <args>`
-- Exit code 124 means it is not finished. Run `rtq wait <id> --timeout 9m` again.
+- `rtq run --name "<short title>" --estimate <time> --timeout 2m -- <program> <args>`
+- Exit code 124 means it is not finished. Run `rtq wait <id> --timeout 2m` again.
   Do not submit it a second time.
+- If you can run commands in the background, the wait can run there.
 - `--estimate` is optional. Leave it out when you have no idea.
 - When a script has a temporary name, add `--key <stable name>`.
 - Do not queue a task from inside another task: it would wait for itself.
