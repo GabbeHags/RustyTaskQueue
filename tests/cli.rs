@@ -307,7 +307,10 @@ fn the_web_page_keeps_every_finished_task_and_its_log() {
         stream.read_to_string(&mut answer).unwrap();
         answer
     };
-    assert!(get("/api/queue").contains("\"finished_total\":32"));
+    let queue = get("/api/queue");
+    assert!(queue.contains("\"finished_total\":32"), "{queue}");
+    let version = concat!("\"version\":\"", env!("CARGO_PKG_VERSION"));
+    assert!(queue.contains(version), "{queue}");
     // The oldest task is past what the queue answer lists, but not this one.
     assert!(get("/api/finished").contains("output-of-1 "));
     let log = get("/log/1");

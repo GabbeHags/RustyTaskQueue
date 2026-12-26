@@ -18,6 +18,16 @@ use rtq_core::sched::View;
 
 const PAGE: &str = include_str!("index.html");
 
+/// The version of this program, with the commit it was built from when the
+/// sources had git information.
+fn version() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    match option_env!("RTQ_BUILD_COMMIT") {
+        Some(commit) => format!("{version} ({commit})"),
+        None => version.to_owned(),
+    }
+}
+
 /// Starts the server and returns the port it got.
 pub fn start(daemon: Arc<Daemon>, wanted: u16) -> Result<u16> {
     let server = Server::http((Ipv4Addr::LOCALHOST, wanted))
@@ -171,6 +181,21 @@ fn log(daemon: &Daemon, path: &str) -> ResponseBox {
     .boxed()
 }
 
+/// The queue as the page shows it. The version comes with every answer, so a
+/// page left open over an update shows the new one.
+fn queue(daemon: &Daemon) -> ResponseBox {
+    #[derive(Serialize)]
+    struct Page<T> {
+        #[serde(flatten)]
+        queue: T,
+        version: String,
+    }
+    json(&Page {
+        queue: daemon.snapshot(None, 30),
+        version: version(),
+    })
+}
+
 fn settings(daemon: &Daemon) -> ResponseBox {
     match daemon.store.config() {
         Ok(config) => json(&config.settings()),
@@ -186,7 +211,7 @@ fn answer(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> Respon
     }
     match (request.method(), request.url()) {
         (Method::Get, "/") => reply(200, "text/html; charset=utf-8", PAGE),
-        (Method::Get, "/api/queue") => json(&daemon.snapshot(None, 30)),
+        (Method::Get, "/api/queue") => queue(daemon),
         (Method::Get, "/api/finished") => json(&daemon.snapshot(None, usize::MAX).finished),
         (Method::Get, url) if url.starts_with("/api/task/") => {
             task(daemon, &url["/api/task/".len()..])

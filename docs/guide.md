@@ -334,6 +334,11 @@ Open it with `rtq web` or from the tray icon. It is normally at
   running or waiting. After a restart the page reconnects by itself. After a
   stop, start `rtq` again with `rtq start`.
 
+Next to the heading is the version of the `rtq` that serves the page, followed by
+the git commit it was built from, as in `0.1.0 (a1b2c3d)`. The commit shows
+whether an update took effect. A build from sources without git information shows
+the version alone.
+
 The page cannot add, cancel or reorder tasks.
 
 The `rtq` command of a task is put together from what `rtq` received, so quotes

@@ -23,6 +23,7 @@
   .title { font-weight: 600; overflow-wrap: anywhere; }
   .time { font-variant-numeric: tabular-nums; }
   .meta { font-size: .85rem; overflow-wrap: anywhere; }
+  h1 .meta { font-weight: normal; }
   .badge { color: var(--late); font-weight: 600; }
   progress { width: 100%; height: .4rem; margin-top: .4rem; }
   .warn { color: var(--late); }
@@ -51,7 +52,7 @@
 <body>
 <header>
 <div>
-<h1>Rusty Task Queue</h1>
+<h1>Rusty Task Queue <span class="meta" id="version"></span></h1>
 <div class="sub" id="status">Loading…</div>
 </div>
 <div><button id="restart" type="button">Restart</button> <button id="stop" type="button">Stop</button></div>
@@ -180,6 +181,7 @@ let restarting = false;
 async function refresh() {
   try {
     const q = await (await fetch('/api/queue', { cache: 'no-store' })).json();
+    $('version').textContent = q.version;
     fill('running', q.running, 'Nothing is running.');
     fill('waiting', q.waiting, 'The queue is empty.', true);
     await fillFinished(q);
