@@ -741,3 +741,85 @@ fn a_task_gets_the_variables_of_one_env_file() {
     );
     assert_eq!(rtq.run(&["status", "5"]).status.code(), Some(127));
 }
+
+fn write_env(path: &std::path::Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+}
+
+#[test]
+fn resubmit_cancels_the_task_and_keeps_what_was_not_changed() {
+    let rtq = Rtq::new("resubmit");
+    let folder = rtq.home.join("work");
+    std::fs::create_dir_all(&folder).unwrap();
+    let print = if cfg!(windows) {
+        "echo %GREETING% %API_TOKEN%> out.txt"
+    } else {
+        "echo $GREETING $API_TOKEN > out.txt"
+    };
+    let blocker = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
+    rtq.until(&blocker, "running");
+    let first = rtq.ok(&[
+        "submit",
+        "--name",
+        "greet",
+        "--estimate",
+        "4m",
+        "--cwd",
+        folder.to_str().unwrap(),
+        "--env",
+        "GREETING=hello",
+        "--env",
+        "API_TOKEN=sesame",
+        "--shell",
+        print,
+    ]);
+    let status = |id: &str| -> serde_json::Value {
+        serde_json::from_str(&rtq.ok(&["status", id, "--json"])).unwrap()
+    };
+
+    // A mistake leaves the old task as it was.
+    let bad = rtq.run(&["resubmit", &first, "--cwd", "no-such-folder"]);
+    assert_eq!(bad.status.code(), Some(121));
+    assert_eq!(rtq.state(&first), "queued");
+
+    // A waiting task, whose hidden value is still there.
+    let second = rtq.ok(&["resubmit", &first, "--estimate", "5m"]);
+    assert_eq!(rtq.state(&first), "cancelled");
+    let new = status(&second);
+    assert_eq!(new["title"], "greet");
+    assert_eq!(new["expected_secs"], 300);
+    assert_eq!(new["cwd"], status(&first)["cwd"]);
+    assert_eq!(new["set_env"]["API_TOKEN"], "****");
+
+    // A running task.
+    let third = rtq.ok(&["resubmit", &blocker, "--shell", "echo short"]);
+    rtq.until(&blocker, "cancelled");
+    rtq.ok(&["wait", &second]);
+    rtq.ok(&["wait", &third]);
+    let written = || std::fs::read_to_string(folder.join("out.txt")).unwrap();
+    assert_eq!(written().trim(), "hello sesame");
+
+    // A finished task no longer has the hidden value.
+    let refused = rtq.run(&["resubmit", &second]);
+    assert_eq!(refused.status.code(), Some(121));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("API_TOKEN"));
+    let fourth = rtq.ok(&["resubmit", &second, "--secret-env", "API_TOKEN=again"]);
+    rtq.ok(&["wait", &fourth]);
+    assert_eq!(written().trim(), "hello again");
+
+    // An env file that was not named is not read again, so the old `--env` stays.
+    write_env(&folder.join(".rtq.env"), "GREETING=found");
+    let fifth = rtq.ok(&["resubmit", &second, "--secret-env", "API_TOKEN=x"]);
+    rtq.ok(&["wait", &fifth]);
+    assert_eq!(written().trim(), "hello x");
+
+    // A named one is added, and can give a hidden value again.
+    let file = rtq.home.join("new.env");
+    write_env(&file, "GREETING=bye\nAPI_TOKEN=from-file");
+    let file = file.display().to_string();
+    let sixth = rtq.ok(&["resubmit", &second, "--env-file", &file]);
+    rtq.ok(&["wait", &sixth]);
+    assert_eq!(written().trim(), "bye from-file");
+
+    assert_eq!(rtq.run(&["resubmit", "99"]).status.code(), Some(127));
+}

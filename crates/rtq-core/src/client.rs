@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use crate::envfile;
 use crate::ipc::{self, Request, Response};
 use crate::lookup;
-use crate::model::{HIDDEN, Resource, Spec, State, is_secret_name, now_ms};
+use crate::model::{HIDDEN, Resource, Spec, State, Task, is_secret_name, now_ms};
 use crate::project;
 use crate::sched::{self, Snapshot};
 use crate::store::{DaemonInfo, Store};
@@ -82,7 +82,132 @@ pub struct SubmitOptions {
     pub rtq_options: Option<Vec<(String, String)>>,
 }
 
-fn build_spec(store: &Store, options: SubmitOptions) -> Result<Spec> {
+/// The variables of a task: all of them, and those given with `--env`,
+/// `--secret-env` or an env file as they may be shown.
+type Env = (BTreeMap<String, String>, BTreeMap<String, String>);
+
+fn current_env() -> BTreeMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        // Windows keeps hidden per-drive variables whose names start with "=".
+        .filter(|(k, _)| !k.starts_with('='))
+        .collect()
+}
+
+/// Adds the variables of an env file, if one was chosen. Returns their names.
+fn add_file((env, set_env): &mut Env, file: Option<lookup::Found>) -> Result<Vec<String>> {
+    let Some(file) = file else {
+        return Ok(Vec::new());
+    };
+    let variables = envfile::parse(&file.text)
+        .with_context(|| format!("bad env file {}", file.path.display()))?;
+    for (name, value) in &variables {
+        add_variable(env, set_env, name, value, false);
+    }
+    Ok(variables.iter().map(|(name, _)| name.to_string()).collect())
+}
+
+/// The options for running a task again: those given now, and the old task's
+/// for the rest. Every field is named, so that a new option cannot be added
+/// without saying here what happens to it.
+fn inherit(given: SubmitOptions, old: &Spec) -> SubmitOptions {
+    // The program and the shell line are two ways to say what runs, so giving
+    // either one replaces both.
+    let new_command = given.shell.is_some() || !given.command.is_empty();
+    let (command, shell) = if new_command {
+        (given.command, given.shell)
+    } else if old.shell {
+        (Vec::new(), Some(old.command_line()))
+    } else {
+        (old.command.clone(), None)
+    };
+    // A key that rtq made itself must follow a new command or folder. Only one
+    // that was chosen is kept.
+    let old_cwd = PathBuf::from(&old.cwd);
+    let made = project::history_key(&project::detect(&old_cwd), &old_cwd, &old.command_line());
+    SubmitOptions {
+        command,
+        shell,
+        cwd: given.cwd.or(Some(old_cwd)),
+        name: given.name.or_else(|| old.name.clone()),
+        needs: if given.needs.is_empty() {
+            old.needs.clone()
+        } else {
+            given.needs
+        },
+        estimate_secs: given.estimate_secs.or(old.estimate_secs),
+        key: given
+            .key
+            .or_else(|| Some(old.key.clone()).filter(|k| *k != made)),
+        // Not the old task's file: its variables are in the environment already,
+        // and reading it again would undo the old `--env`.
+        env_file: given.env_file,
+        env: given.env,
+        secret_env: given.secret_env,
+        rtq_command: given.rtq_command,
+        rtq_options: given.rtq_options,
+    }
+}
+
+/// The environment to run a task again in, before the variables given with
+/// `--env` and `--secret-env` now.
+fn old_env(old: &Spec, given: &SubmitOptions) -> Result<Env> {
+    // Only a file that is named now: one that would be found was either read for
+    // the old task, or came after it.
+    let file = match &given.env_file {
+        Some(path) => lookup::find(Some(path), Path::new(""), ENV_FILE, "")?,
+        None => None,
+    };
+    if let Some(env) = &old.env {
+        let mut env = (env.clone(), old.set_env.clone());
+        add_file(&mut env, file)?;
+        return Ok(env);
+    }
+    // The task has finished, so only what was given and may be shown is left.
+    let mut set_env = old.set_env.clone();
+    set_env.retain(|_, value| value != HIDDEN);
+    let mut env = (current_env(), set_env);
+    for (name, value) in &env.1 {
+        set_variable(&mut env.0, name, value);
+    }
+    let in_file = add_file(&mut env, file)?;
+    let same = |new: &str, old: &str| {
+        if cfg!(windows) {
+            new.eq_ignore_ascii_case(old)
+        } else {
+            new == old
+        }
+    };
+    let given_again = |name: &str| {
+        in_file.iter().any(|new| same(new, name))
+            || given.env.iter().chain(&given.secret_env).any(|assignment| {
+                assignment
+                    .split_once('=')
+                    .is_some_and(|(new, _)| same(new, name))
+            })
+    };
+    let missing: Vec<&str> = old
+        .set_env
+        .iter()
+        .filter(|(name, value)| *value == HIDDEN && !given_again(name))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if !missing.is_empty() {
+        bail!(
+            "hidden values are not saved after a task ends; give these again with \
+             --secret-env NAME=VALUE or --env-file: {}",
+            missing.join(", ")
+        );
+    }
+    Ok(env)
+}
+
+/// `environment` gives the task's variables, before `--env` and `--secret-env`,
+/// for the folder it will run in.
+fn build_spec(
+    options: SubmitOptions,
+    environment: impl FnOnce(&Path) -> Result<Env>,
+) -> Result<Spec> {
     let (command, shell) = match options.shell {
         Some(line) => (vec![line], true),
         None => (options.command, false),
@@ -101,20 +226,7 @@ fn build_spec(store: &Store, options: SubmitOptions) -> Result<Spec> {
     let key = options
         .key
         .unwrap_or_else(|| project::history_key(&project, &cwd, &command.join(" ")));
-    let mut env: BTreeMap<String, String> = std::env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        // Windows keeps hidden per-drive variables whose names start with "=".
-        .filter(|(k, _)| !k.starts_with('='))
-        .collect();
-    let mut set_env = BTreeMap::new();
-    let setting = store.config()?.env_file;
-    if let Some(file) = lookup::find(options.env_file.as_deref(), &cwd, ENV_FILE, &setting)? {
-        let variables = envfile::parse(&file.text)
-            .with_context(|| format!("bad env file {}", file.path.display()))?;
-        for (name, value) in variables {
-            add_variable(&mut env, &mut set_env, name, value, false);
-        }
-    }
+    let (mut env, mut set_env) = environment(&cwd)?;
     for (option, assignments) in [
         ("--env", &options.env),
         ("--secret-env", &options.secret_env),
@@ -171,12 +283,45 @@ fn set_variable(env: &mut BTreeMap<String, String>, name: &str, value: &str) {
 }
 
 pub fn submit(store: &Store, options: SubmitOptions) -> Result<u64> {
-    let spec = build_spec(store, options)?;
+    let env_file = options.env_file.clone();
+    let spec = build_spec(options, |cwd| {
+        let setting = store.config()?.env_file;
+        let file = lookup::find(env_file.as_deref(), cwd, ENV_FILE, &setting)?;
+        let mut env = (current_env(), BTreeMap::new());
+        add_file(&mut env, file)?;
+        Ok(env)
+    })?;
+    add(store, spec)
+}
+
+fn add(store: &Store, spec: Spec) -> Result<u64> {
     let info = ensure_daemon(store)?;
     match ipc::call(&info, Request::Submit(Box::new(spec)))? {
         Response::Submitted(id) => Ok(id),
         _ => bail!("unexpected answer from the background process"),
     }
+}
+
+/// Adds `old` again, with the options given now in place of its own, after
+/// cancelling it if it has not ended. Returns the new id, and what happened to
+/// the old task if it was cancelled.
+pub fn resubmit(store: &Store, old: &Task, given: SubmitOptions) -> Result<(u64, Option<String>)> {
+    // Read and checked before the cancel: that removes the old environment, and
+    // a mistake in the options must leave the old task as it was.
+    let options = inherit(given, &old.spec);
+    let env = old_env(&old.spec, &options)?;
+    let spec = build_spec(options, |_| Ok(env))?;
+    let cancelled = match old.state.is_finished() {
+        true => None,
+        // Before the new one is added: without a background process, adding
+        // starts the queue, which would start the old task.
+        false => Some(cancel(store, old.id)?),
+    };
+    let id = add(store, spec).with_context(|| match &cancelled {
+        Some(message) => format!("{message}, but the new task was not added"),
+        None => "the task was not added".into(),
+    })?;
+    Ok((id, cancelled))
 }
 
 /// The queue as it is now. Without a background process it comes from disk.
@@ -308,7 +453,83 @@ pub fn position(snapshot: &Snapshot, id: u64) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BTreeMap, set_variable, stop_warning};
+    use super::{
+        BTreeMap, HIDDEN, Resource, Spec, SubmitOptions, inherit, old_env, project, set_variable,
+        stop_warning,
+    };
+
+    fn nothing_given() -> SubmitOptions {
+        SubmitOptions {
+            command: Vec::new(),
+            shell: None,
+            cwd: None,
+            name: None,
+            needs: Vec::new(),
+            estimate_secs: None,
+            key: None,
+            env_file: None,
+            env: Vec::new(),
+            secret_env: Vec::new(),
+            rtq_command: None,
+            rtq_options: None,
+        }
+    }
+
+    #[test]
+    fn a_new_command_replaces_the_old_one_and_a_chosen_key_is_kept() {
+        let cwd = std::env::temp_dir();
+        let made = project::history_key(&project::detect(&cwd), &cwd, "echo old");
+        let mut old = Spec {
+            command: vec!["echo old".into()],
+            shell: true,
+            cwd: cwd.display().to_string(),
+            needs: vec![Resource::Cpu],
+            estimate_secs: Some(60),
+            key: made,
+            ..Spec::default()
+        };
+        let same = inherit(nothing_given(), &old);
+        assert_eq!(same.shell.as_deref(), Some("echo old"));
+        assert_eq!(same.needs, [Resource::Cpu]);
+        assert_eq!(same.estimate_secs, Some(60));
+        assert_eq!(same.key, None);
+
+        let given = SubmitOptions {
+            command: vec!["tool".into()],
+            estimate_secs: Some(5),
+            ..nothing_given()
+        };
+        let changed = inherit(given, &old);
+        assert_eq!(
+            (changed.shell, changed.command),
+            (None, vec!["tool".into()])
+        );
+        assert_eq!(changed.estimate_secs, Some(5));
+
+        old.key = "mine".into();
+        assert_eq!(inherit(nothing_given(), &old).key.as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn a_finished_task_needs_its_hidden_values_again() {
+        let old = Spec {
+            set_env: BTreeMap::from([
+                ("RTQ_TEST_PLAIN".to_string(), "a".to_string()),
+                ("RTQ_TEST_HUSH".to_string(), HIDDEN.to_string()),
+            ]),
+            ..Spec::default()
+        };
+        let error = old_env(&old, &nothing_given()).unwrap_err().to_string();
+        assert!(error.ends_with(": RTQ_TEST_HUSH"), "{error}");
+
+        let given = SubmitOptions {
+            secret_env: vec!["RTQ_TEST_HUSH=b".into()],
+            ..nothing_given()
+        };
+        let (env, set_env) = old_env(&old, &given).unwrap();
+        assert_eq!(env["RTQ_TEST_PLAIN"], "a");
+        assert!(!set_env.contains_key("RTQ_TEST_HUSH"));
+    }
 
     #[test]
     fn a_given_variable_replaces_the_inherited_one() {

@@ -175,6 +175,36 @@ Things to know:
 - A task must not add another task and wait for it. The second one cannot start
   before the first ends, so both wait for ever.
 
+### Running a task again
+
+```powershell
+rtq resubmit 7 --estimate 20m
+```
+
+This adds task 7 again with a new estimate, and prints the new number. It first
+cancels task 7 if it is waiting or running. The new task joins the queue as a new
+one: it does not keep the time the old one had waited.
+
+`resubmit` takes the options of `submit`. One you give replaces the old value,
+and the rest are kept, as are the command and the folder. A new program after
+`--`, or `--shell`, replaces the old command. A history key that `rtq` made itself
+is made again, so it follows a new command or folder. If an option is wrong,
+such as a folder that does not exist, task 7 is left as it was.
+
+The environment depends on whether the task has ended:
+
+- **Waiting or running:** the new task gets the same variables.
+- **Ended:** only the names were kept. The new task gets the variables of the
+  terminal or agent that runs `resubmit`, and the values given with `--env` to the
+  old one. Hidden values were not saved: give them again with `--secret-env`, or
+  `resubmit` names them and adds nothing.
+
+An [env file](#env-files) is not looked for again, as its variables are already
+among the old ones. With `--env-file <path>`, that file is read and its variables
+are added over the old ones, also over those the old task got from `--env`. It can
+give hidden values of an ended task again. Variables of the earlier file that are
+not in the new one stay.
+
 ## Waiting for a task
 
 A task belongs to `rtq`, not to the terminal or agent that added it. Closing the
@@ -216,6 +246,7 @@ little below that limit, and call `rtq wait` again after exit code 124.
 | --- | --- |
 | `rtq submit [options] -- <program> [args]` | Add a task and print its number |
 | `rtq run [options] -- <program> [args]` | Add a task and wait for it |
+| `rtq resubmit <number> [options]` | [Add a task again](#running-a-task-again) with some options changed |
 | `rtq wait <number> [--timeout 9m] [--follow] [--tail 20]` | Wait for a task |
 | `rtq list [--finished 5] [--json]` | Running, waiting and recently finished tasks. `rtq queue` is the same |
 | `rtq status <number> [--json]` | One task |
@@ -231,7 +262,8 @@ little below that limit, and call `rtq wait` again after exit code 124.
 `rtq help <command>` lists the options of a command.
 
 `list`, `status`, `logs`, `wait` and `config` do not start `rtq`. When it is not
-running they read what is on disk. `submit`, `run`, `web` and `start` start it.
+running they read what is on disk. `submit`, `run`, `resubmit`, `web` and `start`
+start it.
 
 `--json` gives the same information for programs to read. There, `command` is
 what ran and `rtq_command` is the `rtq` command that added the task.
@@ -254,7 +286,8 @@ which it was. A mistake in the `rtq` command itself, such as an unknown option,
 gives 2.
 
 A task ends as one of: `succeeded`, `failed`, `cancelled`, or `interrupted`
-(`rtq` stopped while it ran). A task that ended is not started again; add it anew.
+(`rtq` stopped while it ran). A task that ended is not started again by itself;
+[`rtq resubmit`](#running-a-task-again) adds it anew.
 
 ## Which task runs next
 
@@ -386,7 +419,8 @@ Cancel one task with `rtq cancel <number>`. This also ends the programs that tas
 started.
 
 `rtq` does not start by itself after you restart the computer. The next
-`rtq start`, `submit`, `run` or `web` starts it, and the waiting tasks run.
+`rtq start`, `submit`, `run`, `resubmit` or `web` starts it, and the waiting tasks
+run.
 
 If `rtq` ends unexpectedly, the task that was running is marked `interrupted` the
 next time. On Windows its programs end with `rtq`. On Linux they may keep
