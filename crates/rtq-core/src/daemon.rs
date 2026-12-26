@@ -339,7 +339,13 @@ fn build_command(spec: &Spec) -> Result<Command> {
     // and other scripts, which plain process creation on Windows does not.
     let path = spec.env.as_ref().and_then(|env| {
         env.iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .find(|(k, _)| {
+                if cfg!(windows) {
+                    k.eq_ignore_ascii_case("PATH")
+                } else {
+                    *k == "PATH"
+                }
+            })
             .map(|(_, v)| v.clone())
     });
     let program = which::which_in(first, path, &spec.cwd)

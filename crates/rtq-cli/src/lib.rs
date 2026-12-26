@@ -10,7 +10,7 @@ use clap::parser::ValueSource;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use rtq_core::client::{self, SubmitOptions};
 use rtq_core::daemon;
-use rtq_core::model::{Resource, State, parse_duration};
+use rtq_core::model::{HIDDEN, Resource, State, is_secret_name, parse_duration};
 use rtq_core::store::Store;
 
 use report::{WaitOptions, exit};
@@ -62,6 +62,12 @@ struct TaskArgs {
     /// Tasks with the same key share run time history (default: repository and command)
     #[arg(long)]
     key: Option<String>,
+    /// Set an environment variable for the command (repeatable)
+    #[arg(long, value_name = "NAME=VALUE")]
+    env: Vec<String>,
+    /// The same, and hide the value wherever rtq shows the task (repeatable)
+    #[arg(long, value_name = "NAME=VALUE")]
+    secret_env: Vec<String>,
     /// The program and its arguments
     #[arg(last = true)]
     command: Vec<String>,
@@ -178,8 +184,22 @@ fn options(task: TaskArgs) -> SubmitOptions {
         needs: task.needs.into_iter().map(Resource::from).collect(),
         estimate_secs: task.estimate,
         key: task.key,
+        env: task.env,
+        secret_env: task.secret_env,
         rtq_command: Some(as_typed(std::env::args_os().skip(1))),
         rtq_options: given_options(std::env::args_os()),
+    }
+}
+
+/// A variable given with `--env` or `--secret-env`, as it may be shown and
+/// saved: without its value when that is secret.
+fn shown(option: &str, assignment: &str) -> String {
+    let secret = option == "secret-env";
+    match assignment.split_once('=') {
+        Some((name, _)) if secret || is_secret_name(name) => format!("{name}={HIDDEN}"),
+        // Without a name the whole text could be the secret.
+        None if secret => HIDDEN.into(),
+        _ => assignment.into(),
     }
 }
 
@@ -190,33 +210,56 @@ fn given_options(args: impl Iterator<Item = std::ffi::OsString>) -> Option<Vec<(
     let matches = command.clone().try_get_matches_from(args).ok()?;
     let (name, matches) = matches.subcommand()?;
     let options = command.find_subcommand(name)?.get_arguments();
-    Some(
-        options
-            .filter_map(|option| {
-                let long = option.get_long()?;
-                let id = option.get_id().as_str();
-                if matches.value_source(id) != Some(ValueSource::CommandLine) {
-                    return None;
-                }
-                let value = if option.get_action().takes_values() {
-                    let values = matches.get_raw(id)?;
-                    let values: Vec<_> = values.map(|v| v.to_string_lossy()).collect();
-                    values.join(",")
-                } else {
-                    "yes".into()
-                };
-                Some((long.to_string(), value))
-            })
-            .collect(),
-    )
+    let mut given = Vec::new();
+    for option in options {
+        let Some(long) = option.get_long() else {
+            continue;
+        };
+        let id = option.get_id().as_str();
+        if matches.value_source(id) != Some(ValueSource::CommandLine) {
+            continue;
+        }
+        if !option.get_action().takes_values() {
+            given.push((long.to_string(), "yes".to_string()));
+            continue;
+        }
+        let values = matches.get_raw(id)?.map(|v| v.to_string_lossy());
+        // One row for each variable.
+        if matches!(long, "env" | "secret-env") {
+            given.extend(values.map(|v| (long.to_string(), shown(long, &v))));
+        } else {
+            given.push((long.to_string(), values.collect::<Vec<_>>().join(",")));
+        }
+    }
+    Some(given)
 }
 
 /// The `rtq` command this process was started with. The shell has already taken
 /// the quotes off the arguments, so they are put back where one needs them.
 fn as_typed(args: impl Iterator<Item = std::ffi::OsString>) -> String {
     let mut line = String::from("rtq");
+    // The option whose value comes next, when it is one that sets a variable.
+    let mut pending = None;
+    let mut options = true;
     for arg in args {
         let arg = arg.to_string_lossy();
+        // After `--` everything belongs to the program.
+        let arg = match pending.take() {
+            Some(option) => shown(option, &arg),
+            None if !options => arg.into_owned(),
+            None => match arg.strip_prefix("--").and_then(|a| a.split_once('=')) {
+                Some((option @ ("env" | "secret-env"), value)) => {
+                    format!("--{option}={}", shown(option, value))
+                }
+                _ => {
+                    pending = ["env", "secret-env"]
+                        .into_iter()
+                        .find(|option| arg.strip_prefix("--") == Some(*option));
+                    options = arg != "--";
+                    arg.into_owned()
+                }
+            },
+        };
         let plain = !arg.is_empty()
             && !arg.contains(|c: char| c.is_whitespace() || "\"'&|<>^;()$`".contains(c));
         line.push(' ');
@@ -504,5 +547,38 @@ mod tests {
             expected.map(|(name, value)| (name.to_string(), value.to_string()))
         );
         assert_eq!(list(&["rtq", "submit", "--", "cargo"]), []);
+    }
+
+    #[test]
+    fn secret_values_are_left_out_of_what_is_shown() {
+        let args = [
+            "run",
+            "--env",
+            "RUST_LOG=debug",
+            "--env=API_TOKEN=one",
+            "--secret-env",
+            "DB=two",
+            "--secret-env=OTHER=three",
+            "--",
+            "tool",
+            "--env",
+            "PASS=kept",
+        ];
+        assert_eq!(
+            as_typed(args.into_iter().map(Into::into)),
+            "rtq run --env RUST_LOG=debug --env=API_TOKEN=**** --secret-env DB=**** \
+             --secret-env=OTHER=**** -- tool --env PASS=kept"
+        );
+        let rows = given_options(["rtq"].into_iter().chain(args).map(Into::into)).unwrap();
+        let rows: Vec<String> = rows.iter().map(|(n, v)| format!("{n} {v}")).collect();
+        assert_eq!(
+            rows,
+            [
+                "env RUST_LOG=debug",
+                "env API_TOKEN=****",
+                "secret-env DB=****",
+                "secret-env OTHER=****",
+            ]
+        );
     }
 }
