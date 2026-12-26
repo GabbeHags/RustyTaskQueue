@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use crate::deny;
 use crate::envfile;
 use crate::ipc::{self, Request, Response};
 use crate::lookup;
@@ -61,6 +62,8 @@ pub(crate) fn spawn_daemon(store: &Store, more: &[&str]) -> Result<()> {
 /// The env file that is looked for from the task's folder upwards. Not `.env`,
 /// which often holds settings and secrets meant for something else.
 const ENV_FILE: &str = ".rtq.env";
+/// The refusal file that is looked for from the task's folder upwards.
+const DENY_FILE: &str = ".rtq-deny";
 
 pub struct SubmitOptions {
     pub command: Vec<String>,
@@ -78,6 +81,10 @@ pub struct SubmitOptions {
     pub env: Vec<String>,
     /// The same, for values that must not be shown.
     pub secret_env: Vec<String>,
+    /// The refusal file to use instead of the one that would be found.
+    pub deny_file: Option<PathBuf>,
+    /// Add the task even when a pattern in the refusal file matches it.
+    pub force: bool,
     pub rtq_command: Option<String>,
     pub rtq_options: Option<Vec<(String, String)>>,
 }
@@ -144,6 +151,10 @@ fn inherit(given: SubmitOptions, old: &Spec) -> SubmitOptions {
         env_file: given.env_file,
         env: given.env,
         secret_env: given.secret_env,
+        // Said for one addition, not for the task: what is added again is
+        // checked again.
+        deny_file: given.deny_file,
+        force: given.force,
         rtq_command: given.rtq_command,
         rtq_options: given.rtq_options,
     }
@@ -203,9 +214,10 @@ fn old_env(old: &Spec, given: &SubmitOptions) -> Result<Env> {
 }
 
 /// `environment` gives the task's variables, before `--env` and `--secret-env`,
-/// for the folder it will run in.
+/// for the folder it will run in. `deny_setting` is the setting `deny_file`.
 fn build_spec(
     options: SubmitOptions,
+    deny_setting: &str,
     environment: impl FnOnce(&Path) -> Result<Env>,
 ) -> Result<Spec> {
     let (command, shell) = match options.shell {
@@ -221,6 +233,17 @@ fn build_spec(
     };
     if !cwd.is_dir() {
         bail!("{} is not a folder", cwd.display());
+    }
+    // The file is read even with `force`: one that was chosen but cannot be
+    // read is an error either way.
+    if let Some(file) = lookup::find(options.deny_file.as_deref(), &cwd, DENY_FILE, deny_setting)?
+        && let Some(pattern) = deny::matching(&file, &command.join(" "))?
+        && !options.force
+    {
+        bail!(
+            "refused: the command matches `{pattern}` in {}; --force adds it anyway",
+            file.path.display()
+        );
     }
     let project = project::detect(&cwd);
     let key = options
@@ -284,9 +307,10 @@ fn set_variable(env: &mut BTreeMap<String, String>, name: &str, value: &str) {
 
 pub fn submit(store: &Store, options: SubmitOptions) -> Result<u64> {
     let env_file = options.env_file.clone();
-    let spec = build_spec(options, |cwd| {
-        let setting = store.config()?.env_file;
-        let file = lookup::find(env_file.as_deref(), cwd, ENV_FILE, &setting)?;
+    let config = store.config()?;
+    let spec = build_spec(options, &config.deny_file, |cwd| {
+        let setting = &config.env_file;
+        let file = lookup::find(env_file.as_deref(), cwd, ENV_FILE, setting)?;
         let mut env = (current_env(), BTreeMap::new());
         add_file(&mut env, file)?;
         Ok(env)
@@ -310,7 +334,7 @@ pub fn resubmit(store: &Store, old: &Task, given: SubmitOptions) -> Result<(u64,
     // a mistake in the options must leave the old task as it was.
     let options = inherit(given, &old.spec);
     let env = old_env(&old.spec, &options)?;
-    let spec = build_spec(options, |_| Ok(env))?;
+    let spec = build_spec(options, &store.config()?.deny_file, |_| Ok(env))?;
     let cancelled = match old.state.is_finished() {
         true => None,
         // Before the new one is added: without a background process, adding
@@ -470,6 +494,8 @@ mod tests {
             env_file: None,
             env: Vec::new(),
             secret_env: Vec::new(),
+            deny_file: None,
+            force: false,
             rtq_command: None,
             rtq_options: None,
         }

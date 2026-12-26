@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 getrandom = "0.4.4"
+regex-lite = "0.1.9"
 rtq-sys.workspace = true
 serde.workspace = true
 serde_json.workspace = true

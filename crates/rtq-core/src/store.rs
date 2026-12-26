@@ -34,6 +34,8 @@ pub struct Config {
     pub keep_history: u64,
     /// The env file of tasks that have none of their own; empty for none.
     pub env_file: String,
+    /// The refusal file of tasks that have none of their own; empty for none.
+    pub deny_file: String,
     /// A setting that was removed. It is still read, so that a config file which
     /// has it keeps loading, and it is not written back.
     #[serde(rename = "external_lock", skip_serializing)]
@@ -49,6 +51,7 @@ impl Default for Config {
             keep_logs_gb: 0.0,
             keep_history: 0,
             env_file: String::new(),
+            deny_file: String::new(),
             removed_external_lock: serde::de::IgnoredAny,
         }
     }
@@ -91,6 +94,7 @@ impl Config {
             "keep_logs_gb" => self.keep_logs_gb.to_string(),
             "keep_history" => self.keep_history.to_string(),
             "env_file" => self.env_file.clone(),
+            "deny_file" => self.deny_file.clone(),
             _ => String::new(),
         }
     }
@@ -144,6 +148,14 @@ impl Config {
                 "The full path of a file of NAME=VALUE lines, whose variables are added to a new \
                  task. It is only used when the task has no --env-file and there is no .rtq.env in \
                  its folder or above. Empty for none.",
+            ),
+            setting(
+                "deny_file",
+                "text",
+                "The full path of a file of regular expressions, one on each line. A new task whose \
+                 command matches one is refused unless it is added with --force. It is only used \
+                 when the task has no --deny-file and there is no .rtq-deny in its folder or above. \
+                 Empty for none.",
             ),
         ]
     }
@@ -393,9 +405,15 @@ impl Store {
                 }
                 config.env_file = value.to_string();
             }
+            "deny_file" => {
+                if !value.is_empty() && !Path::new(value).is_absolute() {
+                    bail!("deny_file is a full path, or empty");
+                }
+                config.deny_file = value.to_string();
+            }
             _ => bail!(
                 "unknown setting '{key}' \
-                 (order, aging, web_port, keep_logs_gb, keep_history, env_file)"
+                 (order, aging, web_port, keep_logs_gb, keep_history, env_file, deny_file)"
             ),
         }
         Ok(config)

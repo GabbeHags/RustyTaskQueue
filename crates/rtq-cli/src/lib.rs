@@ -71,6 +71,12 @@ struct TaskArgs {
     /// The same, and hide the value wherever rtq shows the task (repeatable)
     #[arg(long, value_name = "NAME=VALUE")]
     secret_env: Vec<String>,
+    /// Refuse the command if it matches a pattern in this file
+    #[arg(long, value_name = "PATH")]
+    deny_file: Option<PathBuf>,
+    /// Add the task even if the refusal file matches it
+    #[arg(long)]
+    force: bool,
     /// The program and its arguments
     #[arg(last = true)]
     command: Vec<String>,
@@ -179,7 +185,7 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum ConfigAction {
-    /// Set order, aging, web_port, keep_logs_gb, keep_history or env_file
+    /// Set order, aging, web_port, keep_logs_gb, keep_history, env_file or deny_file
     Set {
         key: String,
         value: String,
@@ -201,6 +207,8 @@ fn options(task: TaskArgs) -> SubmitOptions {
         env_file: task.env_file,
         env: task.env,
         secret_env: task.secret_env,
+        deny_file: task.deny_file,
+        force: task.force,
         rtq_command: Some(as_typed(std::env::args_os().skip(1))),
         rtq_options: given_options(std::env::args_os()),
     }

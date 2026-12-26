@@ -58,6 +58,7 @@ run the real program are in `tests/cli.rs`.
 | `store.rs` | Files under `~/.rtq`, settings and run time history |
 | `lookup.rs` | Which env file or other such file a task takes |
 | `envfile.rs` | The format of an env file |
+| `deny.rs` | The patterns of commands that are refused |
 | `script.rs` | Which script a command runs, and reading it |
 | `ipc.rs` | Messages to and from the background process |
 

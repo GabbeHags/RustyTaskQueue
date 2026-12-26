@@ -6,6 +6,7 @@ update it, see the [README](../README.md#install).
 - [What it is for](#what-it-is-for)
 - [First steps](#first-steps)
 - [Adding tasks](#adding-tasks)
+- [Refusing commands](#refusing-commands)
 - [Waiting for a task](#waiting-for-a-task)
 - [All commands](#all-commands)
 - [Exit codes](#exit-codes)
@@ -84,6 +85,8 @@ Everything after `--` is the program and its arguments. The `--` is required.
 | `--env-file <path>` | Add the variables of an [env file](#env-files) |
 | `--env NAME=VALUE` | Set an [environment variable](#environment-variables) for the command. Repeatable |
 | `--secret-env NAME=VALUE` | The same, and hide the value. Repeatable |
+| `--deny-file <path>` | Use this [refusal file](#refusing-commands) |
+| `--force` | Add the task even if the refusal file matches it |
 
 A task runs in that folder with the environment variables it was added from. The
 program is looked up in that `PATH`, so scripts such as `npm.cmd` are found.
@@ -191,6 +194,10 @@ and the rest are kept, as are the command and the folder. A new program after
 is made again, so it follows a new command or folder. If an option is wrong,
 such as a folder that does not exist, task 7 is left as it was.
 
+The new task is checked against the [refusal file](#refusing-commands) like any
+other, and if it is refused, task 7 is left as it was. `--force` and
+`--deny-file` are not kept from the old task, so give them again if needed.
+
 The environment depends on whether the task has ended:
 
 - **Waiting or running:** the new task gets the same variables.
@@ -204,6 +211,46 @@ among the old ones. With `--env-file <path>`, that file is read and its variable
 are added over the old ones, also over those the old task got from `--env`. It can
 give hidden values of an ended task again. Variables of the earlier file that are
 not in the new one stay.
+
+## Refusing commands
+
+An expensive command, such as a build of every target, is easy to add by mistake,
+and then it holds the queue for a long time. A refusal file lists such commands.
+Put a file called `.rtq-deny` in the project's folder:
+
+```text
+# Lines that start with # are comments.
+--all-targets
+^cargo build$
+```
+
+Each line is a regular expression. It may match anywhere in the command, so use
+`^` and `$` for its start and end: above, `cargo build` is refused and
+`cargo build -p app` is not. A task that matches is not added, and the message
+names the pattern, the file and `--force`, which adds it anyway:
+
+```powershell
+rtq run --force -- cargo build
+```
+
+A task takes one file, the first of these. Files are never merged.
+
+1. The file given with `--deny-file <path>`, relative to where you are.
+2. Else the first `.rtq-deny` found in the task's folder (`--cwd`) or a folder
+   above it.
+3. Else the file named in the setting `deny_file`, which is a full path.
+
+- The text matched is the program and its arguments joined by spaces, without the
+  quotes you typed, or the line given to `--shell`.
+- Matching is case-sensitive. Start a pattern with `(?i)` to ignore case.
+- The syntax is that of the Rust crate
+  [`regex-lite`](https://docs.rs/regex-lite/latest/regex_lite/#syntax). Write
+  `\.` for a real dot.
+- If the chosen file cannot be read, or has a bad pattern, the task is not added,
+  also with `--force`.
+
+This guards against mistakes. It is not a security boundary: what a script does is
+not seen, and anyone who adds tasks can use `--force` or another file.
 
 ## Waiting for a task
 
@@ -332,6 +379,7 @@ Change them on the web page (tab `Settings`) or with `rtq config set`.
 | `keep_logs_gb` | `0` | How many GB of finished tasks and logs to keep, such as `0.5`. `0` keeps all |
 | `keep_history` | `0` | How many kinds of task keep their run times. `0` keeps all |
 | `env_file` | empty | The full path of an [env file](#env-files) for tasks that have no other |
+| `deny_file` | empty | The full path of a [refusal file](#refusing-commands) for tasks that have no other |
 
 ```powershell
 rtq config set keep_logs_gb 2
