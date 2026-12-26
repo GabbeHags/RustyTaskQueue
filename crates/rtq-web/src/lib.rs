@@ -252,3 +252,34 @@ fn change(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> Respon
         Err(e) => text(400, format!("{e:#}")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rtq_core::model::State;
+
+    use super::PAGE;
+
+    /// A state without a color would leave its card with no left edge.
+    #[test]
+    fn every_state_has_a_color() {
+        for state in [
+            State::Queued,
+            State::Running,
+            State::Succeeded,
+            State::Failed,
+            State::Cancelled,
+            State::Interrupted,
+        ] {
+            let class = format!(".{}", state.label());
+            assert!(
+                PAGE.lines().any(|line| {
+                    line.split_once('{').is_some_and(|(selectors, rules)| {
+                        selectors.split(',').any(|x| x.trim() == class)
+                            && rules.contains("--state:")
+                    })
+                }),
+                "no color for {class}"
+            );
+        }
+    }
+}

@@ -5,15 +5,20 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rusty Task Queue</title>
 <style>
-  :root { color-scheme: light dark; --line: #8884; --muted: #888; --run: #2e9e5b; --late: #d9822b; --bad: #d64545; }
+  :root { color-scheme: light dark; --line: #8884; --muted: #888; --late: #d9822b; }
   body { font: 15px/1.45 system-ui, sans-serif; max-width: 62rem; margin: 0 auto; padding: 1.5rem; }
   h1 { font-size: 1.3rem; margin: 0; }
   h2 { font-size: .8rem; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 1.8rem 0 .5rem; }
   .sub, .meta, .empty { color: var(--muted); }
-  .card { border: 1px solid var(--line); border-left: 4px solid var(--line); border-radius: 6px; padding: .6rem .8rem; margin-bottom: .5rem; }
-  .card.running { border-left-color: var(--run); }
-  .card.late { border-left-color: var(--late); }
-  .card.failed, .card.interrupted { border-left-color: var(--bad); }
+  /* One color for each state, with a shade for light and one for dark mode. */
+  .queued { --state: light-dark(#6b6b6b, #a0a0a0); }
+  .running { --state: light-dark(#0b62c4, #6cb6ff); }
+  .succeeded { --state: light-dark(#1a7f37, #4ac26b); }
+  .failed { --state: light-dark(#c62828, #ff7b72); }
+  .cancelled, .interrupted { --state: light-dark(#8f6000, #e3b341); }
+  .state { color: var(--state); font-weight: 600; }
+  .card { border: 1px solid var(--line); border-left: 4px solid var(--state); border-radius: 6px; padding: .6rem .8rem; margin-bottom: .5rem; }
+  .card.running.late { border-left-color: var(--late); }
   .top { display: flex; gap: 1rem; justify-content: space-between; align-items: baseline; flex-wrap: wrap; }
   .title { font-weight: 600; overflow-wrap: anywhere; }
   .time { font-variant-numeric: tabular-nums; }
@@ -341,10 +346,18 @@ function factValue(value) {
   return dd;
 }
 
+// The state is written out too, so that it does not depend on color alone.
+function stateValue(t) {
+  const value = el('span');
+  value.append(el('span', 'state ' + t.state, t.state));
+  if (t.late) value.append(el('span', 'badge', ', late by ' + span(t.overdue_secs)));
+  return value;
+}
+
 function facts(t) {
   const when = ms => ms === null ? null : new Date(ms).toLocaleString();
   return [
-    ['State', t.state + (t.late ? ', late by ' + span(t.overdue_secs) : '')],
+    ['State', stateValue(t)],
     ['Exit code', t.exit_code],
     ['Note', t.note],
     ['Command', t.command],
