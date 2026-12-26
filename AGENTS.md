@@ -56,6 +56,7 @@ run the real program are in `tests/cli.rs`.
 | `daemon.rs` | The background process and the scheduler |
 | `sched.rs` | Which task goes next, and the queue as shown. No side effects |
 | `store.rs` | Files under `~/.rtq`, settings and run time history |
+| `script.rs` | Which script a command runs, and reading it |
 | `ipc.rs` | Messages to and from the background process |
 
 ## Rules the design depends on
@@ -70,7 +71,8 @@ run the real program are in `tests/cli.rs`.
 - The web page shows tasks, changes settings and stops or restarts rtq. It cannot
   add, cancel or reorder tasks. Every setting has a description, listed in `Config::settings`.
 - The web server answers local host names only, and takes changes only from its
-  own page. Task text and logs are always shown as text, never as HTML.
+  own page. Task text, scripts and logs are always shown as
+  text, never as HTML.
 - A task's environment may hold secrets. Only the web page's view of one task
   shows it, with values hidden where the name marks them as secret, and the
   values are removed from disk when the task finishes; the names are kept. Values

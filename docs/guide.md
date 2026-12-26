@@ -265,7 +265,8 @@ Open it with `rtq web` or from the tray icon. It is normally at
 - **Queue** shows what is running, what is waiting and everything finished.
   Click a task to see its details: state, the command that ran, the `rtq` command
   that added it, folder, branch,
-  [environment variables](#environment-variables), times and output.
+  [environment variables](#environment-variables), times, output and
+  [the script it runs](#the-script-of-a-task).
 - **Settings** changes the settings.
 - **Restart** and **Stop** act on `rtq` itself, and ask first when tasks are
   running or waiting. After a restart the page reconnects by itself. After a
@@ -276,6 +277,26 @@ The page cannot add, cancel or reorder tasks.
 The `rtq` command of a task is put together from what `rtq` received, so quotes
 can differ from what you typed. Tasks added with an older version say
 `Not recorded`.
+
+### The script of a task
+
+When a task runs a script file, its view has a `Script` drop-down that shows it.
+The file is one of `.cmd`, `.bat`, `.ps1`, `.sh`, `.bash`, `.py` or `.js`, and
+is either run directly or given to `cmd /c`, PowerShell, `sh`, `bash`, `python`,
+`py` or `node`, with or without `--shell`.
+
+- While the task waits, the page shows the file as it is now.
+- When the task starts, `rtq` keeps a copy, so the page shows what ran even if
+  the file has changed or is gone.
+- A relative path is relative to the task's folder.
+- Instead of a file that is missing, larger than 256 KB or not text, there is a
+  short note.
+- Only the script named in the command is shown, not scripts that it calls.
+- `rtq` does not expand variables or follow `cd`. With `%TEMP%\x.cmd` it looks
+  for a file of that literal name, and after `cd sub &&` only a full path is
+  shown.
+
+A script can hold passwords. The copy is kept on disk and shown on the web page.
 
 ## The tray icon
 
@@ -314,13 +335,14 @@ Everything is in the folder `.rtq` in your home folder:
 | `history.jsonl` | Run times of successful tasks |
 | `tasks/<number>/output.log` | A task's output, normal and error output together |
 | `tasks/<number>/task.json` | What was asked and how it went |
+| `tasks/<number>/script.json` | A copy of [the script it ran](#the-script-of-a-task), if it named one |
 
 Nothing is deleted unless you set a [limit](#settings).
 
 **Secrets:** the values of a task's environment variables are saved in
 `task.json` until it finishes, and can be read in its view on the web page. Its
-command and its output are kept for as long as the task is. Do not put passwords
-or tokens in the command itself; see
+command, its output and the copy of its script are kept for as long as the task
+is. Do not put passwords or tokens in the command itself or in a script; see
 [environment variables](#environment-variables).
 
 Set `RTQ_HOME` to use another folder. Each folder is a separate queue with its

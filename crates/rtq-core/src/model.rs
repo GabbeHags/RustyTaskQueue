@@ -128,6 +128,20 @@ impl Spec {
         }
     }
 
+    /// The submitter's `PATH`, where programs are looked up.
+    pub fn search_path(&self) -> Option<&str> {
+        let env = self.env.as_ref()?;
+        env.iter()
+            .find(|(name, _)| {
+                if cfg!(windows) {
+                    name.eq_ignore_ascii_case("PATH")
+                } else {
+                    *name == "PATH"
+                }
+            })
+            .map(|(_, value)| value.as_str())
+    }
+
     pub fn title(&self) -> String {
         self.name.clone().unwrap_or_else(|| self.command_line())
     }

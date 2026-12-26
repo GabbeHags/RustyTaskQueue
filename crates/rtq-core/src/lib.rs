@@ -8,4 +8,5 @@ mod ipc;
 pub mod model;
 mod project;
 pub mod sched;
+pub mod script;
 pub mod store;

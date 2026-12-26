@@ -65,7 +65,8 @@ Options for `submit` and `run`:
 
 A task runs in the folder and with the environment it was submitted from. A
 script is read when its task starts, not when it is submitted, so do not reuse a
-temporary script's file name for another task.
+temporary script's file name for another task. The web page shows that script, and
+a copy of it is kept with the task.
 
 ### Exit codes of `run` and `wait`
 
