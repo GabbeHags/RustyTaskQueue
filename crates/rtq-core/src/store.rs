@@ -98,8 +98,11 @@ impl Config {
             setting(
                 "aging",
                 "number",
-                "Only for the shortest order: how many seconds of expected run time one second \
-                 of waiting makes up for. Higher lets long tasks go sooner; 0 ignores waiting.",
+                "Stops long tasks from waiting forever when the order is shortest first. Each minute \
+                 a task waits counts as this many minutes off its expected time, which moves it \
+                 forward in the queue. 1 is the default. Higher favours tasks that have waited long, \
+                 lower favours short tasks, and 0 turns it off. Has no effect when the order is \
+                 first in, first out.",
             ),
             setting(
                 "web_port",

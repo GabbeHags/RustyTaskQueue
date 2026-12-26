@@ -126,8 +126,14 @@ from other computers, and other websites cannot send it changes.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `order` | `shortest` | `shortest` or `fifo` |
-| `aging` | `1.0` | Seconds of expected time that one second of waiting makes up for |
+| `aging` | `1.0` | Keeps long tasks from waiting forever, see below |
 | `web_port` | `7878` | Port of the queue page (applies after a restart) |
+
+`aging` stops long tasks from waiting forever when the order is `shortest`.
+Each minute a task waits counts as this many minutes off its expected time, which
+moves it forward in the queue. Higher favours tasks that have waited long, lower
+favours short tasks, and `0` turns it off. It has no effect when the order is
+`fifo`.
 
 ## Files
 
