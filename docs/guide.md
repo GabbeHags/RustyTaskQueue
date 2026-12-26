@@ -1,10 +1,9 @@
 # Using Rusty Task Queue (`rtq`)
 
-This guide is for people and AI agents who use `rtq`. To work on `rtq` itself, see
-[CONTRIBUTING.md](../CONTRIBUTING.md).
+How to use `rtq` once it is installed, for people and AI agents. To install or
+update it, see the [README](../README.md#install).
 
 - [What it is for](#what-it-is-for)
-- [Install and update](#install-and-update)
 - [First steps](#first-steps)
 - [Adding tasks](#adding-tasks)
 - [Waiting for a task](#waiting-for-a-task)
@@ -30,29 +29,6 @@ runs them one at a time. You can see what runs, what waits and how long it is
 expected to take.
 
 `rtq` only controls what is added to it. A command started directly runs at once.
-
-## Install and update
-
-You need [Rust](https://rustup.rs/) 1.101 or newer. In a copy of the repository:
-
-```powershell
-cargo install --path .
-```
-
-This puts `rtq` in Cargo's `bin` folder (`~/.cargo/bin`), which rustup adds to
-your `PATH`.
-
-To update, stop `rtq` first, because a running `rtq` keeps its program file
-locked. Wait until no task is running, then:
-
-```powershell
-rtq stop
-git pull
-cargo install --path .
-rtq start
-```
-
-Your settings, history and logs are kept.
 
 ## First steps
 
@@ -360,8 +336,6 @@ that added the task. Commands built into a shell, such as `echo` or `dir`, need
 
 **`rtq is not running, so task <number> cannot progress`.** It was stopped while
 you waited. `rtq start` starts it again.
-
-**`cargo install` says access is denied.** `rtq` is running. Run `rtq stop`.
 
 **The page is not at port 7878.** Another program uses the port. `rtq web --print`
 gives the right address.
