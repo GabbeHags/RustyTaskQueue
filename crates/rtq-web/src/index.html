@@ -344,27 +344,76 @@ function optionList(t) {
   if (!t.rtq_options) return null;
   if (t.rtq_options.length === 0) return 'None';
   const list = el('dl', 'options');
-  list.append(...t.rtq_options.flatMap(([name, value]) => [el('dt', '', name), el('dd', '', value)]));
+  list.append(...t.rtq_options.flatMap(([name, value]) => row(name, el('dd', '', value))));
   return list;
 }
 
 function variableList(variables) {
   const list = el('dl', 'options');
-  list.append(...variables.flatMap(([name, value]) => [el('dt', '', name), el('dd', '', value)]));
+  list.append(...variables.flatMap(([name, value]) => row(name, el('dd', '', value))));
   return list;
 }
 
-// Kept apart from the facts, which are redrawn while the task runs: that would
-// close it again.
+// Kept apart from the facts: its button shows and hides it.
 function fillEnvironment(view, env) {
-  const text = JSON.stringify(env);
-  if (view.env === text) return;
-  view.env = text;
   const box = $('task-env');
   box.hidden = env.length === 0;
   box.querySelector('summary').textContent = 'All environment variables (' + env.length + ')';
-  box.querySelector('dl').replaceChildren(...env.flatMap(([name, value]) =>
-    [el('dt', '', name), value === null ? el('dd', 'meta', 'value not kept') : el('dd', '', value)]));
+  update(view, box.querySelector('dl'), env.flatMap(([name, value]) =>
+    row(name, value === null ? el('dd', 'meta', 'value not kept') : el('dd', '', value))));
+}
+
+// A name and its value. `data-key` tells `update` which row is which.
+function row(name, value) {
+  const term = el('dt', '', name);
+  term.dataset.key = value.dataset.key = name;
+  return [term, value];
+}
+
+// Whether the mouse button is down, when a selection may be about to start.
+let pressed = false;
+addEventListener('pointerdown', () => { pressed = true; });
+for (const type of ['pointerup', 'pointercancel', 'blur']) addEventListener(type, () => { pressed = false; });
+
+// Whether the user is selecting, or has selected, any of this node.
+function held(node) {
+  const selection = getSelection();
+  return (pressed || !selection.isCollapsed) && selection.containsNode(node, true);
+}
+
+// Makes the children of `parent` match `fresh`, touching only what changed: a
+// selection is lost when its text is replaced, even by the same text. Text the
+// user holds stays as it is, and `view.stale` says to come back to it.
+function update(view, parent, fresh) {
+  const same = (a, b) => a.nodeName === b.nodeName && a.dataset?.key === b.dataset?.key;
+  let at = parent.firstChild;
+  const dropUpTo = end => {
+    while (at !== end) {
+      const next = at.nextSibling;
+      at.remove();
+      at = next;
+    }
+  };
+  for (const node of [...fresh]) {
+    let match = at;
+    while (match && !same(match, node)) match = match.nextSibling;
+    if (!match) {
+      parent.insertBefore(node, at);
+      continue;
+    }
+    dropUpTo(match);
+    at = match.nextSibling;
+    if (match.isEqualNode(node)) continue;
+    if (match.nodeType !== Node.TEXT_NODE) {
+      match.className = node.className;
+      update(view, match, node.childNodes);
+    } else if (held(match)) {
+      view.stale = true;
+    } else {
+      match.data = node.data;
+    }
+  }
+  dropUpTo(null);
 }
 
 // Kept apart from the facts, which are redrawn while the task runs: that would
@@ -452,16 +501,21 @@ async function refreshTask() {
       fillScript(view, script);
       view.scriptKept = t.state !== 'queued' && !script?.as_now;
     }
-    $('task-head').replaceChildren(el('h2', '', 'Task #' + t.id), el('div', 'title', t.title));
-    $('task-facts').replaceChildren(...facts(t).flatMap(([name, value]) => [el('dt', '', name), factValue(value)]));
+    view.stale = false;
+    update(view, $('task-head'), [el('h2', '', 'Task #' + t.id), el('div', 'title', t.title)]);
+    update(view, $('task-facts'), facts(t).flatMap(([name, value]) => row(name, factValue(value))));
     fillEnvironment(view, t.env);
     const box = $('task-log');
     const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 4;
     view.read += bytes.byteLength;
     box.hidden = view.read === 0;
     box.append(view.decoder.decode(bytes, { stream: true }));
-    if (atEnd && t.state === 'running') box.scrollTop = box.scrollHeight;
-    view.done = t.state !== 'queued' && t.state !== 'running';
+    // The end is not followed while text in the log is held, as it would move
+    // away under the pointer. It is followed again once let go.
+    const follow = view.follow || (atEnd && t.state === 'running');
+    view.follow = follow && held(box);
+    if (follow && !view.follow) box.scrollTop = box.scrollHeight;
+    view.done = t.state !== 'queued' && t.state !== 'running' && !view.stale;
     $('task-log-link').hidden = view.read === 0;
     $('task-log-note').textContent = view.read ? '' : t.state === 'queued' ? 'The task has not started.' : 'No output.';
   } catch {
@@ -471,9 +525,12 @@ async function refreshTask() {
   }
 }
 
+// Scrolling away by hand ends the wish to follow the end again.
+$('task-log').addEventListener('scroll', () => { if (openTask) openTask.follow = false; });
+
 function show(id) {
   if (openTask?.id === id) return;
-  openTask = id === null ? null : { id, read: 0, done: false, busy: false, decoder: new TextDecoder() };
+  openTask = id === null ? null : { id, read: 0, done: false, busy: false, stale: false, follow: false, decoder: new TextDecoder() };
   for (const part of ['task-head', 'task-facts', 'task-log', 'task-log-note']) $(part).replaceChildren();
   $('task-log').hidden = $('task-log-link').hidden = true;
   $('task-env').hidden = $('task-script').hidden = true;
