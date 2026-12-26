@@ -1,5 +1,5 @@
 //! The system calls rtq needs, behind a safe interface: process trees, starting
-//! the background process, the named mutex and the Windows message loop.
+//! the background process and the Windows message loop.
 //!
 //! All unsafe code of the project is in this crate. Nothing it offers is unsafe
 //! to call.
@@ -13,14 +13,12 @@ pub use unix::*;
 #[cfg(windows)]
 mod windows {
     use std::io;
-    use std::marker::PhantomData;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::os::windows::process::CommandExt;
     use std::process::{Child, Command, Stdio};
 
     use windows_sys::Win32::Foundation::{
-        HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_ABANDONED,
-        WAIT_OBJECT_0,
+        HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
     };
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -35,8 +33,7 @@ mod windows {
     };
     use windows_sys::Win32::System::Threading::{
         CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-        CreateMutexW, OpenThread, ReleaseMutex, ResumeThread, THREAD_SUSPEND_RESUME,
-        WaitForSingleObject,
+        OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, GetMessageW, IDYES, KillTimer, MB_DEFBUTTON2, MB_ICONWARNING,
@@ -164,50 +161,6 @@ mod windows {
         Ok(())
     }
 
-    /// A named Windows mutex that is not held.
-    pub struct ExternalLock {
-        mutex: OwnedHandle,
-    }
-
-    /// The mutex, held until this is dropped. It cannot move to another thread,
-    /// because Windows lets only the thread that took a mutex release it.
-    pub struct ExternalGuard {
-        mutex: OwnedHandle,
-        _same_thread: PhantomData<*const ()>,
-    }
-
-    impl ExternalLock {
-        pub fn open(name: &str) -> io::Result<ExternalLock> {
-            let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
-            // SAFETY: `wide` ends with a zero and outlives the call.
-            let mutex = owned(unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) })?;
-            Ok(ExternalLock { mutex })
-        }
-
-        /// Waits up to `millis` for the mutex. Gives the lock back when another
-        /// still holds it.
-        pub fn acquire(self, millis: u32) -> Result<ExternalGuard, ExternalLock> {
-            // SAFETY: the handle is open.
-            let result = unsafe { WaitForSingleObject(self.mutex.as_raw_handle(), millis) };
-            // Abandoned means the last owner died; the mutex is ours.
-            if result == WAIT_OBJECT_0 || result == WAIT_ABANDONED {
-                Ok(ExternalGuard {
-                    mutex: self.mutex,
-                    _same_thread: PhantomData,
-                })
-            } else {
-                Err(self)
-            }
-        }
-    }
-
-    impl Drop for ExternalGuard {
-        fn drop(&mut self) {
-            // SAFETY: the handle is open, and this thread holds the mutex.
-            unsafe { ReleaseMutex(self.mutex.as_raw_handle()) };
-        }
-    }
-
     /// Shows a yes or no question in a window of its own, with "No" selected,
     /// and waits for the answer. Returns whether it was "Yes".
     pub fn confirm(title: &str, text: &str) -> bool {
@@ -275,24 +228,5 @@ mod unix {
             .stderr(Stdio::null())
             .spawn()?;
         Ok(())
-    }
-
-    pub struct ExternalLock;
-
-    pub struct ExternalGuard;
-
-    // There is nothing to release, but callers drop it as they do on Windows.
-    impl Drop for ExternalGuard {
-        fn drop(&mut self) {}
-    }
-
-    impl ExternalLock {
-        pub fn open(_name: &str) -> io::Result<ExternalLock> {
-            Err(io::Error::other("external_lock only works on Windows"))
-        }
-
-        pub fn acquire(self, _millis: u32) -> Result<ExternalGuard, ExternalLock> {
-            Ok(ExternalGuard)
-        }
     }
 }

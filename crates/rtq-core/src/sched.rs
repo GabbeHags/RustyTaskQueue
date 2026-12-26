@@ -90,8 +90,6 @@ pub struct Snapshot {
     pub generated_ms: u64,
     pub daemon_running: bool,
     pub order: Order,
-    /// The external lock is held by something that did not go through rtq.
-    pub external_lock_busy: bool,
     pub running: Vec<View>,
     pub waiting: Vec<View>,
     /// Newest first, and at most as many as were asked for.
@@ -192,7 +190,6 @@ pub fn snapshot<'a>(
         generated_ms: now,
         daemon_running: false,
         order: config.order,
-        external_lock_busy: false,
         running,
         waiting,
         finished: finished.into_iter().map(make).collect(),

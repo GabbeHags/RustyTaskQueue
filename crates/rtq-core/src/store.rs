@@ -8,7 +8,6 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::model::Task;
-use rtq_sys::ExternalLock;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -27,9 +26,10 @@ pub struct Config {
     /// Seconds of expected run time that one second of waiting makes up for.
     pub aging: f64,
     pub web_port: u16,
-    /// Windows only: a named mutex to hold while a task runs, so that scripts
-    /// which take the same mutex do not run at the same time as rtq's tasks.
-    pub external_lock: String,
+    /// A setting that was removed. It is still read, so that a config file which
+    /// has it keeps loading, and it is not written back.
+    #[serde(rename = "external_lock", skip_serializing)]
+    pub(crate) removed_external_lock: serde::de::IgnoredAny,
 }
 
 impl Default for Config {
@@ -38,7 +38,7 @@ impl Default for Config {
             order: Order::default(),
             aging: 1.0,
             web_port: 7878,
-            external_lock: String::new(),
+            removed_external_lock: serde::de::IgnoredAny,
         }
     }
 }
@@ -77,7 +77,7 @@ impl Config {
             },
             "aging" => self.aging.to_string(),
             "web_port" => self.web_port.to_string(),
-            _ => self.external_lock.clone(),
+            _ => String::new(),
         }
     }
 
@@ -105,13 +105,6 @@ impl Config {
                 "web_port",
                 "number",
                 "The port of this page. If it is taken, or set to 0, a free port is used.",
-            ),
-            setting(
-                "external_lock",
-                "text",
-                "Windows only: the name of a mutex to hold while a task runs, so that scripts \
-                 which take the same mutex do not run at the same time as rtq's tasks. \
-                 Leave empty for none.",
             ),
         ]
     }
@@ -239,16 +232,7 @@ impl Store {
                 }
             }
             "web_port" => config.web_port = value.parse().context("web_port is a port number")?,
-            "external_lock" => {
-                let name = value.trim();
-                // A name Windows refuses would stall the queue.
-                if !name.is_empty() {
-                    ExternalLock::open(name)
-                        .with_context(|| format!("cannot use '{name}' as external_lock"))?;
-                }
-                config.external_lock = name.to_string();
-            }
-            _ => bail!("unknown setting '{key}' (order, aging, web_port, external_lock)"),
+            _ => bail!("unknown setting '{key}' (order, aging, web_port)"),
         }
         write_replace(&self.config_file(), toml::to_string(&config)?.as_bytes())
     }
@@ -357,5 +341,14 @@ mod tests {
         );
         assert_eq!(history.estimate("k"), Some(30));
         assert_eq!(history.estimate("other"), None);
+    }
+
+    #[test]
+    fn a_config_with_the_removed_setting_still_loads() {
+        let old = "order = \"fifo\"\nexternal_lock = \"Global\\\\old\"\n";
+        let config: Config = toml::from_str(old).unwrap();
+        assert_eq!(config.order, Order::Fifo);
+        assert!(!toml::to_string(&config).unwrap().contains("external_lock"));
+        assert!(toml::from_str::<Config>("no_such_setting = 1").is_err());
     }
 }
