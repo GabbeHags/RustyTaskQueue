@@ -1,6 +1,8 @@
 # The checks in CONTRIBUTING.md, on every system rtq is built for. Merging into
 # main requires the job `checks`, so it runs on every pull request. After a
 # merge, the tests run on main only if what landed there was not already tested.
+# Also the text of the badge in the README.
+name: checks
 on:
   pull_request:
   push:
