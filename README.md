@@ -5,8 +5,9 @@ test suites and benchmarks at the same time, and everything gets slower and the
 measurements get noisy. `rtq` makes heavy tasks take turns, and shows what runs,
 what waits and how long it is expected to take.
 
-Windows is supported first. The queue and command line are written to work on
-Linux and macOS too, but that is untested, and the tray icon is Windows only.
+Windows is supported first. The queue, command line and web page are built and
+tested on Linux too. macOS is untested. The tray icon and `external_lock` are
+Windows only.
 
 ## Install
 
