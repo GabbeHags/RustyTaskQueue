@@ -153,7 +153,7 @@ $('more').addEventListener('click', () => { showAll = !showAll; fillFinished(new
 async function refresh() {
   try {
     const q = await (await fetch('/api/queue', { cache: 'no-store' })).json();
-    fill('running', q.running, q.external_lock_busy ? 'Waiting for the external lock, held outside rtq.' : 'Nothing is running.');
+    fill('running', q.running, 'Nothing is running.');
     fill('waiting', q.waiting, 'The queue is empty.', true);
     await fillFinished(q);
     $('status').textContent = 'Order: ' + (q.order === 'fifo' ? 'first in, first out' : 'shortest first') +

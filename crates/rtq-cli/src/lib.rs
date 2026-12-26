@@ -155,7 +155,7 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum ConfigAction {
-    /// Set order, aging, web_port or external_lock
+    /// Set order, aging or web_port
     Set { key: String, value: String },
 }
 
@@ -257,9 +257,6 @@ fn execute(command: Commands) -> Result<i32> {
             }
             if !snapshot.daemon_running {
                 println!("rtq is not running.");
-            }
-            if snapshot.external_lock_busy {
-                println!("The external lock is held by something outside rtq.");
             }
             if snapshot.running.is_empty() && snapshot.waiting.is_empty() {
                 println!("Nothing is running or waiting.");

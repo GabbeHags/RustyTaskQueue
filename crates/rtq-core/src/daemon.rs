@@ -6,7 +6,6 @@ use std::io::Write;
 use std::net::{Ipv4Addr, TcpListener};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 
@@ -14,7 +13,7 @@ use crate::ipc::{self, Request, Response};
 use crate::model::{Spec, State, Task, now_ms};
 use crate::sched::{self, Snapshot};
 use crate::store::{DaemonInfo, History, Store, write_replace};
-use rtq_sys::{ExternalGuard, ExternalLock, ProcessTree};
+use rtq_sys::ProcessTree;
 
 struct Running {
     tree: Arc<ProcessTree>,
@@ -26,7 +25,6 @@ struct Core {
     history: History,
     next_id: u64,
     running: BTreeMap<u64, Running>,
-    external_lock_busy: bool,
     stopping: bool,
 }
 
@@ -62,7 +60,6 @@ impl Daemon {
             finished,
         );
         snapshot.daemon_running = true;
-        snapshot.external_lock_busy = core.external_lock_busy;
         if let Some(task) = id.and_then(|id| core.tasks.get(&id))
             && snapshot.find(task.id).is_none()
         {
@@ -137,46 +134,8 @@ impl Daemon {
             }
             drop(core);
 
-            let config = self.store.config().unwrap_or_default();
-            // Take the external lock first and choose the task afterwards, so
-            // a task that arrives while we wait can still go first.
-            let lock = match config.external_lock.as_str() {
-                "" => None,
-                name => match self.wait_for_lock(name) {
-                    Ok(None) => continue,
-                    Ok(lock) => lock,
-                    Err(e) => {
-                        eprintln!("rtq: cannot use external_lock {name}: {e}");
-                        std::thread::sleep(Duration::from_secs(5));
-                        continue;
-                    }
-                },
-            };
             if let Some((id, spec)) = self.take_next() {
                 self.run(id, spec);
-            }
-            drop(lock);
-        }
-    }
-
-    /// Returns the taken lock, or `None` when the queue emptied while waiting.
-    fn wait_for_lock(&self, name: &str) -> std::io::Result<Option<ExternalGuard>> {
-        let mut lock = ExternalLock::open(name)?;
-        loop {
-            let taken = lock.acquire(500);
-            let mut core = self.core();
-            // Give up when nothing waits or the setting now names another lock.
-            let wanted = core.tasks.values().any(|t| t.state == State::Queued)
-                && self
-                    .store
-                    .config()
-                    .map_or(true, |config| config.external_lock == name);
-            core.external_lock_busy = taken.is_err() && wanted;
-            drop(core);
-            match taken {
-                Ok(guard) => return Ok(Some(guard)),
-                Err(_) if !wanted => return Ok(None),
-                Err(again) => lock = again,
             }
         }
     }
@@ -398,7 +357,6 @@ pub fn run(
         next_id: store.last_id() + 1,
         tasks,
         running: BTreeMap::new(),
-        external_lock_busy: false,
         stopping: false,
     };
     let daemon = Arc::new(Daemon {
