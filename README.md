@@ -1,5 +1,7 @@
 # Rusty Task Queue (`rtq`)
 
+[![checks on main](https://github.com/GabbeHags/RustyTaskQueue/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/GabbeHags/RustyTaskQueue/actions/workflows/ci.yml?query=branch%3Amain)
+
 When several AI agents work in different worktrees, they tend to start builds,
 test suites and benchmarks at the same time, and everything gets slower and the
 measurements get noisy. `rtq` makes heavy tasks take turns, and shows what runs,
