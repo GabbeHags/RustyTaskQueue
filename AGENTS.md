@@ -48,8 +48,8 @@ run the real program are in `tests/cli.rs`.
 - A task keeps running when whoever submitted it goes away.
 - Stopping `rtq` while tasks run or wait needs a yes, or `--yes`. A command never
   waits for an answer when there is no terminal.
-- The web page shows tasks and changes settings. It cannot add, stop or reorder
-  tasks. Every setting has a description, listed in `Config::settings`.
+- The web page shows tasks, changes settings and stops or restarts rtq. It cannot
+  add, cancel or reorder tasks. Every setting has a description, listed in `Config::settings`.
 - The web server answers local host names only, and takes changes only from its
   own page. Task text and logs are always shown as text, never as HTML.
 - A task's environment may hold secrets. It is never shown, and it is removed

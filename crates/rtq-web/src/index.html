@@ -36,12 +36,19 @@
   .setting p { margin: .2rem 0 .4rem; }
   .setting input, .setting select, .setting button { font: inherit; padding: .15rem .4rem; }
   .setting input[type=text] { width: 20rem; max-width: 100%; }
+  header { display: flex; gap: 1rem; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; }
+  header button { font: inherit; padding: .15rem .6rem; }
   .setting.off > :not(.why) { opacity: .45; }
 </style>
 </head>
 <body>
+<header>
+<div>
 <h1>Rusty Task Queue</h1>
 <div class="sub" id="status">Loading…</div>
+</div>
+<div><button id="restart" type="button">Restart</button> <button id="stop" type="button">Stop</button></div>
+</header>
 <nav><a href="#queue" id="tab-queue">Queue</a><a href="#settings" id="tab-settings">Settings</a></nav>
 <main id="page-queue">
 <h2>Running</h2><div id="running"></div>
@@ -151,6 +158,9 @@ async function fillFinished(q) {
 }
 $('more').addEventListener('click', () => { showAll = !showAll; fillFinished(newest); });
 
+// Set while waiting for a restart, so that the status line is left alone.
+let restarting = false;
+
 async function refresh() {
   try {
     const q = await (await fetch('/api/queue', { cache: 'no-store' })).json();
@@ -161,7 +171,7 @@ async function refresh() {
       '. Updated ' + new Date(q.generated_ms).toLocaleTimeString() + '.';
     document.title = (q.running.length ? '▶ ' : '') + (q.waiting.length ? '(' + q.waiting.length + ') ' : '') + 'Rusty Task Queue';
   } catch {
-    $('status').textContent = 'rtq is not running. This page shows the last thing it saw.';
+    $('status').textContent = stopped ? STOPPED : 'rtq is not running. This page shows the last thing it saw.';
   }
 }
 
@@ -176,6 +186,68 @@ function greyOutAging() {
   for (const control of row.querySelectorAll('input, button')) control.disabled = off;
   row.querySelector('.why').hidden = !off;
 }
+
+const STOPPED = 'rtq is stopped. Start it again with `rtq start`; adding a task also starts it.';
+let stopped = false;
+const pause = ms => new Promise(done => setTimeout(done, ms));
+
+// Waits for the background process that takes over, then shows its page. With
+// another port that is another address, which this page may knock on but not
+// read.
+async function reconnect(old) {
+  const samePort = String(old.port) === location.port;
+  const address = 'http://' + location.hostname + ':' + old.port;
+  if (old.port === 0) {
+    $('status').textContent = 'rtq restarted on a port this page cannot know. `rtq web` opens it.';
+    return;
+  }
+  for (let tries = 0; tries < 80; tries++) {
+    await pause(250);
+    try {
+      if (samePort) {
+        const now = await (await fetch('/api/instance', { cache: 'no-store' })).json();
+        if (now.pid !== old.pid) return location.reload();
+      } else {
+        await fetch(address + '/api/instance', { mode: 'no-cors', cache: 'no-store' });
+        return location.replace(address + '/' + location.hash);
+      }
+    } catch {
+      // Not up yet.
+    }
+  }
+  $('status').textContent = 'rtq did not come back here. `rtq web` opens its page.';
+}
+
+async function control(action) {
+  const send = confirmed => fetch('/api/control', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action, confirmed }),
+  });
+  try {
+    let answer = await send(false);
+    // Tasks are running or waiting, so it needs a yes.
+    if (answer.status === 409) {
+      const question = action === 'stop' ? 'Stop rtq anyway?' : 'Restart rtq anyway?';
+      if (!confirm(await answer.text() + '\n\n' + question)) return;
+      answer = await send(true);
+    }
+    if (!answer.ok) throw new Error(await answer.text());
+    const old = await answer.json();
+    if (action === 'stop') {
+      stopped = true;
+      $('status').textContent = STOPPED;
+    } else {
+      restarting = true;
+      $('status').textContent = 'Restarting…';
+      await reconnect(old);
+    }
+  } catch (error) {
+    $('status').textContent = 'Could not ' + action + ' rtq: ' + error.message;
+  }
+}
+$('stop').addEventListener('click', () => control('stop'));
+$('restart').addEventListener('click', () => control('restart'));
 
 // Settings are loaded once and after a save, never by the timer, so that it
 // cannot overwrite what is being typed.
@@ -332,7 +404,7 @@ showTab();
 
 // A hidden tab does not poll, so it costs a running benchmark nothing.
 async function loop() {
-  if (!document.hidden) {
+  if (!document.hidden && !restarting) {
     await refresh();
     await refreshTask();
   }

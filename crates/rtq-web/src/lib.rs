@@ -1,15 +1,18 @@
-//! The web page, served to this computer alone. It shows the queue and the
-//! task logs and changes the settings; it cannot add, stop or reorder tasks.
+//! The web page, served to this computer alone. It shows the queue and the task
+//! logs, changes the settings and stops or restarts rtq; it cannot add, cancel
+//! or reorder tasks.
 
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use serde::Deserialize;
 use tiny_http::{Header, Method, Request, Response, ResponseBox, Server, StatusCode};
 
+use rtq_core::client;
 use rtq_core::daemon::Daemon;
 
 const PAGE: &str = include_str!("index.html");
@@ -27,7 +30,10 @@ pub fn start(daemon: Arc<Daemon>, wanted: u16) -> Result<u16> {
     std::thread::spawn(move || {
         let hosts = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
         for mut request in server.incoming_requests() {
-            let mut response = answer(&daemon, &hosts, &mut request);
+            let (mut response, then) = match (request.method(), request.url()) {
+                (Method::Post, "/api/control") => control(&daemon, &hosts, &mut request),
+                _ => (answer(&daemon, &hosts, &mut request), None),
+            };
             for (name, value) in [
                 ("Cache-Control", "no-store"),
                 // A log must be shown as text, whatever it looks like.
@@ -40,9 +46,32 @@ pub fn start(daemon: Arc<Daemon>, wanted: u16) -> Result<u16> {
                 }
             }
             let _ = request.respond(response);
+            if let Some(action) = then {
+                // Lets the answer reach the page before this process ends.
+                std::thread::sleep(Duration::from_millis(200));
+                match action {
+                    Action::Stop => daemon.shutdown(),
+                    Action::Restart => daemon.restart(),
+                }
+            }
         }
     });
     Ok(port)
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Action {
+    Stop,
+    Restart,
+}
+
+#[derive(Deserialize)]
+struct Control {
+    action: Action,
+    /// Set once the person has agreed to what happens to the tasks.
+    #[serde(default)]
+    confirmed: bool,
 }
 
 #[derive(Deserialize)]
@@ -145,6 +174,7 @@ fn answer(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> Respon
             task(daemon, &url["/api/task/".len()..])
         }
         (Method::Get, url) if url.starts_with("/log/") => log(daemon, &url["/log/".len()..]),
+        (Method::Get, "/api/instance") => json(&serde_json::json!({ "pid": std::process::id() })),
         (Method::Get, "/api/settings") => settings(daemon),
         (Method::Post, "/api/settings") => change(daemon, hosts, request),
         (Method::Get, _) => text(404, "not found"),
@@ -152,21 +182,62 @@ fn answer(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> Respon
     }
 }
 
+/// Whether a change asked for comes from the page itself.
+///
+/// Any website can make a browser send a request here. The browser says which
+/// site it came from, and will not send JSON across sites unasked.
+fn from_own_page(hosts: &[String; 2], request: &Request) -> bool {
+    let own_host = |host: &str| hosts.iter().any(|x| x == host);
+    header(request, "Host").is_some_and(own_host)
+        && header(request, "Origin")
+            .and_then(|origin| origin.strip_prefix("http://"))
+            .is_some_and(own_host)
+        && header(request, "Content-Type") == Some("application/json")
+}
+
+/// The JSON a request carries, if it has the expected shape.
+fn read_body<T: serde::de::DeserializeOwned>(request: &mut Request) -> Option<T> {
+    let mut body = String::new();
+    request
+        .as_reader()
+        .take(4096)
+        .read_to_string(&mut body)
+        .ok()?;
+    serde_json::from_str(&body).ok()
+}
+
+/// Stops or restarts rtq, after the answer has been sent.
+fn control(
+    daemon: &Daemon,
+    hosts: &[String; 2],
+    request: &mut Request,
+) -> (ResponseBox, Option<Action>) {
+    if !from_own_page(hosts, request) {
+        return (text(403, "forbidden"), None);
+    }
+    let Some(control) = read_body::<Control>(request) else {
+        return (text(400, "expected an action"), None);
+    };
+    if !control.confirmed {
+        let queue = daemon.snapshot(None, 0);
+        let warn = match control.action {
+            Action::Stop => client::stop_warning,
+            Action::Restart => client::restart_warning,
+        };
+        if let Some(warning) = warn(queue.running.len(), queue.waiting.len()) {
+            return (text(409, warning), None);
+        }
+    }
+    // Where the page will be after a restart; 0 when any free port is taken.
+    let port = daemon.store.config().map_or(0, |config| config.web_port);
+    let answer = json(&serde_json::json!({ "pid": std::process::id(), "port": port }));
+    (answer, Some(control.action))
+}
 fn change(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> ResponseBox {
-    // Any website can make a browser send a request here. The browser says
-    // which site it came from, and will not send JSON across sites unasked.
-    let own_page = header(request, "Origin")
-        .and_then(|origin| origin.strip_prefix("http://"))
-        .is_some_and(|origin| hosts.iter().any(|x| x == origin));
-    let is_json = header(request, "Content-Type") == Some("application/json");
-    if !own_page || !is_json {
+    if !from_own_page(hosts, request) {
         return text(403, "forbidden");
     }
-    let mut body = String::new();
-    if let Err(e) = request.as_reader().take(4096).read_to_string(&mut body) {
-        return text(400, e.to_string());
-    }
-    let Ok(change) = serde_json::from_str::<Change>(&body) else {
+    let Some(change) = read_body::<Change>(request) else {
         return text(400, "expected a key and a value");
     };
     if !change.confirmed {

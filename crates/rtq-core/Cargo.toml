@@ -3,6 +3,7 @@ name = "rtq-core"
 description = "The queue: its files, the order of tasks and the background process"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false

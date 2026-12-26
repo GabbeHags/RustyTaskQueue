@@ -2,6 +2,7 @@
 name = "rtq-sys"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "The system calls of rtq behind a safe interface"
 license.workspace = true
 repository.workspace = true
