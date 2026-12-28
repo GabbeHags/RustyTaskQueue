@@ -10,6 +10,8 @@ exclude_globs = [
     "crates/rtq-cli/**",
     "crates/rtq-tray/**",
     "crates/rtq-web/**",
+    # Only a test of the whole program could catch a change to it.
+    "src/main.rs",
     # Code for other systems is not compiled on Windows, so no test could
     # catch a change to it.
     "**/unix.rs",
