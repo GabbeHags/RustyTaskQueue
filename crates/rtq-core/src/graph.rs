@@ -132,19 +132,12 @@ fn arguments(line: &str) -> Vec<String> {
 /// of the caller.
 fn spawns(first: &str, script: &str, dialect: Dialect) -> bool {
     let name = program(first.trim_start_matches('@'));
-    let interpreter = [
-        "cmd",
-        "%comspec%",
-        "!comspec!",
-        "$env:comspec",
-        "powershell",
-        "pwsh",
-        "sh",
-        "bash",
-        "py",
-        "node",
-    ]
-    .contains(&name.as_str())
+    // A variable's name is in any case, also where file names are not.
+    let comspec = ["%comspec%", "!comspec!", "$env:comspec"]
+        .iter()
+        .any(|x| first.trim_start_matches('@').eq_ignore_ascii_case(x));
+    let interpreter = ["cmd", "powershell", "pwsh", "sh", "bash", "py", "node"]
+        .contains(&name.as_str())
         || name.starts_with("python");
     // A shell runs its own kind of script itself, and hands any other to a
     // process.
@@ -156,7 +149,7 @@ fn spawns(first: &str, script: &str, dialect: Dialect) -> bool {
         ),
         _ => !matches!(name.as_str(), "." | "source"),
     };
-    interpreter || other
+    comspec || interpreter || other
 }
 
 /// Whether a word of `sh` only sets a variable for the command after it.
