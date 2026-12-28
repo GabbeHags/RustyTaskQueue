@@ -973,9 +973,12 @@ const cores = n => n.toFixed(n < 10 ? 1 : 0);
 
 // What the graphs show, as far as it was measured.
 function measures(usage) {
-  const of = usage.cores ? ' of ' + usage.cores : '';
+  // Recorded in cores in use, so tasks that already ran are shown in percent too.
+  // Without the number of cores there is no percent to work out.
+  const n = usage.cores;
   const list = [
-    { key: 'cpu', name: 'CPU, cores in use' + of, series: usage.cpu, format: cores, least: 1 },
+    { key: 'cpu', name: n ? 'CPU, % of ' + n + ' cores' : 'CPU, cores in use', series: usage.cpu,
+      format: n ? used => percent(used / n * 100) : cores, least: 1 },
     { key: 'memory', name: 'Memory', series: usage.memory, format: bytes, least: 1024 ** 2 },
   ];
   const gpus = [
