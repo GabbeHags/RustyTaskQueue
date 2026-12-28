@@ -1,0 +1,6 @@
+# Settings for cargo-mutants. Run it with scripts/mutants.ps1, not by itself:
+# see CONTRIBUTING.md.
+
+# The tests in tests/cli.rs run the whole program, so a change in any crate has
+# to be tried against every test.
+test_workspace = true
