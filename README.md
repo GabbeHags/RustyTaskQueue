@@ -43,7 +43,7 @@ rtq list
 | `rtq submit [options] -- <program> [args]` | Add a task, print its id |
 | `rtq run [options] -- <program> [args]` | Add a task and wait for it |
 | `rtq resubmit <id> [options]` | Add a task again with some options changed |
-| `rtq wait <id> [--timeout 9m] [--follow]` | Wait for a task |
+| `rtq wait <id>... [--any] [--timeout 9m] [--follow]` | Wait for tasks: all of them, or with `--any` the first to finish |
 | `rtq status <id> [--json]` | Where one task stands |
 | `rtq list [--json]` | Running, waiting and recently finished tasks |
 | `rtq logs <id> [--tail 50]` | A task's output |
@@ -93,6 +93,9 @@ above, is refused; see [refusing commands](docs/guide.md#refusing-commands).
 | 124 | `--timeout` passed, or the reader of the output went away. The task is still queued or running |
 | 125 | The task was cancelled or interrupted |
 | 127 | There is no task with that id |
+
+When `wait` is given several tasks without `--any`, it exits 0 only if all
+succeeded, and else with the code of the first one given that did not.
 
 A reader that takes only the start of the output, such as `head`, is fine: `rtq`
 drops the rest and says nothing about it.
