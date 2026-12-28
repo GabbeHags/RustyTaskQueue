@@ -15,6 +15,7 @@ use tiny_http::{Header, Method, Request, Response, ResponseBox, Server, StatusCo
 use rtq_core::client;
 use rtq_core::daemon::Daemon;
 use rtq_core::events::Next;
+use rtq_core::journal::Cursor as LogCursor;
 use rtq_core::sched::View;
 use rtq_core::store::Setting;
 use rtq_core::variables::Variable;
@@ -330,6 +331,34 @@ fn end_start(
     Ok(edge + inside.take_while(|&&byte| byte & 0xC0 == 0x80).count() as u64)
 }
 
+/// How much of rtq's own log one answer holds.
+const LOG_PIECE: u64 = 256 * 1024;
+
+/// rtq's own log: its end, or with `?file=2&offset=300` what follows that
+/// place. With it, where the logs are.
+fn rtq_log(daemon: &Daemon, query: &str) -> ResponseBox {
+    let number = |name: &str| {
+        let mut pairs = query.split(['?', '&']).filter_map(|p| p.split_once('='));
+        pairs.find(|(key, _)| *key == name)?.1.parse::<u64>().ok()
+    };
+    let from = number("file")
+        .zip(number("offset"))
+        .map(|(file, offset)| LogCursor { file, offset });
+    #[derive(Serialize)]
+    struct Answer {
+        #[serde(flatten)]
+        chunk: rtq_core::journal::Chunk,
+        dir: String,
+    }
+    match daemon.read_log(from, LOG_PIECE) {
+        Ok(chunk) => json(&Answer {
+            chunk,
+            dir: daemon.log_dir().display().to_string(),
+        }),
+        Err(e) => text(500, format!("cannot read the log: {e}")),
+    }
+}
+
 /// The queue as the page shows it. The version and the refresh time come with
 /// every answer, so a page left open follows an update or a changed setting.
 fn queue(daemon: &Daemon) -> ResponseBox {
@@ -414,6 +443,9 @@ fn answer(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> Respon
         }
         (Method::Get, url) if url.starts_with("/api/usage/") => {
             usage(daemon, &url["/api/usage/".len()..])
+        }
+        (Method::Get, url) if url == "/api/rtq-log" || url.starts_with("/api/rtq-log?") => {
+            rtq_log(daemon, &url["/api/rtq-log".len()..])
         }
         (Method::Get, url) if url.starts_with("/log/") => log(daemon, &url["/log/".len()..]),
         (Method::Get, "/api/instance") => json(&serde_json::json!({ "pid": std::process::id() })),

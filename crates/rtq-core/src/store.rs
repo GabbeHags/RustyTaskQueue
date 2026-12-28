@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::config_version::CONFIG_VERSION;
 use crate::config_version::{self, Parsed, Step};
 use crate::deny::Refusal;
+use crate::journal::{Journal, Limits};
 use crate::lookup::FileCopy;
 use crate::model::Task;
 use crate::platform;
@@ -48,6 +49,10 @@ pub struct Config {
     pub env_file: String,
     /// The refusal file of tasks that have none of their own; empty for none.
     pub deny_file: String,
+    /// The size in MB at which rtq starts a new log of its own; 0 never does.
+    pub rtq_log_mb: f64,
+    /// How many of its older logs rtq keeps; 0 keeps all.
+    pub rtq_log_keep: u64,
     /// A setting that was removed. It is still read, so that a config file which
     /// has it keeps loading, and it is not written back.
     #[serde(rename = "external_lock", skip_serializing)]
@@ -70,6 +75,8 @@ impl Default for Config {
             keep_history: 0,
             env_file: String::new(),
             deny_file: String::new(),
+            rtq_log_mb: 1.0,
+            rtq_log_keep: 0,
             removed_external_lock: serde::de::IgnoredAny,
             version_line: serde::de::IgnoredAny,
         }
@@ -120,6 +127,8 @@ impl Config {
             "keep_history" => self.keep_history.to_string(),
             "env_file" => self.env_file.clone(),
             "deny_file" => self.deny_file.clone(),
+            "rtq_log_mb" => self.rtq_log_mb.to_string(),
+            "rtq_log_keep" => self.rtq_log_keep.to_string(),
             _ => String::new(),
         }
     }
@@ -136,6 +145,15 @@ impl Config {
     /// `web_log_mb` in bytes; `None` when the page is to show the whole log.
     pub fn page_log_bytes(&self) -> Option<u64> {
         (self.web_log_mb > 0.0).then(|| ((self.web_log_mb * f64::from(1u32 << 20)) as u64).max(1))
+    }
+
+    /// When rtq's own log is rotated, and how many older ones are kept.
+    pub fn log_limits(&self) -> Limits {
+        let bytes = (self.rtq_log_mb * f64::from(1u32 << 20)) as u64;
+        Limits {
+            bytes: (self.rtq_log_mb > 0.0).then_some(bytes.max(1)),
+            keep: self.rtq_log_keep,
+        }
     }
 
     /// The values of the settings that are only read when rtq starts.
@@ -231,6 +249,18 @@ impl Config {
                  command matches one is refused unless it is added with --force. It is only used \
                  when the task has no --deny-file and there is no .rtq-deny in its folder or above. \
                  Empty for none.",
+            ),
+            setting(
+                "rtq_log_mb",
+                "number",
+                "The size in MB (1024 KB) at which rtq starts a new log of its own, the one \
+                 under Logs. Decimals such as 0.5 work, and 0 keeps one log that only grows.",
+            ),
+            setting(
+                "rtq_log_keep",
+                "number",
+                "How many older logs of its own rtq keeps, besides the one it writes to. Over \
+                 the limit, the oldest are deleted for good. 0 keeps all.",
             ),
         ]
     }
@@ -335,6 +365,7 @@ impl Store {
             "web_log_mb" => vec![self.tasks_dir().join("<id>").join("output.log")],
             "keep_logs_gb" => vec![self.tasks_dir()],
             "keep_history" => vec![self.history_file(), self.parts_file()],
+            "rtq_log_mb" | "rtq_log_keep" => vec![self.log_dir()],
             _ => Vec::new(),
         }
     }
@@ -480,6 +511,11 @@ impl Store {
         present.max(self.removed_id())
     }
 
+    /// Where rtq's own log is, apart from the folders of the tasks.
+    pub fn log_dir(&self) -> PathBuf {
+        self.home.join("logs")
+    }
+
     pub fn config_file(&self) -> PathBuf {
         self.home.join("config.toml")
     }
@@ -583,6 +619,14 @@ impl Store {
                     format!("The run times of {both} will be deleted for good.")
                 })
             }
+            "rtq_log_mb" | "rtq_log_keep" => {
+                let journal = Journal::new(self.log_dir());
+                let goes = journal.would_delete(old.log_limits(), new.log_limits());
+                (goes > 0).then(|| match goes {
+                    1 => "1 older log of rtq will be deleted for good.".into(),
+                    n => format!("{n} older logs of rtq will be deleted for good."),
+                })
+            }
             _ => None,
         })
     }
@@ -640,10 +684,19 @@ impl Store {
                 }
                 config.deny_file = value.to_string();
             }
+            "rtq_log_mb" => {
+                config.rtq_log_mb = value.parse().context("rtq_log_mb is a number")?;
+                if !(config.rtq_log_mb >= 0.0 && config.rtq_log_mb.is_finite()) {
+                    bail!("rtq_log_mb must be zero or more");
+                }
+            }
+            "rtq_log_keep" => {
+                config.rtq_log_keep = value.parse().context("rtq_log_keep is a whole number")?;
+            }
             _ => bail!(
                 "unknown setting '{key}' \
                  (order, aging, web_port, web_refresh_secs, web_log_mb, keep_logs_gb, keep_history, \
-                 env_file, deny_file)"
+                 env_file, deny_file, rtq_log_mb, rtq_log_keep)"
             ),
         }
         Ok(config)

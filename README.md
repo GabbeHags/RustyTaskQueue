@@ -179,6 +179,8 @@ the same events with `rtq events`, one line of JSON for each. See
 | `keep_history` | `0` | Kinds of task, and scripts and programs, to keep run times for; `0` keeps all |
 | `env_file` | empty | Env file for tasks without `--env-file` or `.rtq.env` |
 | `deny_file` | empty | Refusal file for tasks without `--deny-file` or `.rtq-deny` |
+| `rtq_log_mb` | `1` | Size in MB at which rtq starts a new log of its own; `0` never does |
+| `rtq_log_keep` | `0` | Older logs of its own that rtq keeps; `0` keeps all |
 
 `aging` stops long tasks from waiting forever when the order is `shortest`.
 Each minute a task waits counts as this many minutes off its expected time, which
