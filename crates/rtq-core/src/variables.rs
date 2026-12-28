@@ -12,6 +12,7 @@ use serde::Serialize;
 use crate::calls;
 use crate::lookup::FileCopy;
 use crate::model::{HIDDEN, Spec, is_secret_name};
+use crate::platform::{SHELL_DIALECT, name_key};
 use crate::script::{Dialect, Script};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -95,15 +96,6 @@ fn assignment<'a>(name: &'a str, what: What, value: Option<&'a str>) -> Assignme
     }
 }
 
-/// A name as variables are told apart: Windows ignores case.
-fn name_key(name: &str) -> String {
-    if cfg!(windows) {
-        name.to_uppercase()
-    } else {
-        name.to_string()
-    }
-}
-
 fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or_default()
 }
@@ -123,10 +115,9 @@ impl Scripts {
     /// A `--shell` line is a script of one line, which may run another.
     fn command(&mut self, line: &str, mut script: Option<&Script>) {
         // As the line is run.
-        let (syntax, parts) = if cfg!(windows) {
-            (Syntax::Cmd, cmd_commands(line))
-        } else {
-            (Syntax::Sh, split_outside(line, &[';', '&', '|']))
+        let (syntax, parts) = match SHELL_DIALECT {
+            Dialect::Cmd => (Syntax::Cmd, cmd_commands(line)),
+            _ => (Syntax::Sh, split_outside(line, &[';', '&', '|'])),
         };
         // What the script changes comes where the line runs it.
         let at = script.and_then(|script| runner(&parts, &script.path));
@@ -219,17 +210,12 @@ fn runner(commands: &[&str], path: &str) -> Option<usize> {
 
 /// Whether a command of a `--shell` line gives the script a process of its own.
 fn runs_apart(command: &str, path: &str) -> bool {
-    let dialect = if cfg!(windows) {
-        Dialect::Cmd
-    } else {
-        Dialect::Sh
-    };
-    let statements = calls::statements(command, dialect);
+    let statements = calls::statements(command, SHELL_DIALECT);
     let Some(words) = statements.first() else {
         return false;
     };
     let first = words[0].trim_start_matches('@').to_ascii_lowercase();
-    if dialect == Dialect::Sh {
+    if SHELL_DIALECT == Dialect::Sh {
         return !matches!(first.as_str(), "." | "source");
     }
     // Without `call` too, a batch file runs in the `cmd` that runs the line.

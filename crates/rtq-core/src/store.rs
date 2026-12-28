@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::deny::Refusal;
 use crate::lookup::FileCopy;
 use crate::model::Task;
+use crate::platform;
 use crate::processes::Tree;
 use crate::sched;
 use crate::script::Script;
@@ -271,11 +272,7 @@ impl Store {
         };
         fs::create_dir_all(home.join("tasks"))
             .with_context(|| format!("cannot create {}", home.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
-        }
+        platform::keep_private(&home)?;
         Ok(Store { home })
     }
 

@@ -17,6 +17,7 @@ use crate::estimator;
 use crate::ipc::{self, Request, Response};
 use crate::lookup::{self, FileCopy};
 use crate::model::{HIDDEN, Priority, Resource, Spec, State, Task, is_secret_name, now_ms};
+use crate::platform::{PATH_LIST_SEPARATOR, same_name, url_opener};
 use crate::project;
 use crate::sched::{self, Snapshot};
 use crate::store::{DaemonInfo, Store};
@@ -188,7 +189,7 @@ fn prepend(env: &mut Env, name: &str, folder: &str) {
 }
 
 fn in_front(folder: &str, list: Option<&String>) -> String {
-    let separator = if cfg!(windows) { ';' } else { ':' };
+    let separator = PATH_LIST_SEPARATOR;
     match list {
         Some(list) if !list.is_empty() => format!("{folder}{separator}{list}"),
         _ => folder.to_string(),
@@ -440,16 +441,6 @@ fn hide_in_file(file: &mut FileCopy, name: &str) {
         _ => format!("{line}\n"),
     });
     file.text = lines.collect();
-}
-
-/// Whether two names are of the same variable. Windows does not tell upper and
-/// lower case apart in these.
-fn same_name(a: &str, b: &str) -> bool {
-    if cfg!(windows) {
-        a.eq_ignore_ascii_case(b)
-    } else {
-        a == b
-    }
 }
 
 /// The name of this variable as `map` writes it.
@@ -830,15 +821,7 @@ pub fn stop(store: &Store) -> Result<bool> {
 
 /// Opens an address in the default browser.
 pub fn open_url(url: &str) -> std::io::Result<()> {
-    let mut command = if cfg!(windows) {
-        let mut command = Command::new("rundll32.exe");
-        command.arg("url.dll,FileProtocolHandler");
-        command
-    } else if cfg!(target_os = "macos") {
-        Command::new("open")
-    } else {
-        Command::new("xdg-open")
-    };
+    let mut command = url_opener();
     command.arg(url).spawn().map(drop)
 }
 
