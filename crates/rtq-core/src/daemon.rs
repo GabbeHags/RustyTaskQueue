@@ -9,6 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use serde::Serialize;
 
 use crate::client;
 use crate::deny::Refusal;
@@ -119,6 +120,17 @@ impl Core {
 
 fn settings_text(config: &Config) -> String {
     toml::to_string(config).unwrap_or_default()
+}
+
+/// How a task is tied to others by `resubmit`.
+#[derive(Debug, Default, Serialize)]
+pub struct Resubmits {
+    /// The task it was resubmitted from.
+    pub of: Option<u64>,
+    /// Whether that one is still kept, and so can be opened.
+    pub of_kept: bool,
+    /// The kept tasks that were resubmitted from it, oldest first.
+    pub later: Vec<u64>,
 }
 
 pub struct Daemon {
@@ -267,6 +279,22 @@ impl Daemon {
     /// send with every list.
     pub fn environment(&self, id: u64) -> Option<Vec<(String, Option<String>)>> {
         Some(self.core().tasks.get(&id)?.spec.environment())
+    }
+
+    /// Apart from the view of the task: these change after it has ended.
+    pub fn resubmits(&self, id: u64) -> Resubmits {
+        let core = self.core();
+        let of = core.tasks.get(&id).and_then(|t| t.spec.resubmit_of);
+        Resubmits {
+            of,
+            of_kept: of.is_some_and(|of| core.tasks.contains_key(&of)),
+            later: core
+                .tasks
+                .values()
+                .filter(|t| t.spec.resubmit_of == Some(id))
+                .map(|t| t.id)
+                .collect(),
+        }
     }
 
     /// The env file of a task, if it was given one.

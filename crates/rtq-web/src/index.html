@@ -25,6 +25,7 @@
   .meta { font-size: .85rem; overflow-wrap: anywhere; }
   h1 .meta { font-weight: normal; }
   .badge { color: var(--late); font-weight: 600; }
+  .resubmit { border: 1px solid var(--line); border-radius: 4px; padding: 0 .35rem; font-size: .8rem; font-weight: normal; color: var(--muted); white-space: nowrap; }
   progress { width: 100%; height: .4rem; margin-top: .4rem; }
   .warn { color: var(--late); }
   .card { cursor: pointer; }
@@ -73,6 +74,7 @@
 <main id="page-task" hidden>
 <p><a href="#queue">← Back to the queue</a></p>
 <div id="task-head"></div>
+<p id="task-resubmit" hidden></p>
 <dl id="task-facts"></dl>
 <details id="task-env" hidden>
   <summary></summary>
@@ -137,7 +139,11 @@ function card(t, position) {
   const top = el('div', 'top');
   const title = el('a', 'title', (position ? position + '. ' : '') + '#' + t.id + '  ' + t.title);
   title.href = '#task/' + t.id;
-  top.append(title);
+  // Beside the title, so that the pair stays together when the time wraps.
+  const name = el('div');
+  name.append(title);
+  if (t.resubmit_of !== null) name.append(' ', el('span', 'resubmit', 'resubmit of #' + t.resubmit_of));
+  top.append(name);
   // The whole card opens the task, except where it has a link of its own.
   c.addEventListener('click', event => {
     if (!event.target.closest('a') && !String(getSelection())) location.hash = '#task/' + t.id;
@@ -406,6 +412,16 @@ function optionList(t) {
   return list;
 }
 
+// Of a resubmitted task, the options given are the ones that were changed.
+function optionsValue(t) {
+  const list = optionList(t);
+  if (t.resubmit_of === null || list === null) return list;
+  const value = el('div');
+  value.append(list, el('div', 'meta', 'These are the changes to #' + t.resubmit_of +
+    '. A new program after -- shows only in the rtq command.'));
+  return value;
+}
+
 function variableList(variables) {
   const list = el('dl', 'options');
   list.append(...variables.flatMap(([name, value]) => row(name, el('dd', '', value))));
@@ -634,7 +650,7 @@ function facts(t) {
     ['Exit code', t.exit_code],
     ['Note', t.note],
     ['Command', t.command],
-    ['rtq options', optionList(t)],
+    ['rtq options', optionsValue(t)],
     ['rtq command', t.rtq_command ?? 'Not recorded'],
     ['Set variables', setVariables(t)],
     ['Folder', t.cwd],
@@ -651,6 +667,42 @@ function facts(t) {
     ['Expected', saved ? null : estimate(t)],
     ['Log file', t.started_ms === null ? null : t.log],
   ].filter(([, value]) => value !== null && value !== '');
+}
+
+// Asked for even when the task has ended, as it can be resubmitted later.
+async function refreshResubmits() {
+  const view = openTask;
+  if (view === null) return;
+  try {
+    const answer = await fetch('/api/resubmits/' + view.id, { cache: 'no-store' });
+    if (!answer.ok) return;
+    const links = await answer.json();
+    if (view !== openTask) return;
+    const task = id => {
+      const link = el('a', '', '#' + id);
+      link.href = '#task/' + id;
+      link.dataset.key = id;
+      return link;
+    };
+    const parts = [];
+    if (links.of !== null) {
+      // A removed task has no view to open. Numbers are not used again.
+      const line = el('div', '', 'Resubmit of ');
+      line.dataset.key = 'of';
+      line.append(links.of_kept ? task(links.of) : '#' + links.of);
+      parts.push(line);
+    }
+    if (links.later.length) {
+      const line = el('div', '', 'Resubmitted as ');
+      line.dataset.key = 'later';
+      line.append(...links.later.flatMap((id, i) => i ? [', ', task(id)] : [task(id)]));
+      parts.push(line);
+    }
+    update(view, $('task-resubmit'), parts);
+    $('task-resubmit').hidden = parts.length === 0;
+  } catch {
+    // The status line already says that rtq does not answer.
+  }
 }
 
 async function refreshTask() {
@@ -743,7 +795,8 @@ $('task-log').addEventListener('scroll', () => { if (openTask) openTask.follow =
 function show(id) {
   if (openTask?.id === id) return;
   openTask = id === null ? null : { id, read: 0, done: false, busy: false, stale: false, follow: false, decoder: new TextDecoder() };
-  for (const part of ['task-head', 'task-facts', 'task-log', 'task-log-note']) $(part).replaceChildren();
+  for (const part of ['task-head', 'task-resubmit', 'task-facts', 'task-log', 'task-log-note']) $(part).replaceChildren();
+  $('task-resubmit').hidden = true;
   $('task-log').hidden = $('task-log-link').hidden = true;
   for (const part of ['task-env', 'task-env-file', 'task-refusal', 'task-script', 'task-processes']) {
     $(part).hidden = true;
@@ -755,6 +808,7 @@ function show(id) {
   if (id !== null) {
     $('task-log-link').href = '/log/' + id;
     refreshTask();
+    refreshResubmits();
     scrollTo(0, 0);
   }
 }
@@ -787,6 +841,7 @@ async function refreshAll() {
     readAgain = false;
     await refresh();
     await refreshTask();
+    await refreshResubmits();
   } while (readAgain);
   reading = false;
 }

@@ -214,6 +214,11 @@ This adds task 7 again with a new estimate, and prints the new number. It first
 cancels task 7 if it is waiting or running. The new task joins the queue as a new
 one: it does not keep the time the old one had waited.
 
+The web page marks the new task `resubmit of #7`. Its view links to task 7, and
+the view of task 7 links to every task resubmitted from it. When `keep_logs_gb`
+has removed task 7, its number stays, without a link. Tasks resubmitted with an
+older version of `rtq` are not marked.
+
 `resubmit` takes the options of `submit`. One you give replaces the old value,
 and the rest are kept, as are the command and the folder. A new program after
 `--`, or `--shell`, replaces the old command. A history key that `rtq` made itself

@@ -110,6 +110,9 @@ pub struct View {
     /// The options given in it, if they were recorded.
     #[serde(default)]
     pub rtq_options: Option<Vec<(String, String)>>,
+    /// The task this one was resubmitted from.
+    #[serde(default)]
+    pub resubmit_of: Option<u64>,
     /// The variables given with `--env` or `--secret-env`, hidden values
     /// replaced.
     #[serde(default)]
@@ -179,6 +182,7 @@ pub fn view(task: &Task, history: &History, log: String, now: u64) -> View {
         command: task.spec.command_line(),
         rtq_command: task.spec.rtq_command.clone(),
         rtq_options: task.spec.rtq_options.clone(),
+        resubmit_of: task.spec.resubmit_of,
         set_env: task.spec.set_env.clone(),
         prepended: task.spec.prepended.clone(),
         cwd: task.spec.cwd.clone(),
