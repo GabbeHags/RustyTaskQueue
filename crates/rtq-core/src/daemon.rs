@@ -21,6 +21,7 @@ use crate::processes::{Tracker, Tree};
 use crate::sched::{self, Snapshot};
 use crate::script::{self, Script};
 use crate::store::{self, Config, DaemonInfo, History, Store, write_replace};
+use crate::touched::{self, Touched};
 use rtq_sys::{Change, ProcessTree};
 
 /// A finished task is not deleted sooner than this after it ended.
@@ -295,6 +296,14 @@ impl Daemon {
                 .map(|t| t.id)
                 .collect(),
         }
+    }
+
+    /// The variables of a task that it seems to use, and why each does.
+    pub fn touched(&self, id: u64) -> Vec<Touched> {
+        let Some(spec) = self.core().tasks.get(&id).map(|task| task.spec.clone()) else {
+            return Vec::new();
+        };
+        touched::touched(&spec, self.script(id).as_ref(), self.processes(id).as_ref())
     }
 
     /// The env file of a task, if it was given one.

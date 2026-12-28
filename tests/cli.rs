@@ -545,6 +545,79 @@ fn the_processes_of_a_task_are_kept_as_a_tree() {
     );
 }
 
+#[test]
+fn the_view_of_one_task_lists_the_variables_it_touched() {
+    let rtq = Rtq::new("touched");
+    // A script that names one variable and gives the shell inside it another.
+    let (name, script) = if cfg!(windows) {
+        let inner = sleep_command(3);
+        (
+            "used.cmd",
+            format!("@echo %NAMED%\r\n@set ADDED=new-value\r\n@cmd /d /c \"{inner}\"\r\n"),
+        )
+    } else {
+        let inner = sleep_command(3);
+        (
+            "used.sh",
+            format!("echo \"$NAMED\"\nADDED=new-value sh -c '{inner}; true'\n"),
+        )
+    };
+    std::fs::write(rtq.home.join(name), script).unwrap();
+    let runner: &[&str] = if cfg!(windows) {
+        &["cmd", "/c"]
+    } else {
+        &["sh"]
+    };
+    let mut args = vec!["submit", "--env", "GIVEN=a", "--"];
+    args.extend(runner);
+    // By its path: `cmd` may be set not to look in the current folder.
+    let path = rtq.home.join(name).display().to_string();
+    args.push(&path);
+    let out = rtq
+        .command(&args)
+        .env("NAMED", "seen-value")
+        .env("UNUSED", "other")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    rtq.ok(&["wait", &id]);
+
+    let url = rtq.ok(&["web", "--print"]);
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let mut stream = TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "GET /api/task/{id} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let task: serde_json::Value =
+        serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let touched = &task["touched"];
+    let reasons = |name: &str| {
+        let all = touched.as_array().unwrap();
+        all.iter()
+            .find(|t| t["name"] == name)
+            .map(|t| t["reasons"].to_string())
+            .unwrap_or_default()
+    };
+    assert!(reasons("GIVEN").contains("given to the task"), "{touched}");
+    assert!(reasons("NAMED").contains("mentioned in used."), "{touched}");
+    assert!(reasons("ADDED").contains("set or changed for"), "{touched}");
+    assert_eq!(reasons("UNUSED"), "", "{touched}");
+    // What a process added is named, and its value is not kept.
+    let kept = rtq.home.join("tasks").join(&id).join("processes.json");
+    let kept = std::fs::read_to_string(kept).unwrap();
+    assert!(kept.contains(r#""ADDED""#), "{kept}");
+    assert!(!answer.contains(r#"["ADDED""#), "{answer}");
+}
+
 /// Processes that are over long before the next look at them all.
 #[cfg(windows)]
 #[test]

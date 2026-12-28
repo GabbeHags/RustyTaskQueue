@@ -35,7 +35,7 @@
   dt { color: var(--muted); }
   dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
   dl.options { margin: 0; }
-  #task-env dd { overflow-wrap: anywhere; white-space: pre-wrap; }
+  #task-env dd, #task-touched dd { overflow-wrap: anywhere; white-space: pre-wrap; }
   #task-script details { margin: .5rem 0 .5rem 1rem; }
   pre { border: 1px solid var(--line); border-radius: 6px; padding: .6rem .8rem; max-height: 65vh; overflow: auto; font-size: .82rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   #task-processes ul { list-style: none; margin: 0; padding-left: 1.1rem; }
@@ -76,6 +76,11 @@
 <div id="task-head"></div>
 <p id="task-resubmit" hidden></p>
 <dl id="task-facts"></dl>
+<details id="task-touched" hidden>
+  <summary></summary>
+  <p class="meta">A guess from what the task was given, what its command and scripts name, what differs in its processes and what its programs are known to read. rtq cannot see what a program reads, so some may be missing.</p>
+  <dl></dl>
+</details>
 <details id="task-env" hidden>
   <summary></summary>
   <dl></dl>
@@ -449,6 +454,22 @@ function fillEnvironment(view, env) {
     row(name, value === null ? el('dd', 'meta', 'value not kept') : el('dd', '', value))));
 }
 
+// The variables the task seems to use, each with its value and why it is listed.
+// One that a process added has no value: none is kept.
+function fillTouched(view, touched, env) {
+  const box = $('task-touched');
+  box.hidden = touched.length === 0;
+  box.querySelector('summary').textContent = 'Environment variables it touched (' + touched.length + ')';
+  const values = new Map(env);
+  update(view, box.querySelector('dl'), touched.flatMap(({ name, reasons }) => {
+    const value = values.get(name);
+    const dd = el('dd', '');
+    if (value !== undefined) dd.append(value === null ? el('div', 'meta', 'value not kept') : el('div', '', value));
+    dd.append(el('div', 'meta', reasons.join(', ')));
+    return row(name, dd);
+  }));
+}
+
 // A name and its value. `data-key` tells `update` which row is which.
 function row(name, value) {
   const term = el('dt', '', name);
@@ -764,6 +785,7 @@ async function refreshTask() {
     view.stale = false;
     update(view, $('task-head'), [el('h2', '', 'Task #' + t.id), el('div', 'title', t.title)]);
     update(view, $('task-facts'), facts(t).flatMap(([name, value]) => row(name, factValue(value))));
+    fillTouched(view, t.touched, t.env);
     fillEnvironment(view, t.env);
     const box = $('task-log');
     const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 4;
@@ -798,7 +820,7 @@ function show(id) {
   for (const part of ['task-head', 'task-resubmit', 'task-facts', 'task-log', 'task-log-note']) $(part).replaceChildren();
   $('task-resubmit').hidden = true;
   $('task-log').hidden = $('task-log-link').hidden = true;
-  for (const part of ['task-env', 'task-env-file', 'task-refusal', 'task-script', 'task-processes']) {
+  for (const part of ['task-touched', 'task-env', 'task-env-file', 'task-refusal', 'task-script', 'task-processes']) {
     $(part).hidden = true;
     $(part).open = false;
   }
