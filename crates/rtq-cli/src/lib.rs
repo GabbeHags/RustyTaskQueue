@@ -229,7 +229,7 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum ConfigAction {
-    /// Set order, aging, web_port, web_refresh_secs, keep_logs_gb, keep_history, env_file or deny_file.
+    /// Set order, aging, web_port, web_refresh_secs, web_log_mb, keep_logs_gb, keep_history, env_file or deny_file.
     /// web_port takes effect when rtq restarts
     Set {
         key: String,

@@ -1065,6 +1065,7 @@ name = "rtq-web"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "proptest",
  "rtq-core",
  "serde",
  "serde_json",

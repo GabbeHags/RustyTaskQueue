@@ -174,6 +174,7 @@ the same events with `rtq events`, one line of JSON for each. See
 | `aging` | `1.0` | Keeps long tasks from waiting forever, see below |
 | `web_port` | `7878` | Port of the queue page (applies after a restart) |
 | `web_refresh_secs` | `30` | Seconds between the page's full refreshes; `0` leaves it to the events |
+| `web_log_mb` | `5` | MB from the end of a task's log that the page shows; `0` shows all |
 | `keep_logs_gb` | `0` | GB of finished tasks and their logs to keep, such as `0.5`; `0` keeps all |
 | `keep_history` | `0` | Kinds of task, and scripts and programs, to keep run times for; `0` keeps all |
 | `env_file` | empty | Env file for tasks without `--env-file` or `.rtq.env` |

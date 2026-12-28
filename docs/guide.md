@@ -599,6 +599,7 @@ config` and `rtq config set` end with a line that says it.
 | `aging` | `1` | How much waiting counts in the `shortest` order. `0` turns it off. Not used with `fifo` or for low priority tasks |
 | `web_port` | `7878` | The port of the web page. If it is taken, or `0`, a free port is used. Applies after a restart |
 | `web_refresh_secs` | `30` | Seconds between the web page's full refreshes, besides the updates when something happens. `0` turns the timed one off; otherwise at least `2`. Open pages follow a change without a restart |
+| `web_log_mb` | `5` | How many MB from the end of a task's log the web page shows, such as `0.5` or `20`. `0` shows the whole log. A long log makes the browser use much more memory than the log's size. *Open the log on its own* and `rtq logs` always give all of it |
 | `keep_logs_gb` | `0` | How many GB of finished tasks and logs to keep, such as `0.5`. `0` keeps all |
 | `keep_history` | `0` | How many kinds of task, and how many scripts and programs, keep their run times. `0` keeps all |
 | `env_file` | empty | The full path of an [env file](#env-files) for tasks that have no other |

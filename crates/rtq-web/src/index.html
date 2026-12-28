@@ -1363,6 +1363,34 @@ function showDiff(id) {
   }
 }
 
+// The browser uses many times a log's size in memory, so no more than the limit
+// stays on the page, however much the task writes. A limit of 0 keeps all.
+function addLog(view, box, bytes, start, limit) {
+  let cut = start > view.read;
+  if (cut) {
+    // There is a gap, so what is shown does not lead up to what came.
+    box.replaceChildren();
+    view.chars = 0;
+    view.decoder = new TextDecoder();
+    view.read = start;
+  }
+  view.read += bytes.byteLength;
+  const text = view.decoder.decode(bytes, { stream: true });
+  if (text) box.append(text);
+  view.chars += text.length;
+  while (limit && view.chars > limit) {
+    const first = box.firstChild;
+    const over = view.chars - limit;
+    const end = first.data.indexOf('\n', over - 1) + 1;
+    const gone = Math.min(first.length, end || over);
+    if (gone === first.length) first.remove();
+    else first.deleteData(0, gone);
+    view.chars -= gone;
+    cut = true;
+  }
+  if (cut) view.cut = 'Only the last ' + +(limit / 1048576).toFixed(3) + ' MB is shown, as the web_log_mb setting says.';
+}
+
 async function refreshTask() {
   const view = openTask;
   if (view === null || view.done) return;
@@ -1381,7 +1409,7 @@ async function refreshTask() {
     }
     const t = await answer.json();
     // The state is read before the log, so a finished task's log is complete.
-    const log = t.started_ms === null ? null : await fetch('/log/' + view.id + '?from=' + view.read, { cache: 'no-store' });
+    const log = t.started_ms === null ? null : await fetch('/log/' + view.id + '?from=' + view.read + '&end=1', { cache: 'no-store' });
     const bytes = log?.ok ? await log.arrayBuffer() : new ArrayBuffer(0);
     // The env file was copied when the task was added, so it is asked for once.
     let envFile;
@@ -1437,9 +1465,8 @@ async function refreshTask() {
     fillVariables(view, t.variables, t.env);
     const box = $('task-log');
     const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 4;
-    view.read += bytes.byteLength;
+    if (log?.ok) addLog(view, box, bytes, Number(log.headers.get('X-Log-Start')), Number(log.headers.get('X-Log-Limit')));
     box.hidden = view.read === 0;
-    box.append(view.decoder.decode(bytes, { stream: true }));
     // The end is not followed while text in the log is held, as it would move
     // away under the pointer. It is followed again once let go.
     const follow = view.follow || (atEnd && t.state === 'running');
@@ -1447,7 +1474,7 @@ async function refreshTask() {
     if (follow && !view.follow) box.scrollTop = box.scrollHeight;
     view.done = t.state !== 'queued' && t.state !== 'running' && !view.stale;
     $('task-log-link').hidden = view.read === 0;
-    $('task-log-note').textContent = view.read ? '' : t.state === 'queued' ? 'The task has not started.' : 'No output.';
+    $('task-log-note').textContent = view.cut ? view.cut : view.read ? '' : t.state === 'queued' ? 'The task has not started.' : 'No output.';
   } catch {
     // The status line already says that rtq does not answer.
   } finally {
@@ -1464,7 +1491,7 @@ $('task-log').addEventListener('scroll', () => { if (openTask) openTask.follow =
 
 function show(id) {
   if (openTask?.id === id) return;
-  openTask = id === null ? null : { id, read: 0, done: false, busy: false, stale: false, follow: false, scripts: null, selected: null, decoder: new TextDecoder() };
+  openTask = id === null ? null : { id, read: 0, chars: 0, cut: '', done: false, busy: false, stale: false, follow: false, scripts: null, selected: null, decoder: new TextDecoder() };
   for (const part of ['task-head', 'task-resubmit', 'task-facts', 'task-log', 'task-log-note']) $(part).replaceChildren();
   $('task-resubmit').hidden = true;
   $('task-log').hidden = $('task-log-link').hidden = true;

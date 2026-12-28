@@ -249,32 +249,84 @@ fn usage(daemon: &Daemon, id: &str) -> ResponseBox {
 }
 
 /// The output of a task, read from disk as it is sent. `12?from=300` leaves out
-/// the first 300 bytes, so a growing log need not be sent again.
+/// the first 300 bytes, so a growing log need not be sent again. With `&end=1`,
+/// as the task's page asks, no more than the end that `web_log_mb` allows is
+/// sent, and headers say where it starts and what the limit is.
 fn log(daemon: &Daemon, path: &str) -> ResponseBox {
-    let (id, from) = path.split_once("?from=").unwrap_or((path, "0"));
-    let (Ok(id), Ok(from)) = (id.parse::<u64>(), from.parse::<u64>()) else {
+    let (id, query) = path.split_once('?').unwrap_or((path, "from=0"));
+    let (query, end) = match query.strip_suffix("&end=1") {
+        Some(query) => (query, true),
+        None => (query, false),
+    };
+    let from = query.strip_prefix("from=").map(str::parse::<u64>);
+    let (Ok(id), Some(Ok(from))) = (id.parse::<u64>(), from) else {
         return text(404, "not found");
     };
+    let limit = end.then(|| daemon.settings().0.page_log_bytes()).flatten();
     let opened = File::open(daemon.store.log_path(id)).and_then(|mut file| {
-        let length = file.metadata()?.len().saturating_sub(from);
-        file.seek(SeekFrom::Start(from))?;
-        Ok((length, file))
+        let total = file.metadata()?.len();
+        let start = match limit {
+            Some(limit) => end_start(&mut file, total, from, limit)?,
+            None => from,
+        };
+        file.seek(SeekFrom::Start(start))?;
+        Ok((start, total.saturating_sub(start), file))
     });
-    let Ok((length, file)) = opened else {
+    let Ok((start, length, file)) = opened else {
         return text(404, format!("Task {id} has no output."));
     };
-    let kind = Header::from_bytes("Content-Type", TEXT)
+    let mut headers = vec![("Content-Type", TEXT.to_string())];
+    if end {
+        headers.push(("X-Log-Start", start.to_string()));
+        headers.push(("X-Log-Limit", limit.unwrap_or(0).to_string()));
+    }
+    let headers = headers
         .into_iter()
+        .filter_map(|(name, value)| Header::from_bytes(name, value).ok())
         .collect();
     // A running task's log grows, so send only what was there just now.
     Response::new(
         StatusCode(200),
-        kind,
+        headers,
         file.take(length),
         usize::try_from(length).ok(),
         None,
     )
     .boxed()
+}
+
+/// How far past the limit's edge a line break is looked for.
+const LINE_SEARCH: u64 = 64 * 1024;
+
+/// Where to start reading a log of `total` bytes, of which the reader has the
+/// first `from`, so that at most `limit` bytes are read. Where bytes are left
+/// out it starts at a new line, or for a very long line at least not inside a
+/// character.
+fn end_start(
+    log: &mut (impl Read + Seek),
+    total: u64,
+    from: u64,
+    limit: u64,
+) -> std::io::Result<u64> {
+    if total.saturating_sub(from) <= limit {
+        return Ok(from);
+    }
+    let edge = total - limit;
+    // From the byte before the edge, which tells whether a line starts there.
+    log.seek(SeekFrom::Start(edge.saturating_sub(1)))?;
+    let mut near = Vec::new();
+    log.take(limit.min(LINE_SEARCH) + 1)
+        .read_to_end(&mut near)?;
+    if let Some(at) = near.iter().position(|&byte| byte == b'\n') {
+        let start = edge + at as u64;
+        // A break that ends the log would leave nothing to show.
+        if start < total {
+            return Ok(start);
+        }
+    }
+    // The bytes that continue a UTF-8 character, of which there are at most 3.
+    let inside = near.iter().skip(1).take(3);
+    Ok(edge + inside.take_while(|&&byte| byte & 0xC0 == 0x80).count() as u64)
 }
 
 /// The queue as the page shows it. The version and the refresh time come with
@@ -460,6 +512,66 @@ mod tests {
                 }),
                 "no color for {class}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use std::io::Cursor;
+
+    use proptest::prelude::*;
+
+    use super::{LINE_SEARCH, end_start};
+
+    /// Log output as a task writes it, piece by piece: short lines, lines with
+    /// no end yet and characters of several bytes.
+    fn pieces() -> impl Strategy<Value = Vec<String>> {
+        prop::collection::vec("([a-zé€😀 ]{0,12}\n?){0,8}", 1..12)
+    }
+
+    proptest! {
+        /// Reads a growing log as the task's page does.
+        #[test]
+        fn following_a_log_keeps_its_end(pieces in pieces(), limit in 1u64..200) {
+            let mut log = String::new();
+            let mut read = 0;
+            for piece in pieces {
+                log.push_str(&piece);
+                let total = log.len() as u64;
+                let start = end_start(&mut Cursor::new(log.as_bytes()), total, read, limit).unwrap();
+                prop_assert!(start >= read && start <= total);
+                prop_assert!(total - start <= limit);
+                // Nothing is left out unless there is more than the limit allows.
+                if total - read <= limit {
+                    prop_assert_eq!(start, read);
+                } else {
+                    // At most a part of one character short of the limit, unless
+                    // it starts at the next line.
+                    let at = start as usize;
+                    let edge = (total - limit) as usize;
+                    prop_assert!(log.is_char_boundary(at));
+                    if log.as_bytes()[at - 1] != b'\n' {
+                        prop_assert!(at - edge < 4);
+                    }
+                    // A line that starts within the limit is where it starts.
+                    if let Some(found) = log.as_bytes()[edge - 1..log.len() - 1]
+                        .iter()
+                        .position(|&byte| byte == b'\n')
+                    {
+                        prop_assert_eq!(at, edge + found);
+                    }
+                }
+                read = total;
+            }
+        }
+
+        #[test]
+        fn a_line_longer_than_the_search_still_fits_the_limit(extra in 1u64..100) {
+            let limit = LINE_SEARCH + 10;
+            let log = vec![b'x'; (limit + extra) as usize];
+            let start = end_start(&mut Cursor::new(&log), log.len() as u64, 0, limit).unwrap();
+            prop_assert_eq!(start, extra);
         }
     }
 }
