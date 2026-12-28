@@ -1,5 +1,9 @@
 //! The command line: its arguments and what it prints.
 
+// They panic when the reader has closed the pipe; `out` has what to use instead.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+mod out;
 mod report;
 
 use std::io::IsTerminal;
@@ -13,6 +17,7 @@ use rtq_core::daemon;
 use rtq_core::model::{HIDDEN, Resource, State, is_secret_name, parse_duration};
 use rtq_core::store::Store;
 
+use out::{say, tell};
 use report::{WaitOptions, exit};
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -309,7 +314,7 @@ fn wait_options(wait: WaitArgs) -> WaitOptions {
 /// `rtq web` and the tray icon open the page.
 fn say_running(store: &Store) -> Result<i32> {
     let url = client::web_url(store)?;
-    println!("rtq is already running; the queue page is {url}");
+    say!("rtq is already running; the queue page is {url}");
     Ok(0)
 }
 
@@ -317,12 +322,12 @@ fn say_running(store: &Store) -> Result<i32> {
 /// answer, such as when an agent runs it, and waiting would hang: then it prints
 /// `refused` and the answer is no.
 fn ask(warning: &str, question: &str, refused: &str) -> Result<bool> {
-    eprintln!("{warning}");
+    tell!("{warning}");
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        eprintln!("{refused}");
+        tell!("{refused}");
         return Ok(false);
     }
-    eprint!("{question} [y/N] ");
+    out::stderr(format_args!("{question} [y/N] "));
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
     Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
@@ -348,96 +353,96 @@ fn execute(command: Commands) -> Result<i32> {
     let store = Store::open()?;
     match command {
         Commands::Submit { task } => {
-            println!("{}", client::submit(&store, options(task))?);
+            say!("{}", client::submit(&store, options(task))?);
         }
         Commands::Run { task, wait } => {
             let id = client::submit(&store, options(task))?;
             // Said first, so the id is known even if the wait is cut off.
-            eprintln!("rtq: added task {id} (`rtq wait {id}` resumes the wait)");
+            tell!("rtq: added task {id} (`rtq wait {id}` resumes the wait)");
             return report::wait(&store, id, wait_options(wait));
         }
         Commands::Resubmit { id, task } => {
             let Some(old) = store.load_task(id) else {
-                eprintln!("rtq: there is no task {id}");
+                tell!("rtq: there is no task {id}");
                 return Ok(exit::NO_SUCH_TASK);
             };
             let (new, cancelled) = client::resubmit(&store, &old, options(task))?;
             // Kept off stdout, which holds only the new id, as for `submit`.
             if let Some(message) = cancelled {
-                eprintln!("rtq: {message}");
+                tell!("rtq: {message}");
             }
-            println!("{new}");
+            say!("{new}");
         }
         Commands::Wait { id, wait } => return report::wait(&store, id, wait_options(wait)),
         Commands::Status { id, json } => {
             let snapshot = client::snapshot(&store, Some(id), 0)?;
             let Some(view) = snapshot.find(id) else {
-                eprintln!("rtq: there is no task {id}");
+                tell!("rtq: there is no task {id}");
                 return Ok(exit::NO_SUCH_TASK);
             };
             if json {
-                println!("{}", serde_json::to_string_pretty(view)?);
+                say!("{}", serde_json::to_string_pretty(view)?);
             } else {
-                println!(
+                say!(
                     "task {id} {}",
                     report::describe(view, client::position(&snapshot, id))
                 );
-                println!("title:   {}", view.title);
-                println!("command: {}", view.command);
-                println!("folder:  {}", view.cwd);
+                say!("title:   {}", view.title);
+                say!("command: {}", view.command);
+                say!("folder:  {}", view.cwd);
                 if let Some(branch) = &view.branch {
-                    println!("branch:  {branch}");
+                    say!("branch:  {branch}");
                 }
-                println!("log:     {}", view.log);
+                say!("log:     {}", view.log);
             }
         }
         Commands::List { finished, json } => {
             let snapshot = client::snapshot(&store, None, finished)?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&snapshot)?);
+                say!("{}", serde_json::to_string_pretty(&snapshot)?);
                 return Ok(0);
             }
             if !snapshot.daemon_running {
-                println!("rtq is not running.");
+                say!("rtq is not running.");
             }
             if snapshot.running.is_empty() && snapshot.waiting.is_empty() {
-                println!("Nothing is running or waiting.");
+                say!("Nothing is running or waiting.");
             }
             for view in snapshot.running.iter().chain(&snapshot.waiting) {
                 let place = client::position(&snapshot, view.id);
-                println!("{}", report::list_line(view, place));
+                say!("{}", report::list_line(view, place));
             }
             for view in snapshot
                 .finished
                 .iter()
                 .filter(|v| v.state != State::Queued)
             {
-                println!("{}", report::list_line(view, None));
+                say!("{}", report::list_line(view, None));
             }
         }
         Commands::Logs { id, tail } => {
             let path = store.log_path(id);
             if store.load_task(id).is_none() {
-                eprintln!("rtq: there is no task {id}");
+                tell!("rtq: there is no task {id}");
                 return Ok(exit::NO_SUCH_TASK);
             }
             match tail {
-                Some(lines) => println!("{}", report::tail(&path.display().to_string(), lines)),
+                Some(lines) => say!("{}", report::tail(&path.display().to_string(), lines)),
                 None => {
                     if let Ok(mut file) = std::fs::File::open(&path) {
-                        std::io::copy(&mut file, &mut std::io::stdout().lock())?;
+                        out::copy(&mut file)?;
                     }
                 }
             }
         }
         Commands::Cancel { ids } => {
             for id in ids {
-                println!("{}", client::cancel(&store, id)?);
+                say!("{}", client::cancel(&store, id)?);
             }
         }
         Commands::Web { print } => {
             let url = client::web_url(&store)?;
-            println!("{url}");
+            say!("{url}");
             if !print {
                 client::open_url(&url)?;
             }
@@ -447,7 +452,7 @@ fn execute(command: Commands) -> Result<i32> {
                 return say_running(&store);
             }
             client::ensure_daemon(&store)?;
-            println!(
+            say!(
                 "rtq is running; the queue page is {}",
                 client::web_url(&store)?
             );
@@ -457,9 +462,9 @@ fn execute(command: Commands) -> Result<i32> {
                 return Ok(code);
             }
             if client::stop(&store)? {
-                println!("rtq stopped");
+                say!("rtq stopped");
             } else {
-                println!("rtq was not running");
+                say!("rtq was not running");
             }
         }
         Commands::Config { action } => {
@@ -474,21 +479,21 @@ fn execute(command: Commands) -> Result<i32> {
                 }
                 store.set_config(&key, &value)?;
             }
-            println!("# {}", store.config_file().display());
+            say!("# {}", store.config_file().display());
             for setting in store.config()?.settings() {
-                println!("\n# {}", setting.description);
+                say!("\n# {}", setting.description);
                 for (value, meaning) in setting.choices {
-                    println!("#   {value}: {meaning}");
+                    say!("#   {value}: {meaning}");
                 }
                 if setting.needs_restart {
-                    println!("# Takes effect when rtq restarts.");
+                    say!("# Takes effect when rtq restarts.");
                 }
                 // Printed as TOML, so the output is a valid config file.
                 let value = match setting.kind {
                     "number" => setting.value,
                     _ => toml::Value::String(setting.value).to_string(),
                 };
-                println!("{} = {value}", setting.key);
+                say!("{} = {value}", setting.key);
             }
         }
         Commands::Daemon {
@@ -520,7 +525,7 @@ fn execute(command: Commands) -> Result<i32> {
 /// Runs the command given on the command line and returns the exit code.
 pub fn run() -> i32 {
     execute(Cli::parse().command).unwrap_or_else(|e| {
-        eprintln!("rtq: {e:#}");
+        tell!("rtq: {e:#}");
         exit::RTQ
     })
 }

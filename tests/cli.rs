@@ -5,7 +5,7 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 struct Rtq {
@@ -25,13 +25,23 @@ impl Rtq {
     fn run(&self, args: &[&str]) -> Output {
         // Reads the output to its end, so this would hang if the background
         // process kept the pipes of the command that started it.
-        Command::new(env!("CARGO_BIN_EXE_rtq"))
+        self.command(args).output().unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rtq"));
+        command
             .args(args)
             .current_dir(&self.home)
             .env("RTQ_HOME", &self.home)
-            .env("RTQ_NO_TRAY", "1")
-            .output()
-            .unwrap()
+            .env("RTQ_NO_TRAY", "1");
+        command
+    }
+
+    /// Runs with a reader of standard output that has already gone away, as
+    /// `head` has once it has what it wants.
+    fn unread(&self, args: &[&str]) -> Output {
+        self.command(args).stdout(closed_pipe()).output().unwrap()
     }
 
     fn ok(&self, args: &[&str]) -> String {
@@ -902,4 +912,73 @@ fn a_task_that_is_added_again_is_checked_again() {
 
     rtq.ok(&["resubmit", &first, "--force"]);
     assert_eq!(rtq.state(&first), "cancelled");
+}
+
+fn closed_pipe() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer.into()
+}
+
+#[test]
+fn a_reader_that_closes_early_ends_every_command_quietly() {
+    let rtq = Rtq::new("closed-pipe");
+    let done = rtq.ok(&["submit", "--shell", "echo output"]);
+    rtq.ok(&["wait", &done]);
+
+    for args in [
+        &["list"][..],
+        &["list", "--json"],
+        &["status", &done],
+        &["status", &done, "--json"],
+        &["logs", &done],
+        &["logs", &done, "--tail", "1"],
+        &["config"],
+        &["web", "--print"],
+        &["start"],
+        &["submit", "--shell", "echo more"],
+    ] {
+        let out = rtq.unread(args);
+        assert_eq!(out.status.code(), Some(0), "rtq {args:?}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.is_empty(), "rtq {args:?}: {said}");
+    }
+
+    // The progress lines still arrive on standard error, and the finished task's
+    // exit code is passed on.
+    let out = rtq.unread(&["run", "--shell", "echo hello && exit 3"]);
+    assert_eq!(out.status.code(), Some(3));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!said.contains("panicked"), "{said}");
+}
+
+#[test]
+fn a_closed_pipe_neither_stops_a_task_nor_leaves_a_cancel_half_done() {
+    let rtq = Rtq::new("closed-pipe-task");
+    let command = format!("echo started && {}", sleep_command(30));
+
+    // Both streams closed, as with `2>&1 | head`: the wait ends, the task goes on.
+    let status = rtq
+        .command(&["run", "--shell", &command])
+        .stdout(closed_pipe())
+        .stderr(closed_pipe())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(124));
+    rtq.until("1", "running");
+
+    // Only the output of the task finds the pipe closed here.
+    let out = rtq.unread(&["wait", "1", "--follow"]);
+    assert_eq!(out.status.code(), Some(124));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!said.contains("panicked"), "{said}");
+    assert_eq!(rtq.state("1"), "running");
+
+    let waiting = rtq.ok(&["submit", "--shell", "echo waiting"]);
+    assert_eq!(
+        rtq.unread(&["cancel", &waiting, "1"]).status.code(),
+        Some(0)
+    );
+    assert_eq!(rtq.state(&waiting), "cancelled");
+    rtq.until("1", "cancelled");
 }

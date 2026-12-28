@@ -2,7 +2,7 @@
 //! it to finish.
 
 use std::fs::File;
-use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
+use std::io::{IsTerminal, Read, Seek, SeekFrom};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -10,6 +10,8 @@ use rtq_core::client::{position, snapshot};
 use rtq_core::model::{State, format_secs};
 use rtq_core::sched::View;
 use rtq_core::store::Store;
+
+use crate::out::{self, say, tell};
 
 /// Exit codes of rtq itself. A finished task's own exit code is passed through.
 pub mod exit {
@@ -83,12 +85,10 @@ fn copy_new(path: &str, offset: &mut u64) {
     let Ok(mut file) = File::open(path) else {
         return;
     };
-    if file.seek(SeekFrom::Start(*offset)).is_ok() {
-        let mut out = std::io::stdout().lock();
-        if let Ok(copied) = std::io::copy(&mut file, &mut out) {
-            *offset += copied;
-        }
-        let _ = out.flush();
+    if file.seek(SeekFrom::Start(*offset)).is_ok()
+        && let Ok(copied) = out::copy(&mut file)
+    {
+        *offset += copied;
     }
 }
 
@@ -126,7 +126,8 @@ pub struct WaitOptions {
 }
 
 /// Waits for a task to finish and returns the exit code for this process.
-/// Stopping the wait never stops the task.
+/// Stopping the wait never stops the task. A reader that closes the output ends
+/// the wait, with the same exit code as a timeout while the task is not finished.
 pub fn wait(store: &Store, id: u64, options: WaitOptions) -> Result<i32> {
     let started = Instant::now();
     let mut offset = 0;
@@ -136,21 +137,21 @@ pub fn wait(store: &Store, id: u64, options: WaitOptions) -> Result<i32> {
     loop {
         let snapshot = snapshot(store, Some(id), 0)?;
         let Some(view) = snapshot.find(id) else {
-            eprintln!("rtq: there is no task {id}");
+            tell!("rtq: there is no task {id}");
             return Ok(exit::NO_SUCH_TASK);
         };
         if options.follow && view.state != State::Queued {
             copy_new(&view.log, &mut offset);
         }
         if view.state.is_finished() {
-            eprintln!("rtq: task {id} {}", describe(view, None));
+            tell!("rtq: task {id} {}", describe(view, None));
             if !options.follow && options.tail > 0 {
                 let text = tail(&view.log, options.tail);
                 if !text.is_empty() {
-                    println!("{text}");
+                    say!("{text}");
                 }
             }
-            eprintln!("rtq: full log: {}", view.log);
+            tell!("rtq: full log: {}", view.log);
             return Ok(match view.state {
                 State::Succeeded => 0,
                 State::Failed => view.exit_code.filter(|c| *c != 0).unwrap_or(1),
@@ -173,7 +174,7 @@ pub fn wait(store: &Store, id: u64, options: WaitOptions) -> Result<i32> {
             } else {
                 String::new()
             };
-            eprintln!("rtq: task {id} {}{waited}", describe(view, place));
+            tell!("rtq: task {id} {}{waited}", describe(view, place));
             last_report = Some(report);
         }
         unreachable = if snapshot.daemon_running {
@@ -182,9 +183,7 @@ pub fn wait(store: &Store, id: u64, options: WaitOptions) -> Result<i32> {
             unreachable + 1
         };
         if unreachable >= 5 {
-            eprintln!(
-                "rtq: rtq is not running, so task {id} cannot progress; `rtq start` starts it"
-            );
+            tell!("rtq: rtq is not running, so task {id} cannot progress; `rtq start` starts it");
             return Ok(exit::RTQ);
         }
         if timed_out {
@@ -192,10 +191,13 @@ pub fn wait(store: &Store, id: u64, options: WaitOptions) -> Result<i32> {
             if view.state == State::Running && !options.follow {
                 let text = latest(&view.log, options.tail);
                 if !text.is_empty() {
-                    println!("{text}");
+                    say!("{text}");
                 }
             }
-            eprintln!("rtq: still not finished; continue with `rtq wait {id}`");
+            tell!("rtq: still not finished; continue with `rtq wait {id}`");
+            return Ok(exit::WAIT_TIMEOUT);
+        }
+        if out::closed() {
             return Ok(exit::WAIT_TIMEOUT);
         }
         std::thread::sleep(Duration::from_millis(500));
