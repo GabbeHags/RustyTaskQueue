@@ -212,6 +212,16 @@ pub struct View {
     /// The task that must succeed before this one starts.
     #[serde(default)]
     pub after: Option<u64>,
+    /// Whether that one has yet to end.
+    #[serde(default)]
+    pub after_pending: bool,
+    /// The tasks that wait for this one.
+    #[serde(default)]
+    pub followers: Vec<u64>,
+    /// The same for every task tied to this one by what waits for what: the
+    /// number of the first of them. None for a task that stands alone.
+    #[serde(default)]
+    pub chain: Option<u64>,
     /// The variables given with `--env` or `--secret-env`, hidden values
     /// replaced.
     #[serde(default)]
@@ -299,6 +309,9 @@ pub fn view(task: &Task, history: &History, log: String, now: u64) -> View {
         rtq_options: task.spec.rtq_options.clone(),
         resubmit_of: task.spec.resubmit_of,
         after: task.spec.after,
+        after_pending: false,
+        followers: Vec::new(),
+        chain: None,
         set_env: task.spec.set_env.clone(),
         prepended: task.spec.prepended.clone(),
         cwd: task.spec.cwd.clone(),
@@ -324,6 +337,35 @@ pub fn view(task: &Task, history: &History, log: String, now: u64) -> View {
     }
 }
 
+/// Fills in what a view cannot know from its task alone. It takes every task,
+/// as those left out of a snapshot still hold a chain together.
+fn tie<'a>(tasks: &[&Task], views: impl IntoIterator<Item = &'a mut View>) {
+    let mut sorted = tasks.to_vec();
+    sorted.sort_by_key(|t| t.id);
+    let mut first = BTreeMap::new();
+    let mut followers: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    // In the order of the ids, as a task only waits for an earlier one.
+    for task in sorted {
+        if let Some(after) = task.spec.after {
+            // A deleted task still names the chain of those that waited for it.
+            let root = *first.entry(after).or_insert(after);
+            first.insert(task.id, root);
+            followers.entry(after).or_default().push(task.id);
+        }
+    }
+    let pending: BTreeSet<u64> = (tasks.iter())
+        .filter(|t| !t.state.is_finished())
+        .map(|t| t.id)
+        .collect();
+    for view in views {
+        view.after_pending = view.after.is_some_and(|id| pending.contains(&id));
+        view.followers = followers.get(&view.id).cloned().unwrap_or_default();
+        view.chain = first.get(&view.id).copied();
+    }
+}
+
+/// The queue as shown. The task `asked` for is among the finished ones even
+/// when the limit would leave it out.
 pub fn snapshot<'a>(
     tasks: impl IntoIterator<Item = &'a Task>,
     history: &History,
@@ -331,9 +373,11 @@ pub fn snapshot<'a>(
     log_of: impl Fn(u64) -> String,
     now: u64,
     finished_limit: usize,
+    asked: Option<u64>,
 ) -> Snapshot {
+    let tasks: Vec<&Task> = tasks.into_iter().collect();
     let (mut running, mut queued, mut finished) = (Vec::new(), Vec::new(), Vec::new());
-    for task in tasks {
+    for &task in &tasks {
         match task.state {
             State::Running => running.push(task),
             State::Queued => queued.push(task),
@@ -342,7 +386,8 @@ pub fn snapshot<'a>(
     }
     finished.sort_by_key(|t| std::cmp::Reverse((t.finished_ms, t.id)));
     let finished_total = finished.len();
-    finished.truncate(finished_limit);
+    let left_out = finished.split_off(finished_limit.min(finished.len()));
+    finished.extend(left_out.into_iter().find(|t| Some(t.id) == asked));
 
     let make = |t: &Task| view(t, history, log_of(t.id), now);
     let running: Vec<View> = running.into_iter().map(make).collect();
@@ -369,7 +414,7 @@ pub fn snapshot<'a>(
         })
         .collect();
 
-    Snapshot {
+    let mut snapshot = Snapshot {
         generated_ms: now,
         daemon_running: false,
         order: config.order,
@@ -377,7 +422,14 @@ pub fn snapshot<'a>(
         waiting,
         finished: finished.into_iter().map(make).collect(),
         finished_total,
-    }
+    };
+    tie(
+        &tasks,
+        (snapshot.running.iter_mut())
+            .chain(&mut snapshot.waiting)
+            .chain(&mut snapshot.finished),
+    );
+    snapshot
 }
 
 #[cfg(test)]
@@ -582,6 +634,74 @@ mod tests {
     }
 
     #[test]
+    fn no_task_is_expected_to_start_before_the_one_it_waits_for_has_ended() {
+        // The short task 3 would go first if it did not wait for the long one.
+        let tasks = [
+            task(1, Some(600), 0),
+            task(2, Some(100), 0),
+            then(3, 1, 1),
+            then(4, 1, 3),
+        ];
+        for order in [Order::Fifo, Order::Shortest] {
+            let config = Config {
+                order,
+                ..Config::default()
+            };
+            let snap = snapshot(
+                &tasks,
+                &History::default(),
+                &config,
+                |_| String::new(),
+                0,
+                10,
+                None,
+            );
+            let start = |id| snap.find(id).unwrap().starts_in_secs.unwrap();
+            assert!(start(3) >= start(1) + 600, "{order:?}");
+            assert!(start(4) > start(3), "{order:?}");
+            assert!(snap.find(4).unwrap().after_pending);
+        }
+    }
+
+    #[test]
+    fn a_chain_is_named_by_its_first_task_even_when_tasks_are_left_out() {
+        let finished = |mut t: Task, at: u64| {
+            t.state = State::Succeeded;
+            t.finished_ms = Some(at);
+            t
+        };
+        // Task 3 waited for task 2, which has been deleted.
+        let tasks = [
+            finished(task(1, None, 0), 1),
+            finished(then(4, 1, 1), 2),
+            finished(then(3, 1, 2), 3),
+            then(5, 1, 4),
+            task(6, None, 0),
+        ];
+        let snap = snapshot(
+            &tasks,
+            &History::default(),
+            &Config::default(),
+            |_| String::new(),
+            0,
+            1,
+            Some(1),
+        );
+        let tied = |id| {
+            let view = snap.find(id).unwrap();
+            (view.chain, view.followers.clone())
+        };
+        // Only task 5 waits for one that has yet to end, and task 4 had.
+        assert!(!snap.find(5).unwrap().after_pending);
+        // Task 4 is over the limit, and still ties task 5 to task 1.
+        assert!(snap.find(4).is_none());
+        assert_eq!(tied(1), (Some(1), vec![4]));
+        assert_eq!(tied(5), (Some(1), vec![]));
+        assert_eq!(tied(3), (Some(2), vec![]));
+        assert_eq!(tied(6), (None, vec![]));
+    }
+
+    #[test]
     fn expected_start_adds_up_and_marks_unknowns() {
         let mut running = task(1, Some(100), 0);
         running.state = State::Running;
@@ -603,6 +723,7 @@ mod tests {
             |_| String::new(),
             40_000,
             10,
+            None,
         );
         let starts: Vec<_> = snap
             .waiting
@@ -618,6 +739,7 @@ mod tests {
             |_| String::new(),
             130_000,
             10,
+            None,
         );
         assert!(later.running[0].late);
         assert_eq!(later.running[0].overdue_secs, 30);

@@ -1334,6 +1334,11 @@ fn tasks_that_wait_for_each_other_run_in_that_order() {
     let written = || std::fs::read_to_string(rtq.home.join("out.txt")).unwrap();
     let steps = || written().split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(steps(), "configure build test");
+    // Finished tasks still say which belong together.
+    let list = rtq.ok(&["list"]);
+    for id in [&configure, &build] {
+        assert!(list.contains(&format!("waited for task {id}  [")), "{list}");
+    }
 
     // One step brings the whole chain along, and says which became which.
     std::fs::remove_file(rtq.home.join("out.txt")).unwrap();
