@@ -229,9 +229,15 @@ rtq run --after $build -- ctest --test-dir build
 ```
 
 A task waits for one task; several may wait for the same one. It is listed behind
-the one it waits for, whatever the order of the queue, and `list`, `status` and
-the web page say which that is. The guessed start times do not yet say more than
-that.
+the one it waits for, whatever the order of the queue, so it is never guessed to
+start before that one has ended. `list`, `status` and the web page say which that
+is, also once the task has started or ended.
+
+Tasks tied this way are a chain. On the web page a line beside the cards joins
+them, one color for each chain. Point at a card or a line, or move to it with
+the keyboard, to highlight the whole chain. Each card names the task it comes
+after and those that come after it, and a line to a task that is not on the page
+ends with its number. A narrow window has no lines, only the numbers.
 
 When the task it waits for fails, is cancelled or is interrupted, the waiting task
 ends as `cancelled` without running, and so do those that wait for it. Its note

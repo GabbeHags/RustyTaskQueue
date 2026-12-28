@@ -27,6 +27,23 @@
   .badge { color: var(--late); font-weight: 600; }
   .resubmit, .priority { border: 1px solid var(--line); border-radius: 4px; padding: 0 .35rem; font-size: .8rem; font-weight: normal; color: var(--muted); white-space: nowrap; }
   progress { width: 100%; height: .4rem; margin-top: .4rem; }
+  /* The lines that join tied cards, in a margin made for them. */
+  #page-queue { position: relative; padding-right: var(--gutter, 0); }
+  #ties { position: absolute; top: 0; right: 0; overflow: visible; pointer-events: none; }
+  #ties g { pointer-events: stroke; cursor: pointer; }
+  #ties path { fill: none; stroke: var(--chain); stroke-width: 2; }
+  /* Wider than it looks, so that it is easy to point at. */
+  #ties path.hit { stroke: transparent; stroke-width: 10; }
+  #ties text { fill: var(--chain); font-size: .75rem; pointer-events: auto; }
+  #ties g.lit path:not(.hit) { stroke-width: 4; }
+  #ties g:focus { outline: none; }
+  #ties g:focus-visible path:not(.hit) { stroke-width: 5; }
+  .card.lit { outline: 2px solid var(--chain); outline-offset: 1px; }
+  /* No room for lines: the numbers on the cards say it. */
+  @media (max-width: 45rem) {
+    #page-queue { padding-right: 0; }
+    #ties { display: none; }
+  }
   .warn { color: var(--late); }
   .card { cursor: pointer; }
   .card:hover { border-top-color: var(--muted); border-bottom-color: var(--muted); border-right-color: var(--muted); }
@@ -83,6 +100,7 @@
 <h2>Running</h2><div id="running"></div>
 <h2>Waiting</h2><div id="waiting"></div>
 <h2>Finished</h2><div id="finished"></div><button id="more" type="button" hidden></button>
+<svg id="ties" width="0" height="0"></svg>
 </main>
 <main id="page-task" hidden>
 <p><a href="#queue">← Back to the queue</a></p>
@@ -165,6 +183,8 @@ function card(t, position) {
   if (t.resubmit_of !== null) name.append(' ', el('span', 'resubmit', 'resubmit of #' + t.resubmit_of));
   if (t.priority === 'low') name.append(' ', el('span', 'priority', 'low priority'));
   if (t.after !== null) name.append(' ', el('span', 'resubmit', 'after #' + t.after));
+  if (t.followers.length) name.append(' ', el('span', 'resubmit', 'before #' + t.followers.join(', #')));
+  ties.set(t.id, t);
   top.append(name);
   // The whole card opens the task, except where it has a link of its own.
   c.addEventListener('click', event => {
@@ -176,7 +196,8 @@ function card(t, position) {
     if (t.late) time.append(el('span', 'badge', '  late by ' + span(t.overdue_secs)));
   } else if (t.state === 'queued') {
     const start = !t.starts_in_at_least ? 'in ~' + span(t.starts_in_secs)
-      : t.starts_in_secs ? 'in at least ' + span(t.starts_in_secs) : 'when the running task ends';
+      : t.starts_in_secs ? 'in at least ' + span(t.starts_in_secs)
+      : t.after_pending ? 'when task #' + t.after + ' has ended' : 'when the running task ends';
     time.textContent = 'waiting ' + span(t.waited_secs) + ', starts ' + start + ', runs ' + estimate(t);
   } else {
     time.textContent = t.state + (t.exit_code ? ' (exit ' + t.exit_code + ')' : '') +
@@ -210,6 +231,130 @@ function fill(id, tasks, empty, numbered) {
     : [el('div', 'empty', empty)]);
 }
 
+// The newest view of each task that has had a card, to join the cards by.
+const ties = new Map();
+// The color of each chain, kept while it is on the page.
+const colors = new Map();
+const PALETTE = [['#8250df', '#c297ff'], ['#bf3989', '#ff80c8'], ['#0a7c86', '#4fd1dc'],
+  ['#b35900', '#ffa657'], ['#4d6b00', '#a5d65a'], ['#3b4cca', '#8c9bff']];
+
+function color(chain) {
+  if (!colors.has(chain)) {
+    const used = PALETTE.map((_, i) => [...colors.values()].filter(c => c === i).length);
+    colors.set(chain, used.indexOf(Math.min(...used)));
+  }
+  const [light, dark] = PALETTE[colors.get(chain)];
+  return 'light-dark(' + light + ', ' + dark + ')';
+}
+
+// The chain that is pointed at, else the one that has the focus.
+let pointed = null;
+let focused = null;
+
+function light() {
+  const chain = pointed ?? focused;
+  for (const node of $('page-queue').querySelectorAll('[data-chain]')) {
+    node.classList.toggle('lit', node.dataset.chain === chain);
+  }
+}
+
+const chainOf = node => node instanceof Element ? node.closest('[data-chain]')?.dataset.chain ?? null : null;
+$('page-queue').addEventListener('pointerover', event => { pointed = chainOf(event.target); light(); });
+$('page-queue').addEventListener('pointerleave', () => { pointed = null; light(); });
+$('page-queue').addEventListener('focusin', event => { focused = chainOf(event.target); light(); });
+$('page-queue').addEventListener('focusout', event => { focused = chainOf(event.relatedTarget); light(); });
+
+// What the lines were last drawn from. They are only drawn again when it
+// changes, or the one with the focus would lose it every second.
+let tied = '';
+
+// Joins each card to the one it waits for. A task of a chain that has no card
+// is a line that ends with its number.
+function tie() {
+  const page = $('page-queue');
+  if (page.hidden) return;
+  const cards = new Map();
+  for (const c of page.querySelectorAll('.card')) {
+    const t = ties.get(Number(c.dataset.key));
+    if (t.chain === null) {
+      delete c.dataset.chain;
+      c.classList.remove('lit');
+      continue;
+    }
+    cards.set(t.id, c);
+    c.dataset.chain = t.chain;
+    c.style.setProperty('--chain', color(t.chain));
+  }
+  const chains = new Map();
+  const origin = page.getBoundingClientRect();
+  const middle = c => Math.round(c.getBoundingClientRect().top - origin.top + 18);
+  for (const [id, c] of cards) {
+    const t = ties.get(id);
+    if (!chains.has(t.chain)) chains.set(t.chain, { ids: [], lines: [], stubs: [] });
+    const chain = chains.get(t.chain);
+    const y = middle(c);
+    chain.ids.push(id);
+    // An older task is further down among the finished ones, a newer one up.
+    if (t.after !== null) {
+      if (cards.has(t.after)) chain.lines.push([middle(cards.get(t.after)), y]);
+      else chain.stubs.push({ id: t.after, from: y, to: y + 22 });
+    }
+    for (const later of t.followers) {
+      if (!cards.has(later)) chain.stubs.push({ id: later, from: y, to: y - 14 });
+    }
+  }
+  for (const id of colors.keys()) if (!chains.has(id)) colors.delete(id);
+
+  // Each chain keeps its own distance from the cards wherever it runs beside
+  // another, so that lines which cross can be told apart.
+  const spans = [...chains].map(([id, chain]) => {
+    const ys = [...chain.lines.flat(), ...chain.stubs.flatMap(s => [s.from, s.to])];
+    return { id, chain, top: Math.min(...ys), bottom: Math.max(...ys) };
+  }).filter(s => s.chain.lines.length || s.chain.stubs.length).sort((a, b) => a.top - b.top);
+  const lanes = [];
+  for (const s of spans) {
+    let lane = lanes.findIndex(bottom => bottom + 8 < s.top);
+    if (lane < 0) lane = lanes.length;
+    lanes[lane] = s.bottom;
+    s.lane = lane;
+  }
+  const step = Math.min(12, 96 / Math.max(1, lanes.length));
+  const width = spans.length ? Math.round(16 + lanes.length * step + (spans.some(s => s.chain.stubs.length) ? 34 : 0)) : 0;
+  page.style.setProperty('--gutter', width ? width + 'px' : '0px');
+
+  const drawn = JSON.stringify([width, spans.map(s => [s.id, s.lane, s.chain])]);
+  if (drawn === tied) return light();
+  tied = drawn;
+  const layer = $('ties');
+  const had = layer.contains(document.activeElement) ? document.activeElement.dataset.chain : null;
+  layer.setAttribute('width', width);
+  layer.setAttribute('height', Math.max(0, ...spans.map(s => s.bottom + 8)));
+  layer.replaceChildren(...spans.map(({ id, chain, lane }) => {
+    const names = 'Chain of tasks ' + [...new Set(chain.ids.concat(chain.stubs.map(s => s.id)))]
+      .sort((a, b) => a - b).map(n => '#' + n).join(', ');
+    const group = svg('g', { 'data-chain': id, tabindex: 0, role: 'img', 'aria-label': names });
+    group.style.setProperty('--chain', color(id));
+    group.append(svg('title', {}, names));
+    // How far out the middle of this chain's curves is.
+    const out = 12 + lane * step;
+    const bend = out / 0.75;
+    const line = d => group.append(svg('path', { d }), svg('path', { d, class: 'hit' }));
+    for (const [a, b] of chain.lines) line(`M0 ${a} C${bend} ${a} ${bend} ${b} 0 ${b}`);
+    for (const { id: other, from, to } of chain.stubs) {
+      line(`M0 ${from} C${out} ${from} ${out} ${from} ${out} ${to}`);
+      const number = svg('a', { href: '#task/' + other });
+      number.append(svg('text', { x: out - 6, y: to > from ? to + 11 : to - 3 }, '#' + other));
+      group.append(number);
+    }
+    return group;
+  }));
+  if (had) layer.querySelector('[data-chain="' + had + '"]')?.focus();
+  light();
+}
+
+// Also when the window or a card changes size, and when the page is shown again.
+new ResizeObserver(() => requestAnimationFrame(tie)).observe($('page-queue'));
+
 // The queue as last read, and when, to count on from between reads.
 let latest = null;
 
@@ -232,6 +377,7 @@ function drawQueue() {
     sum + (t.late || t.expected_secs === null ? 0 : t.expected_secs - t.run_secs), 0);
   fill('running', q.running.map(t => later(t, seconds, left)), 'Nothing is running.');
   fill('waiting', q.waiting.map(t => later(t, seconds, left)), 'The queue is empty.', true);
+  tie();
 }
 
 // The page shows the newest finished tasks until asked for all of them. The
@@ -247,13 +393,16 @@ async function fillFinished(q) {
   more.textContent = showAll ? 'Show only the newest' : 'Show all ' + q.finished_total + ' finished tasks';
   if (!showAll) {
     allShown = '';
-    return fill('finished', q.finished, 'Nothing has finished yet.');
+    fill('finished', q.finished, 'Nothing has finished yet.');
+    return tie();
   }
-  const key = q.finished_total + ':' + (q.finished[0]?.id ?? '');
+  // A task added after a finished one ties that one too.
+  const key = [q.finished_total, q.finished[0]?.id, ...q.running.concat(q.waiting).map(t => t.after)].join();
   if (key === allShown) return;
   const all = await (await fetch('/api/finished', { cache: 'no-store' })).json();
   fill('finished', all, 'Nothing has finished yet.');
   allShown = key;
+  tie();
 }
 $('more').addEventListener('click', () => { showAll = !showAll; fillFinished(newest); });
 

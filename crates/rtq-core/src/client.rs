@@ -645,14 +645,10 @@ pub fn snapshot(store: &Store, id: Option<u64>, finished: usize) -> Result<Snaps
     let history = store.history();
     let log_of = |id| store.log_path(id).display().to_string();
     let now = now_ms();
-    let mut snapshot = sched::snapshot(&tasks, &history, &store.config()?, log_of, now, finished);
-    if let Some(task) = tasks.iter().find(|t| Some(t.id) == id)
-        && snapshot.find(task.id).is_none()
-    {
-        let view = sched::view(task, &history, log_of(task.id), now);
-        snapshot.finished.push(view);
-    }
-    Ok(snapshot)
+    let config = store.config()?;
+    Ok(sched::snapshot(
+        &tasks, &history, &config, log_of, now, finished, id,
+    ))
 }
 
 pub fn cancel(store: &Store, id: u64) -> Result<String> {

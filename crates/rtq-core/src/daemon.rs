@@ -267,14 +267,9 @@ impl Daemon {
             log_of,
             now,
             finished,
+            id,
         );
         snapshot.daemon_running = true;
-        if let Some(task) = id.and_then(|id| core.tasks.get(&id))
-            && snapshot.find(task.id).is_none()
-        {
-            let view = sched::view(task, &core.history, log_of(task.id), now);
-            snapshot.finished.push(view);
-        }
         snapshot
     }
 

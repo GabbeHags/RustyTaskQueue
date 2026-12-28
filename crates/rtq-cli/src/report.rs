@@ -36,7 +36,11 @@ pub fn describe(view: &View, position: Option<usize>) -> String {
         State::Queued => {
             let place = position.map_or(String::new(), |p| format!(" at position {p}"));
             let start = match view.starts_in_secs.unwrap_or(0) {
-                0 if view.starts_in_at_least => "when the running task ends".into(),
+                // What it waits for may not be the running task, or have started.
+                0 if view.starts_in_at_least => match view.after.filter(|_| view.after_pending) {
+                    Some(id) => format!("when task {id} has ended"),
+                    None => "when the running task ends".into(),
+                },
                 secs if view.starts_in_at_least => format!("in at least {}", format_secs(secs)),
                 secs => format!("in ~{}", format_secs(secs)),
             };
@@ -51,8 +55,9 @@ pub fn describe(view: &View, position: Option<usize>) -> String {
             } else {
                 String::new()
             };
+            let waited_for = waited_for(view);
             format!(
-                "running for {} of {estimate}{late}{priority}",
+                "running for {} of {estimate}{late}{waited_for}{priority}",
                 format_secs(view.run_secs.unwrap_or(0))
             )
         }
@@ -63,13 +68,24 @@ pub fn describe(view: &View, position: Option<usize>) -> String {
             let ran = view
                 .run_secs
                 .map_or(String::new(), |s| format!(" after {}", format_secs(s)));
+            // The note of a task that never ran names it already.
+            let waited_for = match &view.note {
+                Some(note) if note.starts_with("not run:") => String::new(),
+                _ => waited_for(view),
+            };
             let note = view
                 .note
                 .as_ref()
                 .map_or(String::new(), |n| format!(": {n}"));
-            format!("{}{code}{ran}{note}", state.label())
+            format!("{}{code}{ran}{waited_for}{note}", state.label())
         }
     }
+}
+
+/// Ties a task that has started to the one it came after.
+fn waited_for(view: &View) -> String {
+    view.after
+        .map_or(String::new(), |id| format!(", waited for task {id}"))
 }
 
 /// What `rtq status` adds about estimates. rtq's own is as it was when the task
