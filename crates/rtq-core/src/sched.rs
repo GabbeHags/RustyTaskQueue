@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Resource, State, Task};
+use crate::model::{OwnEstimates, Resource, State, Task};
 use crate::store::{Config, History, Order};
 
 /// Assumed for a task of unknown length when no waiting task has an estimate.
@@ -130,6 +130,9 @@ pub struct View {
     pub run_secs: Option<u64>,
     pub expected_secs: Option<u64>,
     pub source: Source,
+    /// What was known when the task was added, if it was recorded.
+    #[serde(default)]
+    pub own_estimates: Option<OwnEstimates>,
     pub late: bool,
     pub overdue_secs: u64,
     /// Seconds until a queued task is expected to start.
@@ -191,6 +194,7 @@ pub fn view(task: &Task, history: &History, log: String, now: u64) -> View {
         run_secs,
         expected_secs,
         source,
+        own_estimates: task.own_estimates,
         late: overdue_secs > 0,
         overdue_secs,
         starts_in_secs: None,
