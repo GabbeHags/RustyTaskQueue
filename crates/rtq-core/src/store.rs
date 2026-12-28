@@ -847,7 +847,7 @@ mod tests {
         assert!(toml::from_str::<Config>("no_such_setting = 1").is_err());
     }
 
-    fn scratch(name: &str) -> Store {
+    pub(super) fn scratch(name: &str) -> Store {
         let home = std::env::temp_dir().join(format!("rtq-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&home);
         fs::create_dir_all(home.join("tasks")).unwrap();
@@ -990,9 +990,82 @@ mod tests {
 
 #[cfg(test)]
 mod properties {
-    use proptest::prelude::*;
+    use std::fs;
 
-    use super::History;
+    use proptest::prelude::*;
+    use proptest::sample::select;
+
+    use super::{History, kind_of, tests::scratch};
+
+    /// What the lines of a file should be after trimming: all those of the
+    /// `keep` kinds found first from the end, in the order they were written.
+    fn last_run(written: &[(String, u64, u64)], keep: usize) -> Vec<(String, u64, u64)> {
+        let mut kept: Vec<&str> = Vec::new();
+        for (key, ..) in written.iter().rev() {
+            if kept.len() < keep && !kept.contains(&kind_of(key)) {
+                kept.push(kind_of(key));
+            }
+        }
+        written
+            .iter()
+            .filter(|(key, ..)| kept.contains(&kind_of(key)))
+            .cloned()
+            .collect()
+    }
+
+    // Each case writes files, so fewer are tried than usual.
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn trimming_keeps_the_kinds_that_ran_last_and_no_more(
+            // A key and how long after the line before it was written, which
+            // is often no time at all.
+            tasks in proptest::collection::vec(
+                (select(&["a", "b", "c", "d", "e", "f"][..]), 0..3u64),
+                0..30,
+            ),
+            // Some of these are the two numbers of one script.
+            parts in proptest::collection::vec(
+                (select(&["a", "a\truns", "b", "b\truns", "c", "d"][..]), 0..3u64),
+                0..30,
+            ),
+            keep in 0..8usize,
+        ) {
+            let store = scratch("trim-properties");
+            // The value is the line's number, so that no two lines look alike.
+            let lines = |input: &[(&str, u64)]| {
+                let mut at_ms = 0;
+                input
+                    .iter()
+                    .zip(0u64..)
+                    .map(|(&(key, later), n)| {
+                        at_ms += later;
+                        (key.to_string(), n, at_ms)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let (tasks, parts) = (lines(&tasks), lines(&parts));
+            for (key, secs, at_ms) in &tasks {
+                store.record_run(key, *secs, *at_ms).unwrap();
+            }
+            for (key, value, at_ms) in &parts {
+                store.record_parts(&[(key.clone(), *value)], *at_ms).unwrap();
+            }
+
+            store.trim_history(keep).unwrap();
+
+            let runs: Vec<_> = store.runs().into_iter().map(|e| (e.key, e.secs, e.at_ms)).collect();
+            prop_assert_eq!(runs, last_run(&tasks, keep));
+            let left: Vec<_> = store
+                .part_runs()
+                .into_iter()
+                .map(|e| (e.key, e.value, e.at_ms))
+                .collect();
+            prop_assert_eq!(left, last_run(&parts, keep));
+            fs::remove_dir_all(store.home).unwrap();
+        }
+    }
 
     proptest! {
         #[test]
