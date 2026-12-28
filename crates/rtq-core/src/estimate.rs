@@ -298,3 +298,52 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::drop_random;
+
+    /// Numbers and hexadecimal words on both sides of the length limits, what
+    /// splits words, and characters of several bytes, digits among them.
+    const PIECES: &[&str] = &[
+        "1",
+        "123",
+        "2026",
+        "92d78f",
+        "a",
+        "g",
+        "cafe",
+        "facade",
+        "DEADBEEF",
+        " ",
+        "\n",
+        "-",
+        "_",
+        ".",
+        "\\",
+        "#",
+        "é",
+        "日本",
+        "🙂",
+        "\u{301}",
+        "١٢٣٤",
+        "１２３４",
+    ];
+
+    proptest! {
+        #[test]
+        fn dropping_never_panics(text in crate::testing::text(PIECES)) {
+            drop_random(&text);
+        }
+
+        #[test]
+        fn text_without_digits_is_left_as_it_was(
+            text in crate::testing::text(PIECES)
+                .prop_map(|text| text.replace(|c: char| c.is_ascii_digit(), "")),
+        ) {
+            prop_assert_eq!(drop_random(&text), text);
+        }
+    }
+}
