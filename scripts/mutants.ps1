@@ -24,7 +24,9 @@ $env:RTQ_NO_TRAY = '1'
 $status = 1
 try {
     Push-Location (Split-Path $PSScriptRoot)
-    cargo mutants --workspace @args
+    # Code for other systems is not compiled here, so no test could catch a
+    # change to it.
+    cargo mutants --workspace --exclude '**/unix.rs' --exclude '**/unix/**' @args
     $status = $LASTEXITCODE
 }
 finally {
