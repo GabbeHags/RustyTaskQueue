@@ -97,8 +97,8 @@ otherwise end that task.
 
 This is optional and no pull request has to pass it.
 [cargo-mutants](https://mutants.rs/) changes the code on purpose, one place at a
-time, and reports the changes that no test notices. The property tests are not
-run for this, and the command line, tray icon and web crates
+time, and reports the changes that no test notices. Only unit tests are run for
+this, without the property tests, and the command line, tray icon and web crates
 are not changed. Install it once:
 
 ```powershell

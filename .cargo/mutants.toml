@@ -1,8 +1,8 @@
 # Settings for cargo-mutants. Run it with scripts/mutants.ps1, not by itself:
 # see CONTRIBUTING.md.
 
-# The tests in tests/cli.rs run the whole program, so a change in any crate has
-# to be tried against every test.
+# A change in one crate may be noticed only by the unit tests of a crate that
+# uses it.
 test_workspace = true
 
 exclude_globs = [
@@ -16,6 +16,9 @@ exclude_globs = [
     "**/unix/**",
 ]
 
-# The property tests are left out, so a change counts as caught only when
-# another test notices it. They are all in modules called `properties`.
+# Only unit tests are run. The tests in tests/ run the whole program, which is
+# too high a level for this.
+additional_cargo_args = ["--lib", "--bins"]
+# The property tests are left out too. They are all in modules called
+# `properties`.
 additional_cargo_test_args = ["--", "--skip", "properties::"]
