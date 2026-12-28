@@ -95,7 +95,8 @@ otherwise end that task.
 
 This is optional and no pull request has to pass it.
 [cargo-mutants](https://mutants.rs/) changes the code on purpose, one place at a
-time, and reports the changes that no test notices. Install it once:
+time, and reports the changes that no test notices. The property tests are not
+run for this. Install it once:
 
 ```powershell
 cargo install cargo-mutants --locked
@@ -111,8 +112,7 @@ powershell -ExecutionPolicy Bypass -File scripts/mutants.ps1 -j 4
 
 A whole run takes hours. `-j` sets how many changes are tried at once, and
 `--file crates/rtq-core/src/sched.rs` tries one file only.
-The results are in
-`mutants.out/`. The script is for Windows.
+The results are in `mutants.out/`. The script is for Windows.
 
 ## Open a pull request
 
