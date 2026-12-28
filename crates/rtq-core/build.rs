@@ -1,20 +1,27 @@
-//! Records the git commit the program is built from, for the web page. The
-//! version number alone does not tell whether an update took effect.
+//! Records the git commit the program is built from, as part of its version.
+//! The version number alone does not tell whether an update took effect.
 
 use std::path::Path;
 use std::process::Command;
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
+    let version = env!("CARGO_PKG_VERSION");
+    let commit = commit();
+    match commit {
+        Some(commit) => println!("cargo::rustc-env=RTQ_VERSION={version} ({commit})"),
+        None => println!("cargo::rustc-env=RTQ_VERSION={version}"),
+    }
+}
+
+/// The commit the sources are at, if they have git information.
+fn commit() -> Option<String> {
     // Sources without git information may sit inside some other repository,
     // whose commit would be wrong here. In a worktree `.git` is a file.
     if !Path::new("../../.git").exists() {
-        return;
+        return None;
     }
-    let Some(commit) = git(&["rev-parse", "--short", "HEAD"]) else {
-        return;
-    };
-    println!("cargo::rustc-env=RTQ_BUILD_COMMIT={commit}");
+    let commit = git(&["rev-parse", "--short", "HEAD"])?;
     // Without these, a new commit would leave the old one in a cached build.
     // The reflog grows with every commit, checkout and reset; the others cover
     // a repository that keeps none.
@@ -30,6 +37,7 @@ fn main() {
             println!("cargo::rerun-if-changed={path}");
         }
     }
+    Some(commit)
 }
 
 /// What git prints, or nothing if git is missing or fails.

@@ -440,8 +440,18 @@ fn the_web_page_keeps_every_finished_task_and_its_log() {
     };
     let queue = get("/api/queue");
     assert!(queue.contains("\"finished_total\":32"), "{queue}");
-    let version = concat!("\"version\":\"", env!("CARGO_PKG_VERSION"));
-    assert!(queue.contains(version), "{queue}");
+    // The page and `--version` give the same version, commit and all.
+    let printed = rtq.ok(&["--version"]);
+    let version = printed.trim().strip_prefix("rtq ").unwrap();
+    assert!(version.starts_with(env!("CARGO_PKG_VERSION")), "{version}");
+    if std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(".git")
+        .exists()
+    {
+        assert!(version.ends_with(')'), "no commit in {version}");
+    }
+    let shown = format!("\"version\":\"{version}\"");
+    assert!(queue.contains(&shown), "{queue}");
     // The oldest task is past what the queue answer lists, but not this one.
     assert!(get("/api/finished").contains("output-of-1 "));
     let log = get("/log/1");

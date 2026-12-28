@@ -22,16 +22,6 @@ const PAGE: &str = include_str!("index.html");
 /// How often a quiet event stream is written to.
 const STILL_HERE: Duration = Duration::from_secs(10);
 
-/// The version of this program, with the commit it was built from when the
-/// sources had git information.
-fn version() -> String {
-    let version = env!("CARGO_PKG_VERSION");
-    match option_env!("RTQ_BUILD_COMMIT") {
-        Some(commit) => format!("{version} ({commit})"),
-        None => version.to_owned(),
-    }
-}
-
 /// Starts the server and returns the port it got.
 pub fn start(daemon: Arc<Daemon>, wanted: u16) -> Result<u16> {
     let server = Server::http((Ipv4Addr::LOCALHOST, wanted))
@@ -277,11 +267,11 @@ fn queue(daemon: &Daemon) -> ResponseBox {
     struct Page<T> {
         #[serde(flatten)]
         queue: T,
-        version: String,
+        version: &'static str,
     }
     json(&Page {
         queue: daemon.snapshot(None, 30),
-        version: version(),
+        version: rtq_core::VERSION,
     })
 }
 
