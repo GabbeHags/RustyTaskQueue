@@ -1,6 +1,6 @@
 //! The script a task runs, so that it can be read: which file the command names,
 //! and what is in it. Scripts are often temporary files, so a copy is kept from
-//! when the task starts.
+//! when the task starts. `calls` follows the scripts that it calls in turn.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -14,6 +14,12 @@ use crate::model::{Spec, State, Task};
 /// A larger script is not shown, so that a task cannot fill the disk or the page.
 const LIMIT: usize = 256 * 1024;
 
+/// Stands for the folder of the script being read, in a word of that script.
+pub(crate) const OWN: char = '\u{1}';
+
+const MOVED: &str = "rtq cannot tell which file this is, as it follows a change of folder.";
+const VARIABLE: &str = "rtq cannot tell which file this is, as its name uses a variable.";
+
 const TYPES: [&str; 7] = ["cmd", "bat", "ps1", "sh", "bash", "py", "js"];
 
 /// A script as it is shown: its text, or a note on why there is none.
@@ -25,6 +31,9 @@ pub struct Script {
     /// The file as it is now, rather than the copy from when the task started.
     #[serde(default)]
     pub as_now: bool,
+    /// The scripts that this one calls, in the order they are first named.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<Script>,
 }
 
 impl Script {
@@ -39,6 +48,7 @@ impl Script {
             text,
             note,
             as_now: true,
+            calls: Vec::new(),
         }
     }
 }
@@ -48,11 +58,11 @@ pub(crate) fn shown(task: &Task, kept: Option<Script>) -> Option<Script> {
     if kept.is_some() {
         return kept;
     }
-    let path = find(&task.spec)?;
     // A running task has no copy only for the moment before one is written.
     if matches!(task.state, State::Queued | State::Running) {
-        return Some(Script::read(&path));
+        return read(&task.spec, true);
     }
+    let (path, _) = find(&task.spec)?;
     let note = if task.started_ms.is_none() {
         "The task never started, so there is no copy of the script."
     } else {
@@ -63,7 +73,17 @@ pub(crate) fn shown(task: &Task, kept: Option<Script>) -> Option<Script> {
         text: None,
         note: Some(note.into()),
         as_now: false,
+        calls: Vec::new(),
     })
+}
+
+/// The script a task's command names, with those that it calls, read from disk
+/// now. `as_now` is false for the copy that is kept.
+pub(crate) fn read(spec: &Spec, as_now: bool) -> Option<Script> {
+    let (path, moved) = find(spec)?;
+    let mut ctx = context(spec);
+    ctx.moved = moved;
+    Some(crate::calls::tree(&path, ctx, as_now))
 }
 
 fn contents(path: &Path) -> Result<String, String> {
@@ -107,7 +127,7 @@ fn decode(bytes: &[u8]) -> Option<String> {
 
 /// How a command is split into words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Dialect {
+pub(crate) enum Dialect {
     /// Arguments already apart, as given after `--`.
     Direct,
     Cmd,
@@ -116,23 +136,40 @@ enum Dialect {
 }
 
 #[derive(Clone)]
-struct Ctx {
+pub(crate) struct Ctx {
     cwd: PathBuf,
     /// The submitter's `PATH`, while it is still known.
     path: Option<OsString>,
     /// Set after a `cd`, when a relative path no longer means the task's folder.
-    moved: bool,
+    pub(crate) moved: bool,
+    /// The folder of the script being read. `None` for the command of a task,
+    /// where a `%` or `$` is taken as part of the file's name.
+    pub(crate) own: Option<PathBuf>,
 }
 
-/// The script file a task's command names. Scripts that it calls are not looked
-/// for.
-pub(crate) fn find(spec: &Spec) -> Option<PathBuf> {
-    let ctx = Ctx {
+/// A script that a command names.
+pub(crate) struct Target {
+    /// As written, for when the file cannot be told.
+    pub(crate) word: String,
+    /// The file, or why it cannot be told.
+    pub(crate) file: Result<PathBuf, &'static str>,
+    /// Whether it runs after a change of folder.
+    pub(crate) moved: bool,
+}
+
+fn context(spec: &Spec) -> Ctx {
+    Ctx {
         cwd: PathBuf::from(&spec.cwd),
         path: spec.search_path().map(OsString::from),
         moved: false,
-    };
-    if spec.shell {
+        own: None,
+    }
+}
+
+/// The script file a task's command names, and whether it runs after a `cd`.
+fn find(spec: &Spec) -> Option<(PathBuf, bool)> {
+    let ctx = context(spec);
+    let target = if spec.shell {
         let dialect = if cfg!(windows) {
             Dialect::Cmd
         } else {
@@ -141,11 +178,12 @@ pub(crate) fn find(spec: &Spec) -> Option<PathBuf> {
         in_line(&spec.command_line(), dialect, ctx)
     } else {
         in_words(&spec.command, Dialect::Direct, &ctx)
-    }
+    }?;
+    Some((target.file.ok()?, target.moved))
 }
 
 /// The commands of one line, each as its words.
-fn split(line: &str, dialect: Dialect) -> Vec<Vec<String>> {
+pub(crate) fn split(line: &str, dialect: Dialect) -> Vec<Vec<String>> {
     let mut commands = Vec::new();
     let mut words = Vec::new();
     let mut word = String::new();
@@ -167,6 +205,12 @@ fn split(line: &str, dialect: Dialect) -> Vec<Vec<String>> {
             (Some(c), Some(_)) => word.push(c),
             (Some('"'), None) => quote = Some('"'),
             (Some('\''), None) if dialect != Dialect::Cmd => quote = Some('\''),
+            // A comment, which may hold quotes that are never closed.
+            (Some('#'), None)
+                if word.is_empty() && matches!(dialect, Dialect::Sh | Dialect::PowerShell) =>
+            {
+                while chars.next_if(|&c| c != '\n').is_some() {}
+            }
             (c, _) => {
                 let ends_command = match c {
                     None | Some('&' | '|' | '\n' | '(' | ')') => true,
@@ -199,14 +243,23 @@ fn split(line: &str, dialect: Dialect) -> Vec<Vec<String>> {
     }
 }
 
-/// The first script run by a command line.
-fn in_line(line: &str, dialect: Dialect, mut ctx: Ctx) -> Option<PathBuf> {
+pub(crate) fn changes_folder(word: &str) -> bool {
+    let word = word.trim_start_matches('@').to_ascii_lowercase();
+    matches!(
+        word.as_str(),
+        "cd" | "chdir" | "pushd" | "set-location" | "push-location" | "sl"
+    )
+}
+
+/// The first script run by a command line whose file can be told.
+fn in_line(line: &str, dialect: Dialect, mut ctx: Ctx) -> Option<Target> {
     for words in split(line, dialect) {
-        let first = words[0].trim_start_matches('@').to_ascii_lowercase();
-        if matches!(first.as_str(), "cd" | "chdir" | "pushd" | "set-location") {
+        if changes_folder(&words[0]) {
             ctx.moved = true;
-        } else if let Some(script) = in_words(&words, dialect, &ctx) {
-            return Some(script);
+        } else if let Some(target) = in_words(&words, dialect, &ctx)
+            && (target.file.is_ok() || ctx.own.is_some())
+        {
+            return Some(target);
         }
     }
     None
@@ -219,28 +272,51 @@ fn is_script(word: &str) -> bool {
         .is_some_and(|e| TYPES.iter().any(|t| e.eq_ignore_ascii_case(t)))
 }
 
-/// The file behind a word, unless it cannot be told.
-fn locate(word: &str, ctx: &Ctx) -> Option<PathBuf> {
-    if !is_script(word) || (ctx.moved && !Path::new(word).is_absolute()) {
+/// The file behind a word, if it is a script.
+fn locate(word: &str, ctx: &Ctx) -> Option<Target> {
+    if !is_script(word) {
         return None;
     }
+    let word = match &ctx.own {
+        Some(own) => word.replace(OWN, &own.display().to_string()),
+        None => word.to_string(),
+    };
     // Collected again to drop the `.` of `./x`.
-    Some(ctx.cwd.join(word).components().collect())
+    let path: PathBuf = ctx.cwd.join(&word).components().collect();
+    let variable = ctx.own.is_some()
+        && (word.starts_with('~') || word.contains(['$', '%', '!']))
+        && !path.is_file();
+    let file = if variable {
+        Err(VARIABLE)
+    } else if ctx.moved && !Path::new(&word).is_absolute() {
+        Err(MOVED)
+    } else {
+        Ok(path)
+    };
+    Some(Target {
+        word,
+        file,
+        moved: ctx.moved,
+    })
 }
 
 /// The file run when a command starts with `word`.
-fn program(word: &str, dialect: Dialect, ctx: &Ctx) -> Option<PathBuf> {
-    let here = locate(word, ctx)?;
-    let bare = !word.contains(['/', '\\']);
-    // `cmd` looks in the folder before `PATH`; the others only in `PATH`.
-    if !bare || (dialect == Dialect::Cmd && here.is_file()) {
-        return Some(here);
+fn program(word: &str, dialect: Dialect, ctx: &Ctx) -> Option<Target> {
+    let mut target = locate(word, ctx)?;
+    let bare = !word.contains(['/', '\\', OWN]);
+    if let Ok(here) = &target.file
+        && bare
+        // `cmd` looks in the folder before `PATH`; the others only in `PATH`.
+        && !(dialect == Dialect::Cmd && here.is_file())
+        && let Ok(found) = which::which_in(word, ctx.path.as_ref(), &ctx.cwd)
+    {
+        target.file = Ok(found);
     }
-    Some(which::which_in(word, ctx.path.as_ref(), &ctx.cwd).unwrap_or(here))
+    Some(target)
 }
 
 /// The script run by one command: itself, or one given to an interpreter.
-fn in_words(words: &[String], dialect: Dialect, ctx: &Ctx) -> Option<PathBuf> {
+pub(crate) fn in_words(words: &[String], dialect: Dialect, ctx: &Ctx) -> Option<Target> {
     let (first, rest) = words.split_first()?;
     let first = first.trim_start_matches('@');
     // Words that only say how to run what follows.
@@ -279,7 +355,7 @@ fn in_words(words: &[String], dialect: Dialect, ctx: &Ctx) -> Option<PathBuf> {
 /// The script among an interpreter's arguments: the first that is not an option.
 /// After one of `no_file` the code is not in a file. One of `valued` takes the
 /// next word as its value.
-fn argument(args: &[String], no_file: &[&str], valued: &[&str], ctx: &Ctx) -> Option<PathBuf> {
+fn argument(args: &[String], no_file: &[&str], valued: &[&str], ctx: &Ctx) -> Option<Target> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if no_file.contains(&arg.as_str()) {
@@ -295,17 +371,17 @@ fn argument(args: &[String], no_file: &[&str], valued: &[&str], ctx: &Ctx) -> Op
 }
 
 /// A command given to a shell, as one word or as several.
-fn command_text(words: &[String], dialect: Dialect, ctx: &Ctx) -> Option<PathBuf> {
+fn command_text(words: &[String], dialect: Dialect, ctx: &Ctx) -> Option<Target> {
     match words {
         [one] => locate(one, ctx)
             // The whole word may be a path with spaces.
-            .filter(|path| path.is_file())
+            .filter(|target| target.file.as_ref().is_ok_and(|path| path.is_file()))
             .or_else(|| in_line(one, dialect, ctx.clone())),
         _ => in_words(words, dialect, ctx),
     }
 }
 
-fn after_cmd(args: &[String], ctx: &Ctx) -> Option<PathBuf> {
+fn after_cmd(args: &[String], ctx: &Ctx) -> Option<Target> {
     for (i, arg) in args.iter().enumerate() {
         if !arg.starts_with('/') {
             continue;
@@ -324,7 +400,7 @@ fn after_cmd(args: &[String], ctx: &Ctx) -> Option<PathBuf> {
     None
 }
 
-fn after_powershell(args: &[String], ctx: &Ctx) -> Option<PathBuf> {
+fn after_powershell(args: &[String], ctx: &Ctx) -> Option<Target> {
     let mut ctx = ctx.clone();
     let mut i = 0;
     while let Some(arg) = args.get(i) {
@@ -363,7 +439,7 @@ fn after_powershell(args: &[String], ctx: &Ctx) -> Option<PathBuf> {
     None
 }
 
-fn after_sh(args: &[String], ctx: &Ctx) -> Option<PathBuf> {
+fn after_sh(args: &[String], ctx: &Ctx) -> Option<Target> {
     let mut args = args.iter();
     let mut line = false;
     while let Some(arg) = args.next() {
@@ -397,7 +473,7 @@ mod tests {
     }
 
     fn found(command: &[&str]) -> Option<PathBuf> {
-        find(&spec(command, false))
+        find(&spec(command, false)).map(|(path, _)| path)
     }
 
     fn here(name: &str) -> Option<PathBuf> {
@@ -455,7 +531,7 @@ mod tests {
 
     #[test]
     fn finds_a_script_in_a_command_line() {
-        let in_shell = |line: &str| find(&spec(&[line], true));
+        let in_shell = |line: &str| find(&spec(&[line], true)).map(|(path, _)| path);
         assert_eq!(
             in_shell("echo a > log.py && python \"my x.py\" 2>&1"),
             here("my x.py")

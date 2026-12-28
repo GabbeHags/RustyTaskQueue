@@ -1,0 +1,493 @@
+//! The scripts that a script calls, as a tree. They are read and never run, so a
+//! call in a branch that is not taken is listed too. A relative path is relative
+//! to the folder the task runs in, not to the folder of the script that calls.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use crate::script::{self, Ctx, Dialect, OWN, Script, Target};
+
+/// A call further down than this is named and not read.
+const DEPTH: usize = 5;
+/// So that a tree cannot fill the disk or the page.
+const COUNT: usize = 32;
+const TOTAL: usize = 1024 * 1024;
+
+struct Walk {
+    as_now: bool,
+    /// Files already read, so that one is not shown twice and loops end.
+    seen: HashSet<PathBuf>,
+    count: usize,
+    bytes: usize,
+}
+
+/// The script at `path` with everything it calls.
+pub(crate) fn tree(path: &Path, ctx: Ctx, as_now: bool) -> Script {
+    let mut script = Script::read(path);
+    script.as_now = as_now;
+    let mut walk = Walk {
+        as_now,
+        seen: HashSet::from([identity(path)]),
+        count: 1,
+        bytes: script.text.as_ref().map_or(0, String::len),
+    };
+    walk.follow(&mut script, path, ctx, 1);
+    script
+}
+
+/// The same file by another name is the same script.
+fn identity(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+impl Walk {
+    fn follow(&mut self, script: &mut Script, path: &Path, mut ctx: Ctx, depth: usize) {
+        let extension = path.extension().and_then(|e| e.to_str());
+        // Calls inside other languages are not looked for.
+        let dialect = match extension.map(str::to_ascii_lowercase).as_deref() {
+            Some("cmd" | "bat") => Dialect::Cmd,
+            Some("ps1") => Dialect::PowerShell,
+            Some("sh" | "bash") => Dialect::Sh,
+            _ => return,
+        };
+        let Some(text) = script.text.clone() else {
+            return;
+        };
+        ctx.own = path.parent().map(Path::to_path_buf);
+        let mut listed = HashSet::new();
+        for line in lines(&text, dialect) {
+            for words in script::split(&line, dialect) {
+                let words = command(words, dialect);
+                let Some(first) = words.first() else {
+                    continue;
+                };
+                if script::changes_folder(first) {
+                    ctx.moved = true;
+                    continue;
+                }
+                let Some(target) = called(&words, dialect, &ctx) else {
+                    continue;
+                };
+                let name = match &target.file {
+                    Ok(file) => file.display().to_string(),
+                    Err(_) => target.word.clone(),
+                };
+                if !listed.insert(name.clone()) {
+                    continue;
+                }
+                let limit = if depth == DEPTH {
+                    Some(format!("scripts are followed {DEPTH} levels deep"))
+                } else if self.count == COUNT {
+                    Some(format!("a task shows at most {COUNT} scripts"))
+                } else if self.bytes >= TOTAL {
+                    Some(format!("a task shows at most {} KB", TOTAL / 1024))
+                } else {
+                    None
+                };
+                if let Some(limit) = limit {
+                    let note = format!("Not read, and nor are later calls here: {limit}.");
+                    script.calls.push(self.unread(name, note));
+                    return;
+                }
+                self.count += 1;
+                script.calls.push(self.child(target, name, &ctx, depth + 1));
+            }
+        }
+    }
+
+    fn unread(&self, path: String, note: String) -> Script {
+        Script {
+            path,
+            text: None,
+            note: Some(note),
+            as_now: self.as_now,
+            calls: Vec::new(),
+        }
+    }
+
+    fn child(&mut self, target: Target, name: String, ctx: &Ctx, depth: usize) -> Script {
+        let file = match target.file {
+            Ok(file) => file,
+            Err(why) => return self.unread(name, why.into()),
+        };
+        if !self.seen.insert(identity(&file)) {
+            return self.unread(name, "Shown elsewhere in this tree.".into());
+        }
+        let mut script = Script::read(&file);
+        script.as_now = self.as_now;
+        if !self.as_now && !file.exists() {
+            // Such as one that another script writes while the task runs.
+            script.note = Some("There was no such file when the task started.".into());
+        }
+        let length = script.text.as_ref().map_or(0, String::len);
+        if self.bytes + length > TOTAL {
+            let note = format!("Not shown: a task shows at most {} KB.", TOTAL / 1024);
+            return self.unread(name, note);
+        }
+        self.bytes += length;
+        let mut ctx = ctx.clone();
+        ctx.moved = target.moved;
+        self.follow(&mut script, &file, ctx, depth);
+        script
+    }
+}
+
+/// The lines of a script that may run something, with the ways to name its own
+/// folder replaced by `OWN`.
+fn lines(text: &str, dialect: Dialect) -> Vec<String> {
+    let continuation = match dialect {
+        Dialect::Cmd => '^',
+        Dialect::PowerShell => '`',
+        _ => '\\',
+    };
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    // The line that ends a block of text, which is not code.
+    let mut until: Option<String> = None;
+    for raw in text.lines() {
+        if let Some(end) = &until {
+            let trimmed = raw.trim_start();
+            let ended = match end.as_str() {
+                "#>" => trimmed.contains("#>"),
+                "'@" | "\"@" => trimmed.starts_with(end.as_str()),
+                _ => trimmed.trim_end() == end,
+            };
+            if ended {
+                until = None;
+            }
+            continue;
+        }
+        if let Some(start) = raw.trim_end().strip_suffix(continuation) {
+            line.push_str(start);
+            continue;
+        }
+        line.push_str(raw);
+        let done = std::mem::take(&mut line);
+        let start = done
+            .trim_start()
+            .trim_start_matches('@')
+            .to_ascii_lowercase();
+        match dialect {
+            Dialect::Cmd => {
+                if start.starts_with("::") || start.split_whitespace().next() == Some("rem") {
+                    continue;
+                }
+            }
+            Dialect::PowerShell => {
+                let end = done.trim_end();
+                if start.starts_with("<#") {
+                    if !start.contains("#>") {
+                        until = Some("#>".into());
+                    }
+                    continue;
+                } else if end.ends_with("@'") {
+                    until = Some("'@".into());
+                } else if end.ends_with("@\"") {
+                    until = Some("\"@".into());
+                }
+            }
+            _ => until = here_document(&done),
+        }
+        lines.push(own_folder(&done, dialect));
+    }
+    lines
+}
+
+/// The word that ends the here-document that a line of `sh` starts.
+fn here_document(line: &str) -> Option<String> {
+    let (before, after) = line.split_once("<<")?;
+    // `<<<` gives a word, and a comment starts nothing.
+    if after.starts_with('<') || before.trim_start().starts_with('#') {
+        return None;
+    }
+    let after = after.trim_start_matches('-').trim_start();
+    let word: String = after
+        .trim_start_matches(['\'', '"', '\\'])
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    // A number is a shift, as in `$((1 << 2))`.
+    word.starts_with(|c: char| !c.is_ascii_digit())
+        .then_some(word)
+}
+
+fn own_folder(line: &str, dialect: Dialect) -> String {
+    let own = OWN.to_string();
+    // A script written for Windows names folders with `\`.
+    let line = if cfg!(windows) || dialect == Dialect::Sh {
+        line.to_string()
+    } else {
+        line.replace('\\', "/")
+    };
+    match dialect {
+        // It ends in a separator of its own.
+        Dialect::Cmd => replace_any_case(&line, "%~dp0", &format!("{own}/")),
+        Dialect::PowerShell => {
+            let line = replace_any_case(&line, "${PSScriptRoot}", &own);
+            replace_any_case(&line, "$PSScriptRoot", &own)
+        }
+        _ => {
+            let mut line = line.replace("${0%/*}", &own);
+            for name in ["$0", "${BASH_SOURCE[0]}", "$BASH_SOURCE"] {
+                for form in [
+                    format!("$(dirname \"{name}\")"),
+                    format!("$(dirname -- \"{name}\")"),
+                    format!("$(dirname {name})"),
+                ] {
+                    line = line.replace(&form, &own);
+                }
+            }
+            line
+        }
+    }
+}
+
+fn replace_any_case(line: &str, from: &str, to: &str) -> String {
+    // Lower case ASCII keeps every position.
+    let lower = line.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut done = 0;
+    for (at, found) in lower.match_indices(&from.to_ascii_lowercase()) {
+        out.push_str(&line[done..at]);
+        out.push_str(to);
+        done = at + found.len();
+    }
+    out.push_str(&line[done..]);
+    out
+}
+
+/// The command among words that may start with a condition or a loop.
+fn command(mut words: Vec<String>, dialect: Dialect) -> Vec<String> {
+    if dialect == Dialect::PowerShell {
+        for word in &mut words {
+            *word = word.trim_matches(['{', '}']).to_string();
+        }
+        words.retain(|word| !word.is_empty());
+        // What a command gives may be kept in a variable.
+        if words.len() > 2 && words[0].starts_with('$') && words[1] == "=" {
+            words.drain(..2);
+        }
+    }
+    let mut skip = 0;
+    while let Some(word) = words.get(skip) {
+        let word = word.to_ascii_lowercase();
+        match word.as_str() {
+            "if" if dialect == Dialect::Cmd => {
+                // The condition can be many words, so look for what follows it.
+                let starts = |word: &String| {
+                    script::changes_folder(word)
+                        || ["call", "cmd", "powershell", "pwsh"]
+                            .iter()
+                            .any(|x| word.eq_ignore_ascii_case(x))
+                };
+                skip += words[skip..].iter().position(starts).unwrap_or(0);
+                break;
+            }
+            "if" | "then" | "do" | "else" | "elif" | "while" | "until" | "!" | "{" | "}" => {
+                skip += 1;
+            }
+            _ => break,
+        }
+    }
+    words.drain(..skip);
+    words
+}
+
+/// The script that one command of a script runs.
+fn called(words: &[String], dialect: Dialect, ctx: &Ctx) -> Option<Target> {
+    if dialect == Dialect::PowerShell
+        && let [join, folder, file, ..] = words
+        && join.eq_ignore_ascii_case("join-path")
+        && folder.len() == 1
+        && folder.starts_with(OWN)
+    {
+        return script::in_words(&[format!("{OWN}/{file}")], dialect, ctx);
+    }
+    script::in_words(words, dialect, ctx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Spec;
+
+    /// A folder of its own for one test, removed afterwards.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str, files: &[(&str, &str)]) -> Folder {
+            let folder =
+                std::env::temp_dir().join(format!("rtq-calls-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            for (file, text) in files {
+                let file = folder.join(file);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, text).unwrap();
+            }
+            Folder(folder)
+        }
+
+        /// The tree of the script a command runs in this folder.
+        fn read(&self, command: &[&str]) -> Script {
+            let spec = Spec {
+                command: command.iter().map(|w| w.to_string()).collect(),
+                cwd: self.0.display().to_string(),
+                ..Spec::default()
+            };
+            script::read(&spec, false).unwrap()
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Each script below the first, indented by its depth, by file name, and
+    /// with a `?` when it has no text.
+    fn names(script: &Script) -> Vec<String> {
+        let mut out = Vec::new();
+        for call in &script.calls {
+            let name = call.path.rsplit(['/', '\\']).next().unwrap();
+            let unread = if call.text.is_none() { "?" } else { "" };
+            out.push(format!("{name}{unread}"));
+            out.extend(names(call).iter().map(|x| format!(" {x}")));
+        }
+        out
+    }
+
+    #[test]
+    fn follows_a_batch_file() {
+        let folder = Folder::new(
+            "cmd",
+            &[
+                (
+                    "jobs/job.cmd",
+                    "@echo off\n\
+                     rem call no.cmd\n\
+                     :: call no.cmd\n\
+                     echo call no.cmd\n\
+                     call \"%~dp0next.cmd\" arg\n\
+                     if exist x.txt call branch.cmd\n\
+                     if \"%A%\"==\"1\" (\n  powershell -File tool.ps1\n) else call other.bat\n\
+                     call %~DP0next.cmd\n",
+                ),
+                ("jobs/next.cmd", "call here.cmd ^\n  arg\npython run.py\n"),
+                ("branch.cmd", ""),
+                ("here.cmd", ""),
+                ("run.py", "import os\nos.system('call no.cmd')\n"),
+            ],
+        );
+        let tree = folder.read(&["cmd", "/c", "jobs/job.cmd"]);
+        assert_eq!(
+            names(&tree),
+            [
+                "next.cmd",
+                " here.cmd",
+                " run.py",
+                "branch.cmd",
+                "tool.ps1?",
+                "other.bat?",
+            ]
+        );
+        assert_eq!(
+            tree.calls[2].note.as_deref(),
+            Some("There was no such file when the task started.")
+        );
+    }
+
+    #[test]
+    fn follows_powershell_and_sh() {
+        let folder = Folder::new(
+            "shells",
+            &[
+                (
+                    "s/a.ps1",
+                    "# don't call no.ps1\n\
+                     <#\n .\\no.ps1\n#>\n\
+                     $text = @'\n.\\no.ps1\n'@\n\
+                     . \"$PSScriptRoot/b.ps1\"\n\
+                     if ($x) { & .\\c.ps1 -Verbose }\n\
+                     . (Join-Path $PSScriptRoot 'd.ps1')\n\
+                     $out = sh e.sh\n",
+                ),
+                ("s/b.ps1", ""),
+                ("c.ps1", ""),
+                ("s/d.ps1", ""),
+                (
+                    "e.sh",
+                    "cat <<EOF\n./no.sh\nEOF\n\
+                     if true; then . \"$(dirname \"$0\")/f.sh\"; fi\n\
+                     bash g.sh # ./no.sh\n",
+                ),
+                ("f.sh", ""),
+                ("g.sh", ""),
+            ],
+        );
+        assert_eq!(
+            names(&folder.read(&["pwsh", "-File", "s/a.ps1"])),
+            ["b.ps1", "c.ps1", "d.ps1", "e.sh", " f.sh", " g.sh"]
+        );
+    }
+
+    #[test]
+    fn says_when_the_file_cannot_be_told() {
+        let folder = Folder::new(
+            "unknown",
+            &[
+                (
+                    "a.sh",
+                    "\"$TOOLS/x.sh\"\ncd sub\n./y.sh\n\"$(dirname \"$0\")/z.sh\"\n",
+                ),
+                ("z.sh", ""),
+            ],
+        );
+        let tree = folder.read(&["sh", "a.sh"]);
+        assert_eq!(names(&tree), ["x.sh?", "y.sh?", "z.sh"]);
+        assert!(tree.calls[0].note.as_ref().unwrap().contains("a variable"));
+        assert!(tree.calls[1].note.as_ref().unwrap().contains("of folder"));
+    }
+
+    #[test]
+    fn ends_loops_and_stops_at_the_limits() {
+        let many: String = (0..40).map(|i| format!("sh n{i}.sh\n")).collect();
+        let large = "#".repeat(250 * 1024);
+        let big: String = (0..6).map(|i| format!("sh big{i}.sh\n")).collect();
+        let bigs: Vec<String> = (0..6).map(|i| format!("big{i}.sh")).collect();
+        let mut files = vec![
+            ("loop.sh", "sh loop2.sh\n"),
+            ("loop2.sh", "sh loop.sh\n"),
+            ("1.sh", "sh 2.sh\n"),
+            ("2.sh", "sh 3.sh\n"),
+            ("3.sh", "sh 4.sh\n"),
+            ("4.sh", "sh 5.sh\n"),
+            ("5.sh", "sh 6.sh\n"),
+            ("6.sh", ""),
+            ("many.sh", many.as_str()),
+            ("big.sh", big.as_str()),
+        ];
+        files.extend(bigs.iter().map(|name| (name.as_str(), large.as_str())));
+        let folder = Folder::new("limits", &files);
+
+        let tree = folder.read(&["sh", "loop.sh"]);
+        assert_eq!(names(&tree), ["loop2.sh", " loop.sh?"]);
+
+        let tree = folder.read(&["sh", "1.sh"]);
+        assert_eq!(
+            names(&tree),
+            ["2.sh", " 3.sh", "  4.sh", "   5.sh", "    6.sh?"]
+        );
+
+        let tree = folder.read(&["sh", "many.sh"]);
+        assert_eq!(tree.calls.len(), COUNT);
+        let last = tree.calls.last().unwrap().note.as_ref().unwrap();
+        assert!(last.contains("at most 32 scripts"), "{last}");
+
+        let tree = folder.read(&["sh", "big.sh"]);
+        let shown = tree.calls.iter().filter(|c| c.text.is_some()).count();
+        assert_eq!(shown, 4);
+        let last = tree.calls.last().unwrap().note.as_ref().unwrap();
+        assert!(last.contains("at most 1024 KB"), "{last}");
+    }
+}

@@ -470,12 +470,33 @@ is either run directly or given to `cmd /c`, PowerShell, `sh`, `bash`, `python`,
 - A relative path is relative to the task's folder.
 - Instead of a file that is missing, larger than 256 KB or not text, there is a
   short note.
-- Only the script named in the command is shown, not scripts that it calls.
-- `rtq` does not expand variables or follow `cd`. With `%TEMP%\x.cmd` it looks
-  for a file of that literal name, and after `cd sub &&` only a full path is
-  shown.
+- In the command, `rtq` does not expand variables or follow `cd`. With
+  `%TEMP%\x.cmd` it looks for a file of that literal name, and after `cd sub &&`
+  only a full path is shown.
 
-A script can hold passwords. The copy is kept on disk and shown on the web page.
+#### Scripts that it calls
+
+The scripts that a `.cmd`, `.bat`, `.ps1`, `.sh` or `.bash` script calls are
+shown inside it, and the ones those call, as a tree. Each can be opened on its
+own. The copies are taken when the task starts, like the first one.
+
+- A call is found in the forms above, such as `call x.cmd`,
+  `powershell -File x.ps1`, `sh x.sh` or `. ./x.sh`. `rtq` reads the scripts and
+  does not run them, so a call in a branch that is not taken is shown too.
+- A relative path is relative to the task's folder, not to the folder of the
+  script that calls.
+- `%~dp0`, `$PSScriptRoot` and `$(dirname "$0")` are understood as the folder of
+  the script that uses them.
+- A call that uses another variable, or a relative path after a `cd`, is listed
+  with a note that the file cannot be told.
+- A script that another one writes while the task runs does not exist at the
+  start, so it has a note and no text.
+- Calls inside Python and JavaScript are not looked for.
+- A script is shown once. A tree shows at most 32 scripts, 5 levels deep and
+  1024 KB of text in all, with a note where it stops.
+
+Scripts can hold passwords. The copies are kept on disk and shown on the web
+page.
 
 ## The tray icon
 
@@ -517,13 +538,13 @@ Everything is in the folder `.rtq` in your home folder:
 | `tasks/<number>/task.json` | What was asked and how it went |
 | `tasks/<number>/env_file.json` | The variables of [its env file](#env-files), if it had one, hidden values left out |
 | `tasks/<number>/refusal.json` | A copy of the [refusal file](#refusing-commands) it was checked against, if there was one |
-| `tasks/<number>/script.json` | A copy of [the script it ran](#the-script-of-a-task), if it named one |
+| `tasks/<number>/script.json` | A copy of [the script it ran](#the-script-of-a-task), if it named one, and of those it calls |
 
 Nothing is deleted unless you set a [limit](#settings).
 
 **Secrets:** the values of a task's environment variables are saved in
 `task.json` until it finishes, and can be read in its view on the web page. Its
-command, its output and the copy of its script are kept for as long as the task
+command, its output and the copies of its scripts are kept for as long as the task
 is. Do not put passwords or tokens in the command itself or in a script; see
 [environment variables](#environment-variables).
 

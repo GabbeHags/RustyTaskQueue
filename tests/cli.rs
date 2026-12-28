@@ -348,7 +348,12 @@ fn the_script_of_a_task_is_kept_as_it_was_when_it_started() {
         ("job.sh", ["sh", "-e", "job.sh"])
     };
     let file = rtq.home.join(name);
-    std::fs::write(&file, "echo first-version\n").unwrap();
+    let inner = rtq.home.join(format!("inner-{name}"));
+    // Some shells are set not to look for a program in the current folder.
+    let call = if cfg!(windows) { "call .\\" } else { "sh ./" };
+    let calling = |version: &str| format!("echo {version}\n{call}inner-{name}\n");
+    std::fs::write(&inner, "echo called-script\n").unwrap();
+    std::fs::write(&file, calling("first-version")).unwrap();
     let blocker = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
     let id = rtq.ok(&["submit", "--", command[0], command[1], command[2]]);
     let url = rtq.ok(&["web", "--print"]);
@@ -367,14 +372,16 @@ fn the_script_of_a_task_is_kept_as_it_was_when_it_started() {
 
     // While the task waits, the file as it is now.
     assert!(script().contains("first-version"), "{}", script());
-    std::fs::write(&file, "echo second-version\n").unwrap();
+    std::fs::write(&file, calling("second-version")).unwrap();
     assert!(script().contains("second-version"), "{}", script());
     assert!(script().contains("\"as_now\":true"), "{}", script());
 
     rtq.ok(&["cancel", &blocker]);
     rtq.ok(&["wait", &id]);
     std::fs::remove_file(&file).unwrap();
+    std::fs::remove_file(&inner).unwrap();
     assert!(script().contains("second-version"), "{}", script());
+    assert!(script().contains("called-script"), "{}", script());
     assert!(script().contains("\"as_now\":false"), "{}", script());
     let copy = rtq.home.join("tasks").join(&id).join("script.json");
     assert!(copy.is_file());

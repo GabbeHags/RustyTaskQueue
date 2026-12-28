@@ -60,6 +60,7 @@ run the real program are in `tests/cli.rs`.
 | `envfile.rs` | The format of an env file |
 | `deny.rs` | The patterns of commands that are refused |
 | `script.rs` | Which script a command runs, and reading it |
+| `calls.rs` | The scripts that a script calls |
 | `ipc.rs` | Messages to and from the background process |
 
 ## Rules the design depends on

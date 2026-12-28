@@ -211,13 +211,12 @@ impl Daemon {
         script::shown(&task, self.store.load_script(id))
     }
 
-    /// Copies the task's script, before it can change or disappear.
+    /// Copies the task's script and those it calls, before they can change or
+    /// disappear.
     fn keep_script(&self, id: u64, spec: &Spec) {
-        let Some(path) = script::find(spec) else {
+        let Some(copy) = script::read(spec, false) else {
             return;
         };
-        let mut copy = Script::read(&path);
-        copy.as_now = false;
         if let Err(e) = self.store.save_script(id, &copy) {
             eprintln!("rtq: cannot keep the script of task {id}: {e:#}");
         }

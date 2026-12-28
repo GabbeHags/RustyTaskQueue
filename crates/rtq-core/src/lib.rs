@@ -2,6 +2,7 @@
 //! process that runs them. The command line, the web page and the tray icon are
 //! built on this and it knows nothing about them.
 
+mod calls;
 pub mod client;
 pub mod daemon;
 pub mod deny;
