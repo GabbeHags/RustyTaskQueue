@@ -111,27 +111,10 @@ queue or settings.
 powershell -ExecutionPolicy Bypass -File scripts/mutants.ps1 -j 4
 ```
 
-A whole run takes hours and holds the queue if it is one task. Queue it in 100
-parts instead, so that other tasks get in between:
-
-```powershell
-New-Item -ItemType Directory -Force ../mutants-results
-```
-
-```powershell
-0..99 | ForEach-Object { rtq submit --priority low --name "mutants $_/100" -- powershell -ExecutionPolicy Bypass -File scripts/mutants.ps1 -j 4 --shard "$_/100" --output "../mutants-results/$_" }
-```
-
-The changes no test noticed are then listed by:
-
-```powershell
-Get-Content ../mutants-results/*/mutants.out/missed.txt
-```
-
-To run one part only, give the script `--shard 0/100`, or any part up to
-`99/100`. `-j` sets how many changes are tried at once, and
-`--file crates/rtq-core/src/sched.rs` tries one file only. The script is for
-Windows.
+A whole run takes hours. `-j` sets how many changes are tried at once, and
+`--file crates/rtq-core/src/sched.rs` tries one file only. A run can also be
+split into shards, such as `--shard 0/8`. The results are in `mutants.out/`. The
+script is for Windows.
 
 ## Open a pull request
 
