@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Spec, State, Task};
+use crate::wrappers;
 
 /// A larger script is not shown, so that a task cannot fill the disk or the page.
 const LIMIT: usize = 256 * 1024;
@@ -19,6 +20,7 @@ pub(crate) const OWN: char = '\u{1}';
 
 const MOVED: &str = "rtq cannot tell which file this is, as it follows a change of folder.";
 const VARIABLE: &str = "rtq cannot tell which file this is, as its name uses a variable.";
+const HIDDEN: &str = "rtq cannot tell which script this starts, as it cannot read the arguments.";
 
 const TYPES: [&str; 7] = ["cmd", "bat", "ps1", "sh", "bash", "py", "js"];
 
@@ -190,11 +192,22 @@ pub(crate) fn split(line: &str, dialect: Dialect) -> Vec<Vec<String>> {
     let mut quote = None;
     // After `<` or `>` come file names that are written or read, not run.
     let mut redirected = false;
+    // Only quotes tell the title that `start` takes from a command.
+    let (mut quoted, mut titled) = (false, false);
     let mut chars = line.chars().peekable();
     loop {
         let c = chars.next();
         match (c, quote) {
-            (Some(c), Some(q)) if c == q => quote = None,
+            (Some(c), Some(q)) if c == q => {
+                quote = None;
+                // `""` on its own is a word too, as in `if "%X%"==""`.
+                if dialect == Dialect::Cmd
+                    && (word.is_empty() || word.ends_with("=="))
+                    && chars.peek().is_none_or(|c| c.is_whitespace())
+                {
+                    word.push_str("\"\"");
+                }
+            }
             (Some('\\'), q) if dialect == Dialect::Sh && q != Some('\'') => match chars.peek() {
                 Some(&next) if q.is_none() || matches!(next, '"' | '\\') => {
                     word.push(next);
@@ -203,8 +216,22 @@ pub(crate) fn split(line: &str, dialect: Dialect) -> Vec<Vec<String>> {
                 _ => word.push('\\'),
             },
             (Some(c), Some(_)) => word.push(c),
-            (Some('"'), None) => quote = Some('"'),
+            (Some('"'), None) => {
+                quoted |= word.is_empty();
+                quote = Some('"');
+            }
             (Some('\''), None) if dialect != Dialect::Cmd => quote = Some('\''),
+            // A block of PowerShell holds commands of its own, while `${x}` is
+            // a variable.
+            (Some('{'), None) if dialect == Dialect::PowerShell && word.ends_with('$') => {
+                word.push('{');
+                for c in chars.by_ref() {
+                    word.push(c);
+                    if c == '}' {
+                        break;
+                    }
+                }
+            }
             // A comment, which may hold quotes that are never closed.
             (Some('#'), None)
                 if word.is_empty() && matches!(dialect, Dialect::Sh | Dialect::PowerShell) =>
@@ -215,6 +242,7 @@ pub(crate) fn split(line: &str, dialect: Dialect) -> Vec<Vec<String>> {
                 let ends_command = match c {
                     None | Some('&' | '|' | '\n' | '(' | ')') => true,
                     Some(';') => dialect != Dialect::Cmd,
+                    Some('{' | '}') => dialect == Dialect::PowerShell,
                     _ => false,
                 };
                 let redirects = matches!(c, Some('<' | '>'));
@@ -225,12 +253,18 @@ pub(crate) fn split(line: &str, dialect: Dialect) -> Vec<Vec<String>> {
                 if !word.is_empty() {
                     let done = std::mem::take(&mut word);
                     if !redirected {
-                        words.push(done);
+                        if dialect == Dialect::Cmd && quoted && !titled && awaits_title(&words) {
+                            titled = true;
+                        } else {
+                            words.push(done);
+                        }
                     }
                 }
+                quoted = false;
                 redirected |= redirects;
                 if ends_command {
                     redirected = false;
+                    titled = false;
                     if !words.is_empty() {
                         commands.push(std::mem::take(&mut words));
                     }
@@ -243,6 +277,91 @@ pub(crate) fn split(line: &str, dialect: Dialect) -> Vec<Vec<String>> {
     }
 }
 
+/// Whether the words so far are a `start` with nothing to run yet.
+fn awaits_title(words: &[String]) -> bool {
+    let start = words
+        .iter()
+        .rposition(|w| w.trim_start_matches('@').eq_ignore_ascii_case("start"));
+    start.is_some_and(|at| {
+        let mut rest = words[at + 1..].iter();
+        while let Some(word) = rest.next() {
+            if word.eq_ignore_ascii_case("/d") {
+                rest.next();
+            } else if !word.starts_with('/') {
+                return false;
+            }
+        }
+        true
+    })
+}
+
+/// Words that a shell carries out itself, so no file and no process is ever seen
+/// for them.
+pub(crate) fn builtin(word: &str, dialect: Dialect) -> bool {
+    let word = word.to_ascii_lowercase();
+    let list: &[&str] = match dialect {
+        Dialect::Cmd => &[
+            "assoc", "break", "call", "cd", "chdir", "cls", "color", "copy", "date", "del", "dir",
+            "echo", "echo.", "else", "endlocal", "erase", "exit", "for", "ftype", "goto", "if",
+            "md", "mkdir", "mklink", "move", "path", "pause", "popd", "prompt", "pushd", "rd",
+            "rem", "ren", "rename", "rmdir", "set", "setlocal", "shift", "start", "time", "title",
+            "type", "ver", "verify", "vol",
+        ],
+        Dialect::PowerShell => &[
+            ".", "break", "catch", "cd", "continue", "default", "echo", "else", "elseif", "exit",
+            "finally", "for", "foreach", "function", "if", "param", "popd", "pushd", "return",
+            "switch", "throw", "try", "while",
+        ],
+        _ => &[
+            ".", ":", "[", "[[", "case", "cd", "do", "done", "echo", "elif", "else", "esac",
+            "eval", "exec", "exit", "export", "false", "fi", "for", "function", "if", "local",
+            "popd", "printf", "pushd", "pwd", "read", "return", "set", "shift", "source", "test",
+            "then", "trap", "true", "unset", "wait", "while",
+        ],
+    };
+    // PowerShell's own commands are named as a verb and a noun.
+    let cmdlet = dialect == Dialect::PowerShell
+        && word.split_once('-').is_some_and(|(verb, _)| {
+            [
+                "add",
+                "clear",
+                "convertfrom",
+                "convertto",
+                "copy",
+                "export",
+                "foreach",
+                "get",
+                "import",
+                "invoke",
+                "join",
+                "measure",
+                "move",
+                "new",
+                "out",
+                "push",
+                "pop",
+                "read",
+                "remove",
+                "rename",
+                "resolve",
+                "select",
+                "set",
+                "sort",
+                "split",
+                "start",
+                "stop",
+                "test",
+                "wait",
+                "where",
+                "write",
+            ]
+            .contains(&verb)
+        });
+    // The labels of a `switch` are often numbers.
+    let number = dialect == Dialect::PowerShell && word.parse::<f64>().is_ok();
+    cmdlet || number || list.contains(&word.as_str()) || word.starts_with(['{', '}', '['])
+}
+
 pub(crate) fn changes_folder(word: &str) -> bool {
     let word = word.trim_start_matches('@').to_ascii_lowercase();
     matches!(
@@ -253,7 +372,7 @@ pub(crate) fn changes_folder(word: &str) -> bool {
 
 /// The first script run by a command line whose file can be told.
 fn in_line(line: &str, dialect: Dialect, mut ctx: Ctx) -> Option<Target> {
-    for words in split(line, dialect) {
+    for words in crate::calls::statements(line, dialect) {
         if changes_folder(&words[0]) {
             ctx.moved = true;
         } else if let Some(target) = in_words(&words, dialect, &ctx)
@@ -286,18 +405,71 @@ fn locate(word: &str, ctx: &Ctx) -> Option<Target> {
     let variable = ctx.own.is_some()
         && (word.starts_with('~') || word.contains(['$', '%', '!']))
         && !path.is_file();
-    let file = if variable {
-        Err(VARIABLE)
-    } else if ctx.moved && !Path::new(&word).is_absolute() {
+    if variable {
+        return Some(Target {
+            word,
+            file: Err(VARIABLE),
+            moved: ctx.moved,
+        });
+    }
+    Some(target(word, path, ctx))
+}
+
+/// A script that is named without its extension, or has none. It has to be
+/// there, as the word could as well name a program.
+fn unnamed(word: &str, dialect: Dialect, sourced: bool, ctx: &Ctx) -> Option<Target> {
+    let word = match &ctx.own {
+        Some(own) => word.replace(OWN, &own.display().to_string()),
+        // The command of a task is only looked at where a shell reads it.
+        None if dialect == Dialect::Direct => return None,
+        None => word.to_string(),
+    };
+    let separated = word.contains(['/', '\\']);
+    let extensions: &[&str] = match dialect {
+        // `cmd` runs its own commands even where a file has the same name.
+        Dialect::Cmd if !builtin(&word, dialect) && !word.starts_with(':') => &["bat", "cmd"],
+        // These run nothing from the folder by a name alone.
+        Dialect::PowerShell if separated => &["ps1", "bat", "cmd"],
+        Dialect::Sh if sourced || separated => &[""],
+        _ => return None,
+    };
+    let path: PathBuf = ctx.cwd.join(&word).components().collect();
+    if path.extension().is_some() {
+        return None;
+    }
+    let extension = extensions.iter().copied().find(|extension| {
+        let file = path.with_extension(extension);
+        // A program of the same name is run before a batch file.
+        let program = matches!(*extension, "bat" | "cmd")
+            && ["com", "exe"]
+                .iter()
+                .any(|e| path.with_extension(e).is_file());
+        file.is_file() && !program && (!extension.is_empty() || sourced || has_shebang(&file))
+    })?;
+    let word = if extension.is_empty() {
+        word
+    } else {
+        format!("{word}.{extension}")
+    };
+    Some(target(word, path.with_extension(extension), ctx))
+}
+
+fn has_shebang(path: &Path) -> bool {
+    let mut start = [0; 2];
+    File::open(path).is_ok_and(|mut file| file.read_exact(&mut start).is_ok()) && &start == b"#!"
+}
+
+fn target(word: String, path: PathBuf, ctx: &Ctx) -> Target {
+    let file = if ctx.moved && !Path::new(&word).is_absolute() {
         Err(MOVED)
     } else {
         Ok(path)
     };
-    Some(Target {
+    Target {
         word,
         file,
         moved: ctx.moved,
-    })
+    }
 }
 
 /// The file run when a command starts with `word`.
@@ -317,16 +489,44 @@ fn program(word: &str, dialect: Dialect, ctx: &Ctx) -> Option<Target> {
 
 /// The script run by one command: itself, or one given to an interpreter.
 pub(crate) fn in_words(words: &[String], dialect: Dialect, ctx: &Ctx) -> Option<Target> {
+    run(words, dialect, false, ctx)
+}
+
+/// `sourced` is set after `.` or `source`.
+fn run(words: &[String], dialect: Dialect, sourced: bool, ctx: &Ctx) -> Option<Target> {
     let (first, rest) = words.split_first()?;
     let first = first.trim_start_matches('@');
     // Words that only say how to run what follows.
-    if matches!(first, "call" | "." | "source" | "exec")
+    if matches!(first, "." | "source") {
+        return run(rest, dialect, true, ctx);
+    }
+    if matches!(first, "call" | "exec")
         || (dialect == Dialect::Sh && first.contains('=') && !first.contains('/'))
     {
-        return in_words(rest, dialect, ctx);
+        return run(rest, dialect, sourced, ctx);
     }
     if is_script(first) {
         return program(first, dialect, ctx);
+    }
+    let inner = wrappers::inner(words, dialect);
+    if let Some(word) = inner.hidden {
+        return Some(Target {
+            word,
+            file: Err(HIDDEN),
+            moved: ctx.moved,
+        });
+    }
+    if inner.words != words {
+        let mut ctx = ctx.clone();
+        ctx.moved |= inner.moved;
+        return run(&inner.words, dialect, sourced, &ctx);
+    }
+    // The name of the variable that holds where `cmd` is.
+    if ["%comspec%", "!comspec!", "$env:comspec"]
+        .iter()
+        .any(|x| first.eq_ignore_ascii_case(x))
+    {
+        return after_cmd(rest, ctx);
     }
     let name = first.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
     let name = name.strip_suffix(".exe").unwrap_or(&name);
@@ -348,7 +548,7 @@ pub(crate) fn in_words(words: &[String], dialect: Dialect, ctx: &Ctx) -> Option<
         _ if versioned("python") || versioned("pythonw") => {
             argument(rest, &["-c", "-m"], &["-W", "-X"], ctx)
         }
-        _ => None,
+        _ => unnamed(first, dialect, sourced, ctx),
     }
 }
 
@@ -452,7 +652,8 @@ fn after_sh(args: &[String], ctx: &Ctx) -> Option<Target> {
             return if line {
                 in_line(arg, Dialect::Sh, ctx.clone())
             } else {
-                locate(arg, ctx)
+                // `sh` runs a file whatever it is called.
+                locate(arg, ctx).or_else(|| unnamed(arg, Dialect::Sh, true, ctx))
             };
         }
     }

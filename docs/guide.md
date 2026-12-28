@@ -673,12 +673,24 @@ own. The copies are taken when the task starts, like the first one.
 - A call is found in the forms above, such as `call x.cmd`,
   `powershell -File x.ps1`, `sh x.sh` or `. ./x.sh`. `rtq` reads the scripts and
   does not run them, so a call in a branch that is not taken is shown too.
+- It is found behind `if`, `start`, `%ComSpec% /c`, `Start-Process`,
+  `Invoke-Expression`, `Invoke-Command -FilePath`, `eval`, `nohup`, `time`,
+  `env`, `timeout`, `sudo`, `nice`, `command` and `xargs` too. When the
+  arguments of `Start-Process` are in an array or a variable, the call is listed
+  with a note.
+- A script can be named without its extension, as in `call x` or `& .\x`, and a
+  file without one, as in `./x`, when it starts with `#!`. The file has to be
+  there when the task starts.
 - A relative path is relative to the task's folder, not to the folder of the
   script that calls.
 - `%~dp0`, `$PSScriptRoot` and `$(dirname "$0")` are understood as the folder of
   the script that uses them.
 - A call that uses another variable, or a relative path after a `cd`, is listed
   with a note that the file cannot be told.
+- A `cd` in a called script counts for the caller too after `call` in a batch
+  file, after `.` or `source` in `sh`, and after any call of a `.ps1` file within
+  PowerShell. It does not after a `setlocal`, or from a script run as a process
+  of its own.
 - A script that another one writes while the task runs does not exist at the
   start, so it has a note and no text.
 - Calls inside Python and JavaScript are not looked for.

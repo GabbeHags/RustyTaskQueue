@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::script::{self, Ctx, Dialect, OWN, Script, Target};
+use crate::wrappers;
 
 /// A call further down than this is named and not read.
 const DEPTH: usize = 5;
@@ -16,8 +17,8 @@ const TOTAL: usize = 1024 * 1024;
 struct Walk {
     as_now: bool,
     /// Files already read, so that one is not shown twice and loops end, each
-    /// with the name it was shown by.
-    seen: HashMap<PathBuf, String>,
+    /// with the name it was shown by and whether it changes the folder.
+    seen: HashMap<PathBuf, (String, bool)>,
     count: usize,
     bytes: usize,
 }
@@ -28,7 +29,7 @@ pub(crate) fn tree(path: &Path, ctx: Ctx, as_now: bool) -> Script {
     script.as_now = as_now;
     let mut walk = Walk {
         as_now,
-        seen: HashMap::from([(identity(path), script.path.clone())]),
+        seen: HashMap::from([(identity(path), (script.path.clone(), false))]),
         count: 1,
         bytes: script.text.as_ref().map_or(0, String::len),
     };
@@ -42,53 +43,84 @@ fn identity(path: &Path) -> PathBuf {
 }
 
 impl Walk {
-    fn follow(&mut self, script: &mut Script, path: &Path, mut ctx: Ctx, depth: usize) {
-        let Some(dialect) = dialect_of(path) else {
-            return;
-        };
+    /// Reads the calls of a script, and says whether it leaves whoever runs it
+    /// in another folder.
+    fn follow(&mut self, script: &mut Script, path: &Path, mut ctx: Ctx, depth: usize) -> bool {
         let Some(text) = script.text.clone() else {
-            return;
+            return false;
+        };
+        let Some(dialect) = language(path, &text) else {
+            return false;
         };
         ctx.own = path.parent().map(Path::to_path_buf);
         let mut listed = std::collections::HashSet::new();
+        let mut full = false;
+        let mut changed = false;
+        // The folder as it was before each `pushd` and `setlocal`.
+        let mut pushed = Vec::new();
+        let mut local = Vec::new();
         for line in lines(&text, dialect) {
-            for words in script::split(&line, dialect) {
-                let words = command(words, dialect);
-                let Some(first) = words.first() else {
-                    continue;
+            for words in statements(&line, dialect) {
+                let first = words[0].trim_start_matches('@').to_ascii_lowercase();
+                let before = (ctx.moved, changed);
+                let restored = match first.as_str() {
+                    "popd" | "pop-location" => Some(pushed.pop()),
+                    "endlocal" if dialect == Dialect::Cmd => Some(local.pop()),
+                    _ => None,
                 };
-                if script::changes_folder(first) {
-                    ctx.moved = true;
+                if let Some(restored) = restored {
+                    if let Some((moved, was)) = restored {
+                        (ctx.moved, changed) = (moved, was);
+                    }
+                    continue;
+                }
+                if dialect == Dialect::Cmd && first == "setlocal" {
+                    local.push(before);
+                    continue;
+                }
+                if script::changes_folder(&first) {
+                    if matches!(first.as_str(), "pushd" | "push-location") {
+                        pushed.push(before);
+                    }
+                    (ctx.moved, changed) = (true, true);
                     continue;
                 }
                 let Some(target) = called(&words, dialect, &ctx) else {
                     continue;
                 };
+                let carries = carries(&words, dialect, &target);
                 let name = match &target.file {
                     Ok(file) => file.display().to_string(),
                     Err(_) => target.word.clone(),
                 };
-                if !listed.insert(name.clone()) {
-                    continue;
+                let identity = target.file.as_ref().ok().map(|file| identity(file));
+                if !full && listed.insert(name.clone()) {
+                    let limit = if depth == DEPTH {
+                        Some(format!("scripts are followed {DEPTH} levels deep"))
+                    } else if self.count == COUNT {
+                        Some(format!("a task shows at most {COUNT} scripts"))
+                    } else if self.bytes >= TOTAL {
+                        Some(format!("a task shows at most {} KB", TOTAL / 1024))
+                    } else {
+                        None
+                    };
+                    if let Some(limit) = limit {
+                        let note = format!("Not read, and nor are later calls here: {limit}.");
+                        script.calls.push(self.unread(name, note));
+                        full = true;
+                    } else {
+                        self.count += 1;
+                        script.calls.push(self.child(target, name, &ctx, depth + 1));
+                    }
                 }
-                let limit = if depth == DEPTH {
-                    Some(format!("scripts are followed {DEPTH} levels deep"))
-                } else if self.count == COUNT {
-                    Some(format!("a task shows at most {COUNT} scripts"))
-                } else if self.bytes >= TOTAL {
-                    Some(format!("a task shows at most {} KB", TOTAL / 1024))
-                } else {
-                    None
-                };
-                if let Some(limit) = limit {
-                    let note = format!("Not read, and nor are later calls here: {limit}.");
-                    script.calls.push(self.unread(name, note));
-                    return;
+                let moves = identity.and_then(|identity| self.seen.get(&identity));
+                if carries && moves.is_some_and(|(_, moves)| *moves) {
+                    (ctx.moved, changed) = (true, true);
                 }
-                self.count += 1;
-                script.calls.push(self.child(target, name, &ctx, depth + 1));
             }
         }
+        // What `setlocal` saved comes back when the batch file ends.
+        local.first().map_or(changed, |(_, was)| *was)
     }
 
     fn unread(&self, path: String, note: String) -> Script {
@@ -107,11 +139,11 @@ impl Walk {
             Err(why) => return self.unread(name, why.into()),
         };
         let identity = identity(&file);
-        if let Some(first) = self.seen.get(&identity) {
+        if let Some((first, _)) = self.seen.get(&identity) {
             // Under the first name, so that both are known to be one script.
             return self.unread(first.clone(), "Shown elsewhere in this tree.".into());
         }
-        self.seen.insert(identity, name.clone());
+        self.seen.insert(identity.clone(), (name.clone(), false));
         let mut script = Script::read(&file);
         script.as_now = self.as_now;
         if !self.as_now && !file.exists() {
@@ -126,7 +158,11 @@ impl Walk {
         self.bytes += length;
         let mut ctx = ctx.clone();
         ctx.moved = target.moved;
-        self.follow(&mut script, &file, ctx, depth);
+        if self.follow(&mut script, &file, ctx, depth)
+            && let Some(seen) = self.seen.get_mut(&identity)
+        {
+            seen.1 = true;
+        }
         script
     }
 }
@@ -141,6 +177,72 @@ pub(crate) fn dialect_of(path: &Path) -> Option<Dialect> {
         "sh" | "bash" => Some(Dialect::Sh),
         _ => None,
     }
+}
+
+/// The language of a script, going by its first line when its name does not say.
+pub(crate) fn language(path: &Path, text: &str) -> Option<Dialect> {
+    if path.extension().is_some() {
+        return dialect_of(path);
+    }
+    // Without a `#!` it was read into the shell that called it.
+    let shell = text.strip_prefix("#!").is_none_or(|rest| {
+        let line = rest.lines().next().unwrap_or_default();
+        line.split(['/', ' ', '\t'])
+            .any(|word| matches!(word, "sh" | "bash" | "dash" | "zsh"))
+    });
+    shell.then_some(Dialect::Sh)
+}
+
+/// Whether the folder that the called script ends in is the caller's too.
+fn carries(words: &[String], dialect: Dialect, target: &Target) -> bool {
+    let first = words[0].trim_start_matches('@').to_ascii_lowercase();
+    let kind = target.file.as_ref().ok().and_then(|file| dialect_of(file));
+    match dialect {
+        // Without `call` the caller does not go on at all.
+        Dialect::Cmd => first == "call" && kind == Some(Dialect::Cmd),
+        // A script runs in the session of its caller, however it is named.
+        Dialect::PowerShell => {
+            kind == Some(Dialect::PowerShell)
+                && wrappers::inner(words, dialect).words == words
+                && !["powershell", "pwsh"]
+                    .iter()
+                    .any(|x| first.trim_end_matches(".exe").ends_with(x))
+        }
+        _ => matches!(first.as_str(), "." | "source"),
+    }
+}
+
+/// The commands of one line of a script, each without its conditions, and with
+/// what `eval` and `Invoke-Expression` are given read as commands too.
+pub(crate) fn statements(line: &str, dialect: Dialect) -> Vec<Vec<String>> {
+    let mut statements = Vec::new();
+    for words in script::split(line, dialect) {
+        let words = command(words, dialect);
+        let Some(first) = words.first() else {
+            continue;
+        };
+        let text = match dialect {
+            Dialect::Sh if first == "eval" => Some(words[1..].join(" ")),
+            Dialect::PowerShell
+                if first.eq_ignore_ascii_case("iex")
+                    || first.eq_ignore_ascii_case("invoke-expression") =>
+            {
+                words[1..]
+                    .iter()
+                    .find(|word| !word.starts_with('-'))
+                    .cloned()
+            }
+            _ => None,
+        };
+        match text {
+            // The text is shorter than the line it was in, so this ends.
+            Some(text) if text.len() < line.len() => {
+                statements.extend(self::statements(&text, dialect));
+            }
+            _ => statements.push(words),
+        }
+    }
+    statements
 }
 
 /// The lines of a script that may run something, with the ways to name its own
@@ -269,30 +371,19 @@ fn replace_any_case(line: &str, from: &str, to: &str) -> String {
 
 /// The command among words that may start with a condition or a loop.
 pub(crate) fn command(mut words: Vec<String>, dialect: Dialect) -> Vec<String> {
-    if dialect == Dialect::PowerShell {
-        for word in &mut words {
-            *word = word.trim_matches(['{', '}']).to_string();
-        }
-        words.retain(|word| !word.is_empty());
-        // What a command gives may be kept in a variable.
-        if words.len() > 2 && words[0].starts_with('$') && words[1] == "=" {
-            words.drain(..2);
-        }
+    // What a command gives may be kept in a variable.
+    if dialect == Dialect::PowerShell
+        && words.len() > 2
+        && words[0].starts_with('$')
+        && words[1] == "="
+    {
+        words.drain(..2);
     }
     let mut skip = 0;
     while let Some(word) = words.get(skip) {
-        let word = word.to_ascii_lowercase();
-        match word.as_str() {
-            "if" if dialect == Dialect::Cmd => {
-                // The condition can be many words, so look for what follows it.
-                let starts = |word: &String| {
-                    script::changes_folder(word)
-                        || ["call", "cmd", "powershell", "pwsh"]
-                            .iter()
-                            .any(|x| word.eq_ignore_ascii_case(x))
-                };
-                skip += words[skip..].iter().position(starts).unwrap_or(0);
-                break;
+        match word.to_ascii_lowercase().as_str() {
+            "if" | "@if" if dialect == Dialect::Cmd => {
+                skip += wrappers::condition(&words[skip..]);
             }
             "if" | "then" | "do" | "else" | "elif" | "while" | "until" | "!" | "{" | "}" => {
                 skip += 1;
@@ -458,6 +549,106 @@ mod tests {
         assert_eq!(names(&tree), ["x.sh?", "y.sh?", "z.sh"]);
         assert!(tree.calls[0].note.as_ref().unwrap().contains("a variable"));
         assert!(tree.calls[1].note.as_ref().unwrap().contains("of folder"));
+    }
+
+    #[test]
+    fn a_change_of_folder_carries_back_to_the_caller() {
+        let folder = Folder::new(
+            "carried",
+            &[
+                ("moves.cmd", "cd sub\n"),
+                ("deeper.cmd", "call moves.cmd\n"),
+                ("local.cmd", "setlocal\ncd sub\n"),
+                ("ended.cmd", "setlocal\ncd sub\nendlocal\n"),
+                ("back.cmd", "pushd sub\npopd\n"),
+                ("x.cmd", ""),
+                ("moves.sh", "cd sub\n"),
+                ("x.sh", ""),
+                ("moves.ps1", "Set-Location sub\n"),
+                ("x.ps1", ""),
+            ],
+        );
+        // Whether the file of the last call can still be told.
+        let told = |file: &str, text: &str| {
+            std::fs::write(folder.0.join(file), text).unwrap();
+            let command: &[&str] = match dialect_of(Path::new(file)) {
+                Some(Dialect::Cmd) => &["cmd", "/c", file],
+                Some(Dialect::PowerShell) => &["pwsh", "-File", file],
+                _ => &["sh", file],
+            };
+            let tree = folder.read(command);
+            tree.calls.last().unwrap().text.is_some()
+        };
+        for (called, carried) in [
+            ("call moves.cmd", true),
+            ("call deeper.cmd", true),
+            ("call local.cmd", false),
+            ("call ended.cmd", false),
+            ("call back.cmd", false),
+            ("cmd /c moves.cmd", false),
+            ("start /wait moves.cmd", false),
+        ] {
+            let text = format!("{called}\ncall x.cmd\n");
+            assert_eq!(told("job.cmd", &text), !carried, "{called}");
+        }
+        for (called, carried) in [
+            (". ./moves.sh", true),
+            ("source ./moves.sh", true),
+            ("sh moves.sh", false),
+            ("./moves.sh", false),
+        ] {
+            let text = format!("{called}\n./x.sh\n");
+            assert_eq!(told("job.sh", &text), !carried, "{called}");
+        }
+        for (called, carried) in [
+            (". .\\moves.ps1", true),
+            ("& .\\moves.ps1", true),
+            ("powershell -File moves.ps1", false),
+            (
+                "Start-Process powershell -ArgumentList '-File','moves.ps1'",
+                false,
+            ),
+        ] {
+            let text = format!("{called}\n.\\x.ps1\n");
+            assert_eq!(told("job.ps1", &text), !carried, "{called}");
+        }
+    }
+
+    #[test]
+    fn says_when_start_process_hides_the_script() {
+        let folder = Folder::new(
+            "hidden",
+            &[(
+                "a.ps1",
+                "Start-Process powershell -ArgumentList $arguments\n",
+            )],
+        );
+        let tree = folder.read(&["pwsh", "-File", "a.ps1"]);
+        let note = tree.calls[0].note.as_ref().unwrap();
+        assert!(note.contains("cannot read the arguments"), "{note}");
+    }
+
+    #[test]
+    fn a_word_without_an_extension_is_a_script_only_when_one_is_there() {
+        let folder = Folder::new(
+            "unnamed",
+            &[
+                ("job.cmd", "echo x\ncargo build\nbuild\nboth\ncall :label\n"),
+                ("echo.cmd", ""),
+                ("both.exe", ""),
+                ("both.cmd", ""),
+                ("job.sh", "./tool\n./data\nbuild\nsh data\n"),
+                ("tool", "#!/bin/sh\n"),
+                ("data", ""),
+                ("build.cmd", ""),
+                ("build", "#!/bin/sh\n"),
+            ],
+        );
+        assert_eq!(
+            names(&folder.read(&["cmd", "/c", "job.cmd"])),
+            ["build.cmd"]
+        );
+        assert_eq!(names(&folder.read(&["sh", "job.sh"])), ["tool", "data"]);
     }
 
     #[test]
