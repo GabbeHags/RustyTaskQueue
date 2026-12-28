@@ -2,6 +2,10 @@
 //! process that runs them. The command line, the web page and the tray icon are
 //! built on this and it knows nothing about them.
 
+/// The version of the program, with the commit it was built from when the
+/// sources had git information. Here so that every front end says the same.
+pub const VERSION: &str = env!("RTQ_VERSION");
+
 mod calls;
 pub mod client;
 pub mod daemon;

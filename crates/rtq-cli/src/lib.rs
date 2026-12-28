@@ -54,7 +54,7 @@ impl From<Urgency> for Priority {
 #[derive(Parser)]
 #[command(
     name = "rtq",
-    version,
+    version = rtq_core::VERSION,
     about = "Queue heavy tasks so they run one at a time"
 )]
 struct Cli {
