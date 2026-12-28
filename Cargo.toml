@@ -38,8 +38,19 @@ rtq-sys = { path = "crates/rtq-sys" }
 rtq-tray = { path = "crates/rtq-tray" }
 rtq-web = { path = "crates/rtq-web" }
 anyhow = "1.0.105"
+clap = "4.6.10"
+getrandom = "0.4.4"
+libc = "0.2.192"
+proptest = { version = "1.12.0", default-features = false }
+regex-lite = "0.1.9"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+similar = "3.3.0"
+tiny_http = "0.12.0"
+toml = "1.2.3"
+tray-icon = "0.29.0"
+which = "8.0.7"
+windows-sys = "0.101.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
