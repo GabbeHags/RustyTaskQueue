@@ -35,7 +35,7 @@
   dt { color: var(--muted); }
   dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
   dl.options { margin: 0; }
-  #task-env dd, #task-touched dd { overflow-wrap: anywhere; white-space: pre-wrap; }
+  #task-touched dd { overflow-wrap: anywhere; white-space: pre-wrap; }
   #task-script details { margin: .5rem 0 .5rem 1rem; }
   #task-graph > div { overflow: auto; max-height: 65vh; }
   #task-graph svg { display: block; font-size: .8rem; }
@@ -92,10 +92,6 @@
 <details id="task-touched" hidden>
   <summary></summary>
   <p class="meta">A guess from what the task was given, what its command and scripts name, what differs in its processes and what its programs are known to read. rtq cannot see what a program reads, so some may be missing.</p>
-  <dl></dl>
-</details>
-<details id="task-env" hidden>
-  <summary></summary>
   <dl></dl>
 </details>
 <details id="task-env-file" hidden>
@@ -466,17 +462,9 @@ function setVariables(t) {
   return variables.length ? variableList(variables) : 'None';
 }
 
-// Kept apart from the facts: its button shows and hides it.
-function fillEnvironment(view, env) {
-  const box = $('task-env');
-  box.hidden = env.length === 0;
-  box.querySelector('summary').textContent = 'All environment variables (' + env.length + ')';
-  update(view, box.querySelector('dl'), env.flatMap(([name, value]) =>
-    row(name, value === null ? el('dd', 'meta', 'value not kept') : el('dd', '', value))));
-}
-
 // The variables the task seems to use, each with its value and why it is listed.
-// One that a process added has no value: none is kept.
+// One that a process added has no value: none is kept. Kept apart from the facts,
+// so that it stays open.
 function fillTouched(view, touched, env) {
   const box = $('task-touched');
   box.hidden = touched.length === 0;
@@ -936,7 +924,6 @@ async function refreshTask() {
     update(view, $('task-head'), [el('h2', '', 'Task #' + t.id), el('div', 'title', t.title)]);
     update(view, $('task-facts'), facts(t).flatMap(([name, value]) => row(name, factValue(value))));
     fillTouched(view, t.touched, t.env);
-    fillEnvironment(view, t.env);
     const box = $('task-log');
     const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 4;
     view.read += bytes.byteLength;
@@ -970,7 +957,7 @@ function show(id) {
   for (const part of ['task-head', 'task-resubmit', 'task-facts', 'task-log', 'task-log-note']) $(part).replaceChildren();
   $('task-resubmit').hidden = true;
   $('task-log').hidden = $('task-log-link').hidden = true;
-  for (const part of ['task-touched', 'task-env', 'task-env-file', 'task-refusal', 'task-graph', 'task-script', 'task-processes']) {
+  for (const part of ['task-touched', 'task-env-file', 'task-refusal', 'task-graph', 'task-script', 'task-processes']) {
     $(part).hidden = true;
     $(part).open = false;
   }
