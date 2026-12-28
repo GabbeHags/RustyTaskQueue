@@ -569,6 +569,10 @@ when a task ahead has no estimate or is late.
 
 Change them on the web page (tab `Settings`) or with `rtq config set`.
 
+Only `web_port` needs a restart to apply. The Settings page marks it next to its
+name. While a changed value waits for a restart, the page says so, and `rtq
+config` and `rtq config set` end with a line that says it.
+
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `order` | `shortest` | `shortest` or `fifo`, see [above](#which-task-runs-next) |

@@ -100,6 +100,7 @@
 <div>
 <h1>Rusty Task Queue <span class="meta" id="version"></span></h1>
 <div class="sub" id="status">Loading…</div>
+<div class="badge" id="pending" role="status" hidden></div>
 </div>
 <div><button id="restart" type="button">Restart</button> <button id="stop" type="button">Stop</button></div>
 </header>
@@ -436,6 +437,7 @@ async function refresh() {
     const q = await (await fetch('/api/queue', { cache: 'no-store' })).json();
     $('version').textContent = q.version;
     refreshEvery(q.refresh_secs);
+    showPending(q.restart_pending);
     latest = { q, at: performance.now() };
     drawQueue();
     await fillFinished(q);
@@ -445,7 +447,26 @@ async function refresh() {
   } catch {
     // Without rtq nothing moves on.
     latest = null;
+    showPending([]);
     $('status').textContent = stopped ? STOPPED : 'rtq is not running. This page shows the last thing it saw.';
+  }
+}
+
+// The saved settings that rtq needs a restart to apply.
+let pending = [];
+function showPending(keys) {
+  pending = keys;
+  const text = keys.length ? 'Restart pending to apply: ' + keys.join(', ') + '.' : '';
+  // Written only on a change, or a screen reader could say it at every read.
+  if ($('pending').textContent !== text) $('pending').textContent = text;
+  $('pending').hidden = !keys.length;
+  markPending();
+}
+
+// Says at the setting itself that its saved value is not the one in use yet.
+function markPending() {
+  for (const note of document.querySelectorAll('.setting .pending')) {
+    note.hidden = !pending.includes(note.dataset.key);
   }
 }
 
@@ -529,7 +550,15 @@ function settingRow(s) {
   const row = el('div', 'setting');
   const label = el('label', '', s.key);
   label.htmlFor = 'set-' + s.key;
-  row.append(label, el('p', '', s.description));
+  row.append(label);
+  if (s.needs_restart) row.append(' ', el('span', 'badge', 'Needs a restart'));
+  row.append(el('p', '', s.description));
+  if (s.needs_restart) {
+    const note = el('p', 'pending warn', 'Restart pending: rtq has not applied the saved value yet.');
+    note.dataset.key = s.key;
+    note.hidden = true;
+    row.append(note);
+  }
   if (s.key === 'aging') {
     const why = el('p', 'why warn', 'Not in use: the order is first in, first out.');
     why.hidden = true;
@@ -569,15 +598,14 @@ function settingRow(s) {
       }
       if (!answer.ok) throw new Error(await answer.text());
       input.value = (await answer.json()).find(x => x.key === s.key).value;
-      result.textContent = s.needs_restart ? 'Saved. Takes effect when rtq restarts.' : 'Saved.';
+      result.textContent = 'Saved.';
       refreshAll();
     } catch (error) {
       result.className = 'meta warn';
       result.textContent = 'Not saved: ' + error.message;
     }
   });
-  const restart = s.needs_restart ? ' Takes effect when rtq restarts.' : '';
-  row.append(form, el('div', 'meta', 'Default: ' + (s.default || 'empty') + '.' + restart));
+  row.append(form, el('div', 'meta', 'Default: ' + (s.default || 'empty') + '.'));
   return row;
 }
 
@@ -587,6 +615,7 @@ async function loadSettings() {
     if (!answer.ok) throw new Error(await answer.text());
     $('setting-list').replaceChildren(...(await answer.json()).map(settingRow));
     greyOutAging();
+    markPending();
   } catch (error) {
     $('setting-list').replaceChildren(el('div', 'warn', 'Cannot show the settings: ' + error.message));
   }

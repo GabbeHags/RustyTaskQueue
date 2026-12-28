@@ -278,15 +278,17 @@ fn queue(daemon: &Daemon) -> ResponseBox {
         queue: T,
         version: &'static str,
         refresh_secs: u64,
+        restart_pending: Vec<&'static str>,
     }
+    // Settings that cannot be read say nothing about a restart.
+    let config = daemon.store.config().ok();
     json(&Page {
         queue: daemon.snapshot(None, 30),
         version: rtq_core::VERSION,
-        refresh_secs: daemon
-            .store
-            .config()
-            .unwrap_or_default()
-            .page_refresh_secs(),
+        restart_pending: config
+            .as_ref()
+            .map_or_else(Vec::new, |config| daemon.restart_pending(config)),
+        refresh_secs: config.unwrap_or_default().page_refresh_secs(),
     })
 }
 

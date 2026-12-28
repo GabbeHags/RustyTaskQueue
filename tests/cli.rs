@@ -386,6 +386,43 @@ fn the_web_page_answers_local_names_only() {
 }
 
 #[test]
+fn a_changed_port_is_said_to_need_a_restart() {
+    let rtq = Rtq::new("restart-pending");
+    // Nothing runs yet, so the next start reads the value.
+    assert!(
+        !rtq.ok(&["config", "set", "web_port", "0"])
+            .contains("Restart needed")
+    );
+    let url = rtq.ok(&["web", "--print"]);
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let queue = || {
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "GET /api/queue HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    assert!(queue().contains("\"restart_pending\":[]"));
+
+    let said = rtq.ok(&["config", "set", "web_port", "8765"]);
+    let last = said.lines().last().unwrap();
+    assert!(
+        last.starts_with("# Restart needed to apply: web_port."),
+        "{said}"
+    );
+    assert!(queue().contains("\"restart_pending\":[\"web_port\"]"));
+
+    // Back to the value in use, so there is nothing to wait for.
+    let said = rtq.ok(&["config", "set", "web_port", "0"]);
+    assert!(!said.contains("Restart needed"), "{said}");
+    assert!(queue().contains("\"restart_pending\":[]"));
+}
+
+#[test]
 fn only_the_page_itself_can_change_settings() {
     let rtq = Rtq::new("settings");
     let url = rtq.ok(&["web", "--print"]);

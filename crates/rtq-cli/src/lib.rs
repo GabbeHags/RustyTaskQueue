@@ -229,7 +229,8 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum ConfigAction {
-    /// Set order, aging, web_port, web_refresh_secs, keep_logs_gb, keep_history, env_file or deny_file
+    /// Set order, aging, web_port, web_refresh_secs, keep_logs_gb, keep_history, env_file or deny_file.
+    /// web_port takes effect when rtq restarts
     Set {
         key: String,
         value: String,
@@ -572,6 +573,16 @@ fn execute(command: Commands) -> Result<i32> {
                     _ => toml::Value::String(setting.value).to_string(),
                 };
                 say!("{} = {value}", setting.key);
+            }
+            // Last, so that it is seen after a change, and a comment, so that
+            // the output stays a config file.
+            let pending = client::restart_pending(&store)?;
+            if !pending.is_empty() {
+                say!(
+                    "\n# Restart needed to apply: {}. Use Restart on the page (`rtq web`), \
+                     or `rtq stop` and then `rtq start`.",
+                    pending.join(", ")
+                );
             }
         }
         Commands::Daemon {
