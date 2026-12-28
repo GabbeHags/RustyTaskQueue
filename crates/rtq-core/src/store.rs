@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+pub use crate::config_version::CONFIG_VERSION;
+use crate::config_version::{self, Parsed, Step};
 use crate::deny::Refusal;
 use crate::lookup::FileCopy;
 use crate::model::Task;
@@ -47,6 +49,10 @@ pub struct Config {
     /// has it keeps loading, and it is not written back.
     #[serde(rename = "external_lock", skip_serializing)]
     pub(crate) removed_external_lock: serde::de::IgnoredAny,
+    /// The version of the file's format. It is not a setting: `config_version`
+    /// reads and writes it.
+    #[serde(rename = "version", skip_serializing)]
+    pub(crate) version_line: serde::de::IgnoredAny,
 }
 
 impl Default for Config {
@@ -61,6 +67,7 @@ impl Default for Config {
             env_file: String::new(),
             deny_file: String::new(),
             removed_external_lock: serde::de::IgnoredAny,
+            version_line: serde::de::IgnoredAny,
         }
     }
 }
@@ -237,6 +244,10 @@ pub struct DaemonInfo {
     /// older rtq does not write it.
     #[serde(default)]
     pub in_use: BTreeMap<String, String>,
+    /// The newest config version it reads. 0 for an rtq from before there were
+    /// versions, which cannot read a file with a version line.
+    #[serde(default)]
+    pub config_version: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -432,20 +443,50 @@ impl Store {
         self.home.join("config.toml")
     }
 
+    /// The settings. A file of an older version is brought up to date in memory
+    /// only.
     pub fn config(&self) -> Result<Config> {
+        let read = self.read_config(config_version::STEPS)?;
+        Ok(read.map_or_else(Config::default, |(parsed, _)| parsed.config))
+    }
+
+    /// The config file, parsed and as it is; `None` when there is none.
+    fn read_config(&self, steps: &[Step]) -> Result<Option<(Parsed, String)>> {
         let path = self.config_file();
         match fs::read_to_string(&path) {
-            Ok(text) => {
-                toml::from_str(&text).with_context(|| format!("bad config {}", path.display()))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-            Err(e) => Err(e.into()),
+            Ok(text) => Ok(Some((config_version::parse(&path, &text, steps)?, text))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
         }
     }
 
+    /// Rewrites a file of an older version in the newest one, after backing it
+    /// up. For the background process when it starts, and before a save.
+    pub(crate) fn migrate_config(&self) -> Result<()> {
+        self.migrate_config_with(config_version::STEPS)
+    }
+
+    fn migrate_config_with(&self, steps: &[Step]) -> Result<()> {
+        let Some((parsed, text)) = self.read_config(steps)? else {
+            return Ok(());
+        };
+        if parsed.version == config_version::latest(steps) {
+            return Ok(());
+        }
+        let path = self.config_file();
+        config_version::back_up(&path, parsed.version, text.as_bytes())?;
+        let new = config_version::file_text(&parsed.config, steps)?;
+        write_replace(&path, new.as_bytes())
+    }
+
+    /// Saves one setting. Other front ends than the running rtq itself use
+    /// `client::set_config`.
     pub fn set_config(&self, key: &str, value: &str) -> Result<()> {
         let config = self.changed_config(key, value)?;
-        write_replace(&self.config_file(), toml::to_string(&config)?.as_bytes())
+        // For the backup: the file may be of an older version.
+        self.migrate_config()?;
+        let text = config_version::file_text(&config, config_version::STEPS)?;
+        write_replace(&self.config_file(), text.as_bytes())
     }
 
     /// What saving a setting would delete, to ask before doing it. `None` when
@@ -751,6 +792,10 @@ mod tests {
             toml::to_string(&store.config().unwrap()).unwrap(),
             toml::to_string(&config).unwrap()
         );
+        // The version line is in the file, but is not one of the settings.
+        let written = fs::read_to_string(store.config_file()).unwrap();
+        assert_eq!(written.lines().count(), fields + 1);
+        assert!(store.set_config("version", "1").is_err());
         fs::remove_dir_all(home).unwrap();
     }
 
@@ -810,6 +855,106 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
         fs::create_dir_all(home.join("tasks")).unwrap();
         Store { home }
+    }
+
+    /// A step for the tests: there are no real ones yet.
+    fn double_aging(table: &mut toml::Table) {
+        let aging = table.get("aging").and_then(toml::Value::as_float);
+        table.insert("aging".into(), (aging.unwrap_or(1.0) * 2.0).into());
+    }
+
+    fn rename_order(table: &mut toml::Table) {
+        if let Some(order) = table.remove("sorting") {
+            table.insert("order".into(), order);
+        }
+    }
+
+    fn read(store: &Store, name: &str) -> String {
+        fs::read_to_string(store.home.join(name)).unwrap()
+    }
+
+    #[test]
+    fn a_file_without_a_version_gets_one_when_written_with_no_backup() {
+        let store = scratch("unversioned");
+        store.migrate_config().unwrap();
+        assert!(!store.config_file().exists());
+        fs::write(store.config_file(), "order = \"fifo\"\n").unwrap();
+        store.migrate_config().unwrap();
+        assert_eq!(read(&store, "config.toml"), "order = \"fifo\"\n");
+        store.set_config("aging", "2").unwrap();
+        assert!(read(&store, "config.toml").starts_with("version = 1\n"));
+        assert_eq!(store.config().unwrap().order, Order::Fifo);
+        assert!(!store.home.join("config.toml.v1.bak").exists());
+        fs::remove_dir_all(store.home).unwrap();
+    }
+
+    #[test]
+    fn only_a_supported_version_is_read() {
+        let store = scratch("versions");
+        let error = |text: &str| {
+            fs::write(store.config_file(), text).unwrap();
+            let error = format!("{:#}", store.config().unwrap_err());
+            // Neither migrated nor overwritten.
+            assert!(store.migrate_config().is_err());
+            assert!(store.set_config("aging", "2").is_err());
+            assert_eq!(read(&store, "config.toml"), text);
+            error
+        };
+        let newer = error("version = 2\nnew_setting = true\n");
+        for part in [
+            "config version 2 of",
+            "config.toml is not supported",
+            crate::VERSION,
+            "supports version 1",
+            "Update rtq, or restore a backup",
+        ] {
+            assert!(newer.contains(part), "{part}: {newer}");
+        }
+        for bad in ["0", "-1", "1.0", "\"1\""] {
+            let error = error(&format!("version = {bad}\n"));
+            assert!(error.contains("version is a whole number"), "{error}");
+        }
+        let unknown = error("version = 1\nno_such_setting = 1\n");
+        assert!(unknown.contains("from a newer rtq"), "{unknown}");
+        let broken = error("order = \n");
+        assert!(broken.contains("bad config"), "{broken}");
+        fs::remove_dir_all(store.home).unwrap();
+    }
+
+    #[test]
+    fn an_older_file_is_migrated_step_by_step_and_backed_up() {
+        let store = scratch("migrate");
+        let steps: &[Step] = &[double_aging, rename_order];
+        let old = "# mine\naging = 3.0\nsorting = \"fifo\"\n";
+        for backup in ["v1.bak", "v1.2.bak", "v1.3.bak"] {
+            fs::write(store.config_file(), old).unwrap();
+            store.migrate_config_with(steps).unwrap();
+            assert_eq!(read(&store, &format!("config.toml.{backup}")), old);
+        }
+        let new = read(&store, "config.toml");
+        assert!(new.starts_with("version = 3\n"), "{new}");
+        let (parsed, _) = store.read_config(steps).unwrap().unwrap();
+        assert_eq!(parsed.config.aging, 6.0);
+        assert_eq!(parsed.config.order, Order::Fifo);
+        // Now up to date, so nothing more happens.
+        store.migrate_config_with(steps).unwrap();
+        assert!(!store.home.join("config.toml.v3.bak").exists());
+
+        // Only the steps after the file's version run.
+        fs::write(store.config_file(), "version = 2\nsorting = \"fifo\"\n").unwrap();
+        store.migrate_config_with(steps).unwrap();
+        assert_eq!(read(&store, "config.toml.v2.bak").lines().count(), 2);
+        let (parsed, _) = store.read_config(steps).unwrap().unwrap();
+        assert_eq!(parsed.config.aging, 1.0);
+        fs::remove_dir_all(store.home).unwrap();
+    }
+
+    #[test]
+    fn a_backup_that_cannot_be_written_is_an_error() {
+        let store = scratch("no-backup");
+        let missing = store.home.join("missing").join("config.toml");
+        assert!(crate::config_version::back_up(&missing, 1, b"x").is_err());
+        fs::remove_dir_all(store.home).unwrap();
     }
 
     #[test]

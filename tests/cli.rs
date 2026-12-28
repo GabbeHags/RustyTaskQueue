@@ -2198,3 +2198,68 @@ fn the_web_page_compares_a_resubmitted_task_with_the_old_one() {
     // There is nothing to compare a task with that was not resubmitted.
     assert!(get(&old).is_null());
 }
+
+#[test]
+fn an_unsupported_config_version_leaves_a_way_out() {
+    let rtq = Rtq::new("config-version");
+    let config = rtq.home.join("config.toml");
+    let shown = rtq.ok(&["config"]);
+    assert!(shown.lines().any(|line| line == "version = 1"), "{shown}");
+
+    let id = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
+    let waiting = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
+    rtq.until(&id, "running");
+    let newer = "version = 2\nweb_port = 0\n";
+    std::fs::write(&config, newer).unwrap();
+
+    for args in [
+        &["config"][..],
+        &["config", "set", "aging", "2"],
+        &["submit", "--", "echo"],
+    ] {
+        let out = rtq.run(args);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(error.contains("config version 2 of"), "{args:?}: {error}");
+    }
+    // The running rtq goes on, and nothing happens to its tasks.
+    assert_eq!(rtq.state(&id), "running");
+    assert_eq!(rtq.state(&waiting), "queued");
+    rtq.ok(&["logs", &id]);
+    rtq.ok(&["cancel", &waiting]);
+    rtq.ok(&["stop", "--yes"]);
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), newer);
+
+    // Without a background process too.
+    rtq.ok(&["stop"]);
+    rtq.ok(&["logs", &id]);
+    rtq.ok(&["cancel", &id]);
+    rtq.ok(&["--help"]);
+    rtq.ok(&["--version"]);
+    assert!(!rtq.run(&["start"]).status.success());
+}
+
+#[test]
+fn settings_are_not_saved_under_an_older_running_rtq() {
+    let rtq = Rtq::new("config-older-daemon");
+    rtq.ok(&["start"]);
+    let config = rtq.home.join("config.toml");
+    let before = std::fs::read_to_string(&config).unwrap();
+    // As an rtq from before the versions writes it.
+    let daemon = rtq.home.join("daemon.json");
+    let written = std::fs::read(&daemon).unwrap();
+    let mut info: serde_json::Value = serde_json::from_slice(&written).unwrap();
+    info.as_object_mut().unwrap().remove("config_version");
+    std::fs::write(&daemon, info.to_string()).unwrap();
+
+    let out = rtq.run(&["config", "set", "aging", "2"]);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(error.contains("restart rtq first"), "{error}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+
+    std::fs::write(&daemon, written).unwrap();
+    rtq.ok(&["config", "set", "aging", "2"]);
+    let after = std::fs::read_to_string(&config).unwrap();
+    assert!(after.starts_with("version = 1\n"), "{after}");
+}

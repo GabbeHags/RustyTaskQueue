@@ -19,7 +19,7 @@ use crate::lookup::{self, FileCopy};
 use crate::model::{HIDDEN, Priority, Resource, Spec, State, Task, is_secret_name, now_ms};
 use crate::project;
 use crate::sched::{self, Snapshot};
-use crate::store::{DaemonInfo, Store};
+use crate::store::{CONFIG_VERSION, DaemonInfo, Store};
 
 fn running_daemon(store: &Store) -> Option<DaemonInfo> {
     let bytes = std::fs::read(store.daemon_file()).ok()?;
@@ -40,6 +40,25 @@ pub fn restart_pending(store: &Store) -> Result<Vec<&'static str>> {
         Some(info) => Ok(store.config()?.restart_pending(&info.in_use)),
         None => Ok(Vec::new()),
     }
+}
+
+/// Refuses a change of the settings that the running rtq could not read.
+pub fn check_config_writable(store: &Store) -> Result<()> {
+    if running_daemon(store).is_some_and(|info| info.config_version < CONFIG_VERSION) {
+        bail!(
+            "not changed: restart rtq first, with `rtq stop` and then `rtq start`. The running \
+             rtq is an older program that only reads an older config version, and this would \
+             write the file in version {CONFIG_VERSION}, which it cannot read. Restarting \
+             starts the new program, which migrates the file."
+        );
+    }
+    Ok(())
+}
+
+/// Saves one setting, unless the running rtq could not read the result.
+pub fn set_config(store: &Store, key: &str, value: &str) -> Result<()> {
+    check_config_writable(store)?;
+    store.set_config(key, value)
 }
 
 /// Returns the background process, starting it if needed.

@@ -9,6 +9,7 @@ pub const VERSION: &str = env!("RTQ_VERSION");
 mod calls;
 pub mod client;
 pub mod compare;
+mod config_version;
 pub mod daemon;
 pub mod deny;
 mod envfile;

@@ -112,6 +112,7 @@
 <h1>Rusty Task Queue <span class="meta" id="version"></span></h1>
 <div class="sub" id="status">Loading…</div>
 <div class="badge" id="pending" role="status" hidden></div>
+<div class="badge" id="config-error" role="alert" hidden></div>
 </div>
 <div><button id="restart" type="button">Restart</button> <button id="stop" type="button">Stop</button></div>
 </header>
@@ -454,6 +455,7 @@ async function refresh() {
     $('version').textContent = q.version;
     refreshEvery(q.refresh_secs);
     showPending(q.restart_pending);
+    showConfigError(q.config_error);
     latest = { q, at: performance.now() };
     drawQueue();
     await fillFinished(q);
@@ -464,6 +466,7 @@ async function refresh() {
     // Without rtq nothing moves on.
     latest = null;
     showPending([]);
+    showConfigError(null);
     $('status').textContent = stopped ? STOPPED : 'rtq is not running. This page shows the last thing it saw.';
   }
 }
@@ -477,6 +480,14 @@ function showPending(keys) {
   if ($('pending').textContent !== text) $('pending').textContent = text;
   $('pending').hidden = !keys.length;
   markPending();
+}
+
+// Why rtq cannot read the settings file. It goes on with what it read before.
+function showConfigError(error) {
+  const text = error ? 'Using the last settings that could be read: ' + error : '';
+  // Written only on a change, as above.
+  if ($('config-error').textContent !== text) $('config-error').textContent = text;
+  $('config-error').hidden = !error;
 }
 
 // Says at the setting itself that its saved value is not the one in use yet.

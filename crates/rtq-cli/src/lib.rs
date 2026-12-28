@@ -15,7 +15,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use rtq_core::client::{self, SubmitOptions};
 use rtq_core::daemon;
 use rtq_core::model::{HIDDEN, Priority, Resource, State, is_secret_name, parse_duration};
-use rtq_core::store::Store;
+use rtq_core::store::{CONFIG_VERSION, Store};
 
 use out::{say, tell};
 use report::{WaitOptions, exit};
@@ -395,11 +395,12 @@ fn ask(warning: &str, question: &str, refused: &str) -> Result<bool> {
 /// Asks before stopping when there are tasks. Returns the exit code when rtq
 /// must not be stopped.
 fn confirm_stop(store: &Store) -> Result<Option<i32>> {
-    let snapshot = client::snapshot(store, None, 0)?;
-    // Without a background process there is nothing to stop.
-    if !snapshot.daemon_running {
+    // Without a background process there is nothing to stop. Asked first, as
+    // the queue on disk needs settings that may not be readable.
+    if !client::is_running(store) {
         return Ok(None);
     }
+    let snapshot = client::snapshot(store, None, 0)?;
     let lost = snapshot.lost_by_stopping();
     let warning = client::stop_warning(snapshot.running.len(), snapshot.waiting.len(), lost);
     let Some(warning) = warning else {
@@ -563,6 +564,8 @@ fn execute(command: Commands) -> Result<i32> {
         }
         Commands::Config { action } => {
             if let Some(ConfigAction::Set { key, value, yes }) = action {
+                // Before any question about what the change would delete.
+                client::check_config_writable(&store)?;
                 if !yes && let Some(warning) = store.deletion_warning(&key, &value)? {
                     let refused = format!(
                         "rtq: not changed; `rtq config set {key} {value} --yes` changes it anyway"
@@ -571,10 +574,14 @@ fn execute(command: Commands) -> Result<i32> {
                         return Ok(exit::RTQ);
                     }
                 }
-                store.set_config(&key, &value)?;
+                client::set_config(&store, &key, &value)?;
             }
+            // Read first, so that an unreadable file prints nothing.
+            let settings = store.config()?.settings();
             say!("# {}", store.config_file().display());
-            for setting in store.config()?.settings() {
+            say!("\n# The version of this file's format. It is not a setting.");
+            say!("version = {CONFIG_VERSION}");
+            for setting in settings {
                 say!("\n# {}", setting.description);
                 for (value, meaning) in setting.choices {
                     say!("#   {value}: {meaning}");
