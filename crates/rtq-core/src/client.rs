@@ -301,6 +301,21 @@ fn old_env(old: &Spec, kept: Option<FileCopy>, given: &SubmitOptions) -> Result<
     Ok(env)
 }
 
+/// The names of the hidden values that are not the same in `new` as in `old`,
+/// which only tells something while `old` still has its values.
+fn changed_secrets(old: &Spec, new: &Spec) -> Option<Vec<String>> {
+    let (before, after) = (old.env.as_ref()?, new.env.as_ref()?);
+    let value = |env: &BTreeMap<String, String>, name: &str| {
+        find_name(env, name).map(|name| env[name].clone())
+    };
+    let changed = new.set_env.iter().filter(|(name, shown)| {
+        *shown == HIDDEN
+            && find_name(&old.set_env, name).is_some_and(|old_name| old.set_env[old_name] == HIDDEN)
+            && value(before, name) != value(after, name)
+    });
+    Some(changed.map(|(name, _)| name.clone()).collect())
+}
+
 /// `environment` gives the task's variables, before `--env` and `--secret-env`,
 /// for the folder it will run in. `deny_setting` is the setting `deny_file`.
 fn build_spec(
@@ -392,6 +407,7 @@ fn build_spec(
         rtq_command: options.rtq_command,
         rtq_options: options.rtq_options,
         resubmit_of: None,
+        changed_secrets: None,
         after: options.after,
         env_file: env.file,
         refusal,
@@ -635,6 +651,8 @@ pub fn resubmit(store: &Store, old: &Task, given: SubmitOptions) -> Result<Resub
         let env = old_env(&task.spec, store.load_env_file(task.id), &options)?;
         let mut spec = build_spec(options, &deny_file, |_| Ok(env))?;
         spec.resubmit_of = Some(task.id);
+        // Now or never: cancelling the old task removes its values.
+        spec.changed_secrets = changed_secrets(&task.spec, &spec);
         Ok(spec)
     };
     let mut specs = BTreeMap::new();

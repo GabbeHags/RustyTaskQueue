@@ -1940,3 +1940,62 @@ fn a_task_is_added_when_its_estimator_does_not_help() {
         assert_ne!(view["source"], "estimator");
     }
 }
+
+#[test]
+fn the_web_page_compares_a_resubmitted_task_with_the_old_one() {
+    let rtq = Rtq::new("compare");
+    let blocker = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
+    rtq.until(&blocker, "running");
+    let old = rtq.ok(&[
+        "submit",
+        "--env",
+        "MARK=one",
+        "--secret-env",
+        "HUSH=before",
+        "--secret-env",
+        "QUIET=still",
+        "--shell",
+        "echo old",
+    ]);
+    let new = rtq.ok(&[
+        "resubmit",
+        &old,
+        "--env",
+        "MARK=two",
+        "--secret-env",
+        "HUSH=after",
+    ]);
+    let address = rtq.ok(&["web", "--print"]);
+    let address = address
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    let get = |id: &str| -> serde_json::Value {
+        let mut stream = TcpStream::connect(&address).unwrap();
+        write!(
+            stream,
+            "GET /api/compare/{id} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(!answer.contains("before") && !answer.contains("after\""));
+        serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+
+    let answer = get(&new);
+    let row = |group: &str, name: &str| {
+        let rows = answer[group].as_array().unwrap();
+        rows.iter().find(|r| r["name"] == name).unwrap().clone()
+    };
+    assert_eq!(row("asked", "Command")["differs"], false);
+    assert_eq!(row("variables", "MARK")["old"], "one");
+    assert_eq!(row("variables", "MARK")["new"], "two");
+    assert_eq!(row("variables", "HUSH")["new"], "**** (changed)");
+    assert_eq!(row("variables", "QUIET")["differs"], false);
+    assert_eq!(row("went", "State")["old"], "cancelled");
+    assert_eq!(row("went", "State")["new"], "queued");
+
+    // There is nothing to compare a task with that was not resubmitted.
+    assert!(get(&old).is_null());
+}

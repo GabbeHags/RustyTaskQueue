@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::client;
+use crate::compare::{self, Comparison};
 use crate::deny::Refusal;
 use crate::events::{Event, Events, Kind, Next, Subscription};
 use crate::graph::{self, Graph};
@@ -293,6 +294,38 @@ impl Daemon {
                 .map(|t| t.id)
                 .collect(),
         }
+    }
+
+    /// What differs between a task and the one it was resubmitted from. `None`
+    /// when it was not resubmitted, or one of the two is no longer kept.
+    pub fn compare(&self, id: u64) -> Option<Comparison> {
+        // Cloned, so that the queue is not held while files are read.
+        let (old, new, same_after) = {
+            let core = self.core();
+            let new = core.tasks.get(&id)?;
+            let old = core.tasks.get(&new.spec.resubmit_of?)?;
+            let same_after = new
+                .spec
+                .after
+                .and_then(|after| core.tasks.get(&after))
+                .is_some_and(|after| after.spec.resubmit_of == old.spec.after);
+            (old.clone(), new.clone(), same_after)
+        };
+        let now = now_ms();
+        let compared = |task| {
+            let view = sched::view(task, &History::default(), String::new(), now);
+            compare::Compared {
+                task,
+                waited_secs: view.waited_secs,
+                run_secs: view.run_secs,
+                script: self.script(task.id),
+            }
+        };
+        Some(compare::compare(
+            &compared(&old),
+            &compared(&new),
+            same_after,
+        ))
     }
 
     /// The variables of a task that it seems to use, and why each does.

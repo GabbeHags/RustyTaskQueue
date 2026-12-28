@@ -191,6 +191,15 @@ fn resubmits(daemon: &Daemon, id: &str) -> ResponseBox {
     }
 }
 
+/// What differs from the task it was resubmitted from; `null` if there is
+/// nothing to compare with.
+fn compare(daemon: &Daemon, id: &str) -> ResponseBox {
+    match id.parse::<u64>() {
+        Ok(id) => json(&daemon.compare(id)),
+        Err(_) => text(404, "not found"),
+    }
+}
+
 /// The script a task runs; `null` if its command names none.
 fn script(daemon: &Daemon, id: &str) -> ResponseBox {
     match id.parse::<u64>() {
@@ -303,6 +312,9 @@ fn answer(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> Respon
         }
         (Method::Get, url) if url.starts_with("/api/resubmits/") => {
             resubmits(daemon, &url["/api/resubmits/".len()..])
+        }
+        (Method::Get, url) if url.starts_with("/api/compare/") => {
+            compare(daemon, &url["/api/compare/".len()..])
         }
         (Method::Get, url) if url.starts_with("/api/env-file/") => {
             env_file(daemon, &url["/api/env-file/".len()..])

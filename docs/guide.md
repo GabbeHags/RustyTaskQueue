@@ -290,6 +290,17 @@ the view of task 7 links to every task resubmitted from it. When `keep_logs_gb`
 has removed task 7, its number stays, without a link. Tasks resubmitted with an
 older version of `rtq` are not marked.
 
+Beside the link to task 7, `show what differs` compares the two: the command,
+folder, branch, title, needs, estimate, variables and scripts, and how each went.
+Only what differs is shown, until you ask for all.
+
+- Of inherited variables only the names are compared.
+- A hidden value stays `****`. It is marked as changed only when task 7 had not
+  ended when it was resubmitted; otherwise the page says that this is not known.
+- A script is the copy from when a task started, or the file as it is now for a
+  task that waits. A task that was cancelled before it started has neither, so
+  its scripts cannot be compared.
+
 `resubmit` takes the options of `submit`. One you give replaces the old value,
 and the rest are kept, as are the command and the folder. A new program after
 `--`, or `--shell`, replaces the old command. A history key that `rtq` made itself
