@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::calls;
 use crate::model::{State, Task};
 use crate::processes::Tree;
-use crate::script::{self, Ctx, Dialect, OWN, Script};
+use crate::script::{self, Ctx, Dialect, OWN, Script, builtin};
+use crate::wrappers;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -127,76 +128,23 @@ fn arguments(line: &str) -> Vec<String> {
     words
 }
 
-/// Words that a shell carries out itself, so no process is ever seen for them.
-fn builtin(word: &str, dialect: Dialect) -> bool {
-    let word = word.to_ascii_lowercase();
-    let list: &[&str] = match dialect {
-        Dialect::Cmd => &[
-            "assoc", "break", "call", "cd", "chdir", "cls", "color", "copy", "date", "del", "dir",
-            "echo", "echo.", "else", "endlocal", "erase", "exit", "for", "ftype", "goto", "if",
-            "md", "mkdir", "mklink", "move", "path", "pause", "popd", "prompt", "pushd", "rd",
-            "rem", "ren", "rename", "rmdir", "set", "setlocal", "shift", "start", "time", "title",
-            "type", "ver", "verify", "vol",
-        ],
-        Dialect::PowerShell => &[
-            ".", "break", "catch", "cd", "continue", "echo", "else", "elseif", "exit", "finally",
-            "for", "foreach", "function", "if", "param", "popd", "pushd", "return", "switch",
-            "throw", "try", "while",
-        ],
-        _ => &[
-            ".", ":", "[", "[[", "case", "cd", "do", "done", "echo", "elif", "else", "esac",
-            "eval", "exec", "exit", "export", "false", "fi", "for", "function", "if", "local",
-            "popd", "printf", "pushd", "pwd", "read", "return", "set", "shift", "source", "test",
-            "then", "trap", "true", "unset", "wait", "while",
-        ],
-    };
-    // PowerShell's own commands are named as a verb and a noun.
-    let cmdlet = dialect == Dialect::PowerShell
-        && word.split_once('-').is_some_and(|(verb, _)| {
-            [
-                "add",
-                "clear",
-                "convertfrom",
-                "convertto",
-                "copy",
-                "export",
-                "foreach",
-                "get",
-                "import",
-                "invoke",
-                "join",
-                "measure",
-                "move",
-                "new",
-                "out",
-                "push",
-                "pop",
-                "read",
-                "remove",
-                "rename",
-                "resolve",
-                "select",
-                "set",
-                "sort",
-                "split",
-                "start",
-                "stop",
-                "test",
-                "wait",
-                "where",
-                "write",
-            ]
-            .contains(&verb)
-        });
-    cmdlet || list.contains(&word.as_str()) || word.starts_with(['{', '}', '['])
-}
-
 /// Whether a call starts a process of its own, rather than running in the shell
 /// of the caller.
 fn spawns(first: &str, script: &str, dialect: Dialect) -> bool {
     let name = program(first.trim_start_matches('@'));
-    let interpreter = ["cmd", "powershell", "pwsh", "sh", "bash", "py", "node"]
-        .contains(&name.as_str())
+    let interpreter = [
+        "cmd",
+        "%comspec%",
+        "!comspec!",
+        "$env:comspec",
+        "powershell",
+        "pwsh",
+        "sh",
+        "bash",
+        "py",
+        "node",
+    ]
+    .contains(&name.as_str())
         || name.starts_with("python");
     // A shell runs its own kind of script itself, and hands any other to a
     // process.
@@ -223,26 +171,21 @@ fn commands(script: &Script, ctx: &Ctx) -> (HashMap<Vec<String>, u32>, HashSet<S
     let mut commands = HashMap::new();
     let mut spawned = HashSet::new();
     let path = Path::new(&script.path);
-    let (Some(dialect), Some(text)) = (calls::dialect_of(path), &script.text) else {
+    let Some(text) = &script.text else {
+        return (commands, spawned);
+    };
+    let Some(dialect) = calls::language(path, text) else {
         return (commands, spawned);
     };
     let folder = path.parent().unwrap_or(Path::new("")).display().to_string();
     let mut ctx = ctx.clone();
     ctx.own = path.parent().map(Path::to_path_buf);
     for line in calls::lines(text, dialect) {
-        for words in script::split(&line, dialect) {
-            let mut words = calls::command(words, dialect);
-            let Some(first) = words.first() else {
-                continue;
-            };
-            if let Some(target) = script::in_words(&words, dialect, &ctx) {
-                // A name that holds a variable matches no process.
-                if spawns(first, &target.word, dialect) && !target.word.contains(['$', '%']) {
-                    spawned.insert(file_name(&key(&target.word)).to_string());
-                }
-                continue;
-            }
-            if first.trim_start_matches('@').eq_ignore_ascii_case("call") {
+        for mut words in calls::statements(&line, dialect) {
+            if words[0]
+                .trim_start_matches('@')
+                .eq_ignore_ascii_case("call")
+            {
                 words.remove(0);
             }
             if dialect == Dialect::Sh {
@@ -252,6 +195,25 @@ fn commands(script: &Script, ctx: &Ctx) -> (HashMap<Vec<String>, u32>, HashSet<S
                     .count();
                 words.drain(..before);
             }
+            let inner = wrappers::inner(&words, dialect);
+            if let Some(target) = script::in_words(&words, dialect, &ctx) {
+                let Some(first) = inner.words.first() else {
+                    continue;
+                };
+                // A name that holds a variable matches no process.
+                if !inner.elsewhere
+                    && (inner.process || spawns(first, &target.word, dialect))
+                    && !target.word.contains(['$', '%'])
+                {
+                    spawned.insert(file_name(&key(&target.word)).to_string());
+                }
+                continue;
+            }
+            // With arguments that are added on the way, no process would match.
+            if inner.more || inner.elsewhere {
+                continue;
+            }
+            let mut words = inner.words;
             let Some(first) = words.first() else {
                 continue;
             };
@@ -260,11 +222,24 @@ fn commands(script: &Script, ctx: &Ctx) -> (HashMap<Vec<String>, u32>, HashSet<S
             let variable = words
                 .iter()
                 .any(|w| w.contains('$') || w.matches('%').count() > 1 || w.contains('!'));
-            if variable || first.is_empty() || first.contains('=') || builtin(&first, dialect) {
+            // A name before `=` is a key of a table in PowerShell.
+            let key = words.get(1).is_some_and(|w| w == "=");
+            if variable
+                || key
+                || first.is_empty()
+                || first.contains('=')
+                || builtin(&first, dialect)
+            {
                 continue;
             }
             words[0] = first;
-            let mut words: Vec<String> = words.iter().map(|w| w.replace(OWN, &folder)).collect();
+            let mut words: Vec<String> = words
+                .iter()
+                .map(|w| match w.as_str() {
+                    "\"\"" => String::new(),
+                    _ => w.replace(OWN, &folder),
+                })
+                .collect();
             words[0] = program(&words[0]);
             *commands.entry(words).or_insert(0) += 1;
         }
@@ -353,8 +328,24 @@ fn observe(tree: &Tree, task: &Task, ctx: &Ctx, files: &[File]) -> Vec<Seen> {
     let mut shells = Vec::new();
     let mut inside: Vec<Option<usize>> = Vec::new();
     for process in &tree.processes {
-        let shell = ["cmd", "powershell", "pwsh", "sh", "bash", "dash"]
-            .contains(&program(&process.name).as_str())
+        // What a wrapper such as `timeout` starts is as good as started by the
+        // shell itself.
+        let shell = [
+            "cmd",
+            "powershell",
+            "pwsh",
+            "sh",
+            "bash",
+            "dash",
+            "env",
+            "nice",
+            "nohup",
+            "sudo",
+            "time",
+            "timeout",
+            "xargs",
+        ]
+        .contains(&program(&process.name).as_str())
             && process.parent.is_none_or(|at| shells[at]);
         let above = process.parent.and_then(|at| inside[at]);
         let span = (process.started_ms, process.ended_ms.or(task.finished_ms));
@@ -878,6 +869,16 @@ mod tests {
                 same("echo x && call a.cmd", "a.cmd"),
                 same("call ^\n a.cmd", "a.cmd"),
                 same("call sub\\a.cmd", "sub/a.cmd"),
+                same("call a", "a.cmd"),
+                same("a", "a.bat"),
+                same("if exist x a.cmd", "a.cmd"),
+                own("if exist x python a.py", "a.py", "python  a.py"),
+                own("if errorlevel 1 sh a.sh", "a.sh", "sh  a.sh"),
+                own("%ComSpec% /c a.cmd", "a.cmd", "cmd.exe  /c a.cmd"),
+                own("\"%ComSpec%\" /c a.cmd", "a.cmd", "cmd.exe  /c a.cmd"),
+                own("start \"build\" /b cmd /c a.cmd", "a.cmd", "cmd  /c a.cmd"),
+                own("start \"\" /wait a.cmd", "a.cmd", "cmd.exe  /c a.cmd"),
+                own("start a.py", "a.py", "python a.py"),
                 own("cmd /c a.cmd", "a.cmd", "cmd  /c a.cmd"),
                 own("cmd /d /c \"a.cmd x\"", "a.cmd", "cmd /d /c \"a.cmd x\""),
                 own("powershell -File a.ps1", "a.ps1", "powershell  -File a.ps1"),
@@ -913,6 +914,18 @@ mod tests {
                 same(". (Join-Path $PSScriptRoot 'a.ps1')", "a.ps1"),
                 same("if ($x) { .\\a.ps1 }", "a.ps1"),
                 same("$out = .\\a.ps1", "a.ps1"),
+                same("& .\\a", "a.ps1"),
+                same(".\\a", "a.ps1"),
+                same("Invoke-Expression '.\\a.ps1'", "a.ps1"),
+                same("Invoke-Command -FilePath .\\a.ps1", "a.ps1"),
+                same("try { .\\a.ps1 } catch {}", "a.ps1"),
+                same("switch (1) { 1 { .\\a.ps1 } }", "a.ps1"),
+                own("Start-Process a.cmd", "a.cmd", "cmd.exe /c a.cmd"),
+                own(
+                    "Start-Process powershell -ArgumentList '-File', 'a.ps1'",
+                    "a.ps1",
+                    "powershell -File a.ps1",
+                ),
                 own("cmd /c a.cmd", "a.cmd", "cmd.exe /c a.cmd"),
                 // What Windows makes of a batch file run by its name.
                 own("& .\\a.cmd", "a.cmd", "cmd.exe /c \"\".\\a.cmd\" \""),
@@ -945,6 +958,16 @@ mod tests {
                 own("true | ./a.sh", "a.sh", "/bin/sh ./a.sh"),
                 own("python3 a.py", "a.py", "python3 a.py"),
                 own("node a.js", "a.js", "node a.js"),
+                same(". ./a", "a"),
+                own("nohup ./a.sh", "a.sh", "/bin/sh ./a.sh"),
+                own("time sh a.sh", "a.sh", "sh a.sh"),
+                own("env X=1 ./a.sh", "a.sh", "/bin/sh ./a.sh"),
+                own("timeout 60 ./a.sh", "a.sh", "/bin/sh ./a.sh"),
+                own("sudo sh a.sh", "a.sh", "sh a.sh"),
+                own("nice -n 5 ./a.sh", "a.sh", "/bin/sh ./a.sh"),
+                own("command ./a.sh", "a.sh", "/bin/sh ./a.sh"),
+                own("xargs sh a.sh", "a.sh", "sh a.sh x"),
+                own("eval \"./a.sh\"", "a.sh", "/bin/sh ./a.sh"),
             ],
         );
     }
@@ -1015,6 +1038,22 @@ mod tests {
             ("a.sh", "exec cargo build", "cargo build"),
             ("a.sh", "if true; then cargo build; fi", "cargo build"),
             ("a.sh", "true && /usr/bin/make -j4", "make -j4"),
+            ("a.cmd", "if exist x cargo build", "cargo  build"),
+            ("a.cmd", "if errorlevel 1 cargo build", "cargo  build"),
+            ("a.cmd", "start /b cargo build", "cargo  build"),
+            ("a.cmd", "start /wait \"\" cargo build", "cargo  build"),
+            (
+                "a.ps1",
+                "Start-Process cargo -ArgumentList build -Wait",
+                "cargo build",
+            ),
+            ("a.ps1", "try { cargo build } catch {}", "cargo build"),
+            ("a.sh", "time cargo build", "cargo build"),
+            ("a.sh", "nohup cargo build", "cargo build"),
+            ("a.sh", "env X=1 cargo build", "cargo build"),
+            ("a.sh", "timeout 60 cargo build", "cargo build"),
+            ("a.sh", "nice cargo build", "cargo build"),
+            ("a.sh", "command cargo build", "cargo build"),
         ];
         for (i, (file, line, process)) in cases.iter().enumerate() {
             let interpreter = match file.rsplit('.').next().unwrap() {
@@ -1037,6 +1076,26 @@ mod tests {
             let node = &graph.nodes[1];
             assert_eq!((node.state, node.guessed), (Progress::Done, true), "{line}");
         }
+    }
+
+    /// On Windows a wrapper stays between the shell and the program.
+    #[test]
+    fn sees_a_program_below_a_wrapper() {
+        let folder = Folder::new(
+            "wrapper",
+            &[("job.sh", ". ./a.sh"), ("a.sh", "timeout 60 cargo build")],
+        );
+        let mut task = task(State::Succeeded);
+        task.spec.command = vec!["sh".into(), "job.sh".into()];
+        task.spec.cwd = folder.0.display().to_string();
+        let script = script::read(&task.spec, false).unwrap();
+        let tree = tree(&[
+            (None, "sh job.sh", 0, Some(100)),
+            (Some(0), "timeout 60 cargo build", 10, Some(20)),
+            (Some(1), "cargo build", 10, Some(20)),
+        ]);
+        let graph = build(&script, Some(&tree), &task, 500);
+        assert_eq!(graph.nodes[1].state, Progress::Done);
     }
 
     #[test]

@@ -63,6 +63,7 @@ run the real program are in `tests/cli.rs`.
 | `deny.rs` | The patterns of commands that are refused |
 | `script.rs` | Which script a command runs, and reading it |
 | `calls.rs` | The scripts that a script calls |
+| `wrappers.rs` | What `start`, `nohup` and the like run, and where an `if` ends |
 | `processes.rs` | The tree of processes a task has started |
 | `touched.rs` | Which variables of a task it seems to use, and why |
 | `graph.rs` | How far a task has got through its scripts. No side effects |
