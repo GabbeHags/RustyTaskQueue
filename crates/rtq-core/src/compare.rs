@@ -328,6 +328,8 @@ mod tests {
             note: text.is_none().then(|| "no copy".into()),
             as_now: false,
             calls: Vec::new(),
+            line: None,
+            own_process: false,
         }
     }
 

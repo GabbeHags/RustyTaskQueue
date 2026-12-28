@@ -16,7 +16,7 @@ use rtq_core::client;
 use rtq_core::daemon::Daemon;
 use rtq_core::events::Next;
 use rtq_core::sched::View;
-use rtq_core::touched::Touched;
+use rtq_core::variables::Variable;
 
 const PAGE: &str = include_str!("index.html");
 /// How often a quiet event stream is written to.
@@ -171,13 +171,13 @@ fn task(daemon: &Daemon, id: &str) -> ResponseBox {
         #[serde(flatten)]
         view: &'a View,
         env: Vec<(String, Option<String>)>,
-        touched: Vec<Touched>,
+        variables: Vec<Variable>,
     }
     match daemon.snapshot(Some(id), 0).find(id) {
         Some(view) => json(&Detail {
             view,
             env: daemon.environment(id).unwrap_or_default(),
-            touched: daemon.touched(id),
+            variables: daemon.variables(id),
         }),
         None => text(404, format!("There is no task {id}.")),
     }

@@ -52,7 +52,7 @@
   dt { color: var(--muted); }
   dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
   dl.options { margin: 0; }
-  #task-touched dd { overflow-wrap: anywhere; white-space: pre-wrap; }
+  #task-variables ol { margin: .2rem 0; padding-left: 1.4rem; }
   #task-script details { margin: .5rem 0 .5rem 1rem; }
   #task-graph > div { overflow: auto; max-height: 65vh; }
   #task-graph svg { display: block; font-size: .8rem; }
@@ -132,9 +132,9 @@
   <p class="meta"></p>
   <div class="graphs"></div>
 </section>
-<details id="task-touched" hidden>
+<details id="task-variables" hidden>
   <summary></summary>
-  <p class="meta">A guess from what the task was given, what its command and scripts name, what differs in its processes and what its programs are known to read. rtq cannot see what a program reads, so some may be missing.</p>
+  <p class="meta">What rtq, a --shell command and the scripts rtq reads change or use. Changes are in the order of the text, which does not prove what ran: a line in a branch not taken or in a comment may count, a loop shows once, and a name that a script builds while running is missed. What programs do by themselves is not listed.</p>
   <dl></dl>
 </details>
 <details id="task-env-file" hidden>
@@ -661,37 +661,43 @@ function optionsValue(t) {
   return value;
 }
 
-function variableList(variables) {
-  const list = el('dl', 'options');
-  list.append(...variables.flatMap(([name, value]) => row(name, el('dd', '', value))));
-  return list;
+// What one change does, and where.
+function changeParts(change) {
+  const what = { set: 'Set to', add: 'Added', prepend: 'Put in front', ask: 'Asked for with', remove: 'Removed' }[change.what];
+  const value = change.value === null ? '' : ' ' + (change.value || 'nothing');
+  const where = change.place + (change.own_process ? '. Run as its own process, so this does not reach its caller' : '');
+  return [el('div', '', what + value), el('div', 'meta', where)];
 }
 
-// The variables that were given, and the folders added to inherited ones, in the
-// order they are searched: the last one added is in front.
-function setVariables(t) {
-  const added = new Map();
-  for (const [name, folder] of t.prepended) added.set(name, [folder, ...added.get(name) ?? []]);
-  const variables = [
-    ...[...added].map(([name, folders]) => ['prepend ' + name, folders.join('\n')]),
-    ...Object.entries(t.set_env),
-  ];
-  return variables.length ? variableList(variables) : 'None';
-}
-
-// The variables the task seems to use, each with its value and why it is listed.
-// One that a process added has no value: none is kept. Kept apart from the facts,
-// so that it stays open.
-function fillTouched(view, touched, env) {
-  const box = $('task-touched');
-  box.hidden = touched.length === 0;
-  box.querySelector('summary').textContent = 'Environment variables it touched (' + touched.length + ')';
+// The variables that rtq and the scripts change or use. Kept apart from the
+// facts, so that it stays open.
+function fillVariables(view, variables, env) {
+  const box = $('task-variables');
+  box.hidden = variables.length === 0;
+  box.querySelector('summary').textContent = 'Environment variables (' + variables.length + ')';
   const values = new Map(env);
-  update(view, box.querySelector('dl'), touched.flatMap(({ name, reasons }) => {
-    const value = values.get(name);
+  update(view, box.querySelector('dl'), variables.flatMap(({ name, changes, used }) => {
     const dd = el('dd', '');
-    if (value !== undefined) dd.append(value === null ? el('div', 'meta', 'value not kept') : el('div', '', value));
-    dd.append(el('div', 'meta', reasons.join(', ')));
+    // What rtq set is in its changes, so it is not said twice.
+    if (!changes.some(c => c.what === 'set' && (c.place.startsWith('--') || c.place.startsWith('env file') || c.place.startsWith('from task')))) {
+      const value = values.get(name);
+      dd.append(el('div', 'meta', value === undefined ? 'Not set at the start' :
+        value === null ? 'At the start: value not kept' : 'At the start: ' + value));
+    }
+    if (changes.length === 1) dd.append(...changeParts(changes[0]));
+    if (changes.length > 1) {
+      const list = el('ol');
+      list.append(...changes.map(change => {
+        const item = el('li');
+        item.append(...changeParts(change));
+        return item;
+      }));
+      const details = el('details');
+      details.dataset.key = 'changes';
+      details.append(el('summary', '', changes.length + ' changes'), list);
+      dd.append(details);
+    }
+    if (used.length) dd.append(el('div', 'meta', 'Used in ' + used.join('; ')));
     return row(name, dd);
   }));
 }
@@ -1152,7 +1158,6 @@ function facts(t) {
     ['Command', t.command],
     ['rtq options', optionsValue(t)],
     ['rtq command', t.rtq_command ?? 'Not recorded'],
-    ['Set variables', setVariables(t)],
     ['Folder', t.cwd],
     ['Worktree', t.worktree],
     ['Branch', t.branch],
@@ -1412,7 +1417,7 @@ async function refreshTask() {
     view.stale = false;
     update(view, $('task-head'), [el('h2', '', 'Task #' + t.id), el('div', 'title', t.title)]);
     update(view, $('task-facts'), facts(t).flatMap(([name, value]) => row(name, factValue(value))));
-    fillTouched(view, t.touched, t.env);
+    fillVariables(view, t.variables, t.env);
     const box = $('task-log');
     const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 4;
     view.read += bytes.byteLength;
@@ -1446,13 +1451,14 @@ function show(id) {
   for (const part of ['task-head', 'task-resubmit', 'task-facts', 'task-log', 'task-log-note']) $(part).replaceChildren();
   $('task-resubmit').hidden = true;
   $('task-log').hidden = $('task-log-link').hidden = true;
-  for (const part of ['task-touched', 'task-env-file', 'task-refusal', 'task-graph', 'task-script', 'task-processes']) {
+  for (const part of ['task-variables', 'task-env-file', 'task-refusal', 'task-graph', 'task-script', 'task-processes']) {
     $(part).hidden = true;
     $(part).open = false;
   }
   $('task-usage').hidden = true;
   $('task-usage').querySelector('.graphs').replaceChildren();
-  // Or a script of the last task could stay open in this one.
+  // Or a list of changes or a script of the last task could stay open in this one.
+  $('task-variables').querySelector('dl').replaceChildren();
   $('task-script').querySelector('div').replaceChildren();
   for (const part of ['div', 'section']) $('task-graph').querySelector(part).replaceChildren();
   $('task-processes').querySelector('ul').replaceChildren();
