@@ -151,3 +151,68 @@ mod tests {
         assert_eq!(secs, [10, 60, 120, 180]);
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::seconds;
+    use crate::testing;
+
+    const PIECES: &[&str] = &[
+        "0",
+        "5",
+        "9",
+        "18446744073709551615",
+        ".",
+        "-",
+        "+",
+        "e",
+        " ",
+        "\n",
+        "\0",
+        "s",
+        // A digit, but not an ASCII one.
+        "٥",
+    ];
+
+    /// Whole numbers that fit, often one that is small or at the very top.
+    fn whole() -> impl Strategy<Value = u64> {
+        prop_oneof![0..1000u64, any::<u64>(), u64::MAX - 2..=u64::MAX]
+    }
+
+    proptest! {
+        #[test]
+        fn any_text_is_read_without_a_panic(text in testing::text(PIECES)) {
+            seconds(&text);
+        }
+
+        #[test]
+        fn a_decimal_number_is_rounded_up(
+            zeros in "0{0,30}",
+            whole in whole(),
+            fraction in prop_oneof!["0{0,30}", "[0-9]{0,30}", "0{20,40}[1-9]"],
+        ) {
+            let expected = whole.checked_add(u64::from(fraction.contains(|c| c != '0')));
+            prop_assert_eq!(seconds(&format!("{zeros}{whole}.{fraction}")), expected);
+            prop_assert_eq!(seconds(&format!("{zeros}{whole}")), Some(whole));
+            // With nothing before the point there is nothing but the fraction.
+            if !fraction.is_empty() {
+                let up = u64::from(fraction.contains(|c| c != '0'));
+                prop_assert_eq!(seconds(&format!(".{fraction}")), Some(up));
+            }
+        }
+
+        #[test]
+        fn a_number_that_is_too_large_is_refused(
+            number in prop_oneof![
+                (u128::from(u64::MAX) + 1..).prop_map(|number| number.to_string()),
+                // More than any integer type holds.
+                "[1-9][0-9]{39,200}",
+            ],
+            fraction in "(\\.[0-9]{0,10})?",
+        ) {
+            prop_assert_eq!(seconds(&format!("{number}{fraction}")), None);
+        }
+    }
+}
