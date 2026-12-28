@@ -86,9 +86,12 @@ above, is refused; see [refusing commands](docs/guide.md#refusing-commands).
 | 0 | The task succeeded |
 | other | The task's own exit code |
 | 121 | `rtq` could not do it, or is not running |
-| 124 | `--timeout` passed. The task is still queued or running |
+| 124 | `--timeout` passed, or the reader of the output went away. The task is still queued or running |
 | 125 | The task was cancelled or interrupted |
 | 127 | There is no task with that id |
+
+A reader that takes only the start of the output, such as `head`, is fine: `rtq`
+drops the rest and says nothing about it.
 
 ## Tell your agents
 
