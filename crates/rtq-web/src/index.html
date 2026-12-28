@@ -964,6 +964,7 @@ function facts(t) {
     ['Waited', span(t.waited_secs)],
     ['Ran', t.run_secs === null ? null : span(t.run_secs)],
     ['--estimate', saved && t.source === 'guess' ? span(t.expected_secs) : null],
+    ['--estimator', saved && t.own_estimates.estimator_secs != null ? span(t.own_estimates.estimator_secs) : null],
     ["rtq's estimate", ownEstimate(t)],
     ['Expected', saved ? null : estimate(t)],
     ['Log file', t.started_ms === null ? null : t.log],

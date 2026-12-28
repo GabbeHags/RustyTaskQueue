@@ -58,6 +58,7 @@ run the real program are in `tests/cli.rs`.
 | `sched.rs` | Which task goes next, and the queue as shown. No side effects |
 | `store.rs` | Files under `~/.rtq`, settings and run time history |
 | `lookup.rs` | Which env file or other such file a task takes |
+| `estimator.rs` | Asking the program given with `--estimator` |
 | `envfile.rs` | The format of an env file |
 | `deny.rs` | The patterns of commands that are refused |
 | `script.rs` | Which script a command runs, and reading it |

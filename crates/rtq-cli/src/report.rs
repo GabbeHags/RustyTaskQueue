@@ -89,8 +89,8 @@ fn waited_for(view: &View) -> String {
 }
 
 /// What `rtq status` adds about estimates. rtq's own is as it was when the task
-/// was added. The given one is only repeated for a finished task, as the line
-/// from `describe` has it until then.
+/// was added. Those given by the submitter are only repeated for a finished
+/// task, as the line from `describe` has them until then.
 pub fn estimate_lines(view: &View) -> Vec<String> {
     let mut lines = Vec::new();
     let Some(own) = view.own_estimates else {
@@ -101,6 +101,11 @@ pub fn estimate_lines(view: &View) -> Vec<String> {
         && let Some(secs) = view.expected_secs
     {
         lines.push(format!("--estimate:     {}", format_secs(secs)));
+    }
+    if view.state.is_finished()
+        && let Some(secs) = own.estimator_secs
+    {
+        lines.push(format!("--estimator:    {}", format_secs(secs)));
     }
     let own = own.history_secs.map_or("unknown".into(), |secs| {
         format!("{} (history)", format_secs(secs))

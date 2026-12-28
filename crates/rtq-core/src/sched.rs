@@ -14,6 +14,7 @@ const UNKNOWN_SECS: u64 = 300;
 #[serde(rename_all = "lowercase")]
 pub enum Source {
     Guess,
+    Estimator,
     History,
     Unknown,
 }
@@ -22,6 +23,8 @@ pub enum Source {
 pub fn expected(task: &Task, history: &History) -> (Option<u64>, Source) {
     if let Some(secs) = task.spec.estimate_secs {
         (Some(secs), Source::Guess)
+    } else if let Some(secs) = task.own_estimates.and_then(|own| own.estimator_secs) {
+        (Some(secs), Source::Estimator)
     } else if let Some(secs) = history.estimate(&task.spec.key) {
         (Some(secs), Source::History)
     } else {

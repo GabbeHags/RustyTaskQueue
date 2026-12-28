@@ -59,6 +59,7 @@ Options for `submit` and `run`:
 | --- | --- |
 | `--name` | A short title for the queue |
 | `--estimate 5m` | Your guess of the run time |
+| `--estimator <path>` | A program that prints the run time in seconds, instead of `--estimate`; see [asking a program](docs/guide.md#asking-a-program-for-the-estimate) |
 | `--needs cpu,gpu,disk` | What the task is heavy on. Shown now; separate locks may use it later |
 | `--priority low` | Start it only when no normal task is waiting |
 | `--cwd <dir>` | Folder to run in |
@@ -133,8 +134,9 @@ A task added with `--priority low` starts only when no normal task is waiting,
 in either order. Waiting does not raise it, so it can wait for as long as normal
 tasks keep arriving.
 
-The expected time is `--estimate` if given, else the median of the last five
-successful runs with the same key, else unknown. Unknown tasks rank in the middle.
+The expected time is `--estimate` if given, else what the `--estimator` program
+printed, else the median of the last five successful runs with the same key, else
+unknown. Unknown tasks rank in the middle.
 By default the key is the repository, the folder inside it and the command, so
 all worktrees of a repository share history.
 

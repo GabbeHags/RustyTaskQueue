@@ -11,6 +11,7 @@ pub mod client;
 pub mod daemon;
 pub mod deny;
 mod envfile;
+mod estimator;
 pub mod events;
 pub mod graph;
 mod ipc;

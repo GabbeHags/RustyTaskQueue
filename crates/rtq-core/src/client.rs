@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -13,6 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::daemon;
 use crate::deny::{self, Refusal};
 use crate::envfile::{self, Change};
+use crate::estimator;
 use crate::ipc::{self, Request, Response};
 use crate::lookup::{self, FileCopy};
 use crate::model::{HIDDEN, Priority, Resource, Spec, State, Task, is_secret_name, now_ms};
@@ -74,6 +75,8 @@ pub struct SubmitOptions {
     pub name: Option<String>,
     pub needs: Vec<Resource>,
     pub estimate_secs: Option<u64>,
+    /// A program to ask how long the task will take, instead of `estimate_secs`.
+    pub estimator: Option<PathBuf>,
     /// Normal for a new task when not given.
     pub priority: Option<Priority>,
     pub key: Option<String>,
@@ -201,6 +204,12 @@ fn inherit(given: SubmitOptions, old: &Spec) -> SubmitOptions {
     // that was chosen is kept.
     let old_cwd = PathBuf::from(&old.cwd);
     let made = project::history_key(&project::detect(&old_cwd), &old_cwd, &old.command_line());
+    // Two ways to say how long it takes, so giving either one replaces both.
+    let (estimate_secs, estimator) = if given.estimate_secs.is_some() || given.estimator.is_some() {
+        (given.estimate_secs, given.estimator)
+    } else {
+        (old.estimate_secs, old.estimator.as_ref().map(PathBuf::from))
+    };
     SubmitOptions {
         command,
         shell,
@@ -211,7 +220,8 @@ fn inherit(given: SubmitOptions, old: &Spec) -> SubmitOptions {
         } else {
             given.needs
         },
-        estimate_secs: given.estimate_secs.or(old.estimate_secs),
+        estimate_secs,
+        estimator,
         priority: given.priority.or(Some(old.priority)),
         after: given.after.or(old.after),
         key: given
@@ -359,6 +369,18 @@ fn build_spec(
         name: options.name,
         needs: options.needs,
         estimate_secs: options.estimate_secs,
+        // From where the person is, like the other files they name.
+        estimator: match options.estimator {
+            Some(path) => Some(
+                std::path::absolute(&path)?
+                    .into_os_string()
+                    .into_string()
+                    .ok()
+                    .with_context(|| format!("{} is not UTF-8", path.display()))?,
+            ),
+            None => None,
+        },
+        estimator_secs: None,
         priority: options.priority.unwrap_or_default(),
         key,
         worktree: project.worktree.map(|p| p.display().to_string()),
@@ -434,7 +456,41 @@ pub fn submit(store: &Store, options: SubmitOptions) -> Result<u64> {
     add(store, spec)
 }
 
-fn add(store: &Store, spec: Spec) -> Result<u64> {
+/// Asks the task's estimator, if it has one. A task is added whether or not
+/// that works.
+fn ask_estimator(spec: &mut Spec) {
+    let (Some(file), Some(env)) = (&spec.estimator, &spec.env) else {
+        return;
+    };
+    let file = Path::new(file);
+    // Not `eprintln!`, which panics when nobody reads it.
+    let warn = |text: String| {
+        let _ = writeln!(std::io::stderr(), "rtq: {text}");
+    };
+    let waiting = |passed: Duration| {
+        warn(format!(
+            "still waiting for the estimate from {} after {} seconds",
+            file.display(),
+            passed.as_secs()
+        ));
+    };
+    match estimator::ask(
+        file,
+        &spec.command,
+        Path::new(&spec.cwd),
+        env,
+        estimator::warnings(),
+        waiting,
+    ) {
+        Ok(secs) => spec.estimator_secs = secs,
+        Err(e) => warn(format!("no estimate from {}: {e:#}", file.display())),
+    }
+}
+
+fn add(store: &Store, mut spec: Spec) -> Result<u64> {
+    // Here, so that a resubmitted task is asked about after the old one is
+    // cancelled, and sees what that left behind.
+    ask_estimator(&mut spec);
     let info = ensure_daemon(store)?;
     let answer = match spec.after {
         None => ipc::call(&info, Request::Submit(Box::new(spec))),
@@ -539,6 +595,7 @@ fn for_the_rest(old: &Spec, given: &SubmitOptions) -> SubmitOptions {
         name: None,
         needs: Vec::new(),
         estimate_secs: None,
+        estimator: None,
         priority: None,
         key: None,
         after: None,
@@ -786,6 +843,7 @@ mod tests {
             name: None,
             needs: Vec::new(),
             estimate_secs: None,
+            estimator: None,
             priority: None,
             key: None,
             after: None,

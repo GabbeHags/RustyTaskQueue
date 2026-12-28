@@ -85,6 +85,13 @@ pub struct Spec {
     #[serde(default)]
     pub needs: Vec<Resource>,
     pub estimate_secs: Option<u64>,
+    /// The program asked how long the task will take, as a full path.
+    #[serde(default)]
+    pub estimator: Option<String>,
+    /// What it answered. Only carried to the background process, which keeps it
+    /// in `own_estimates`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimator_secs: Option<u64>,
     #[serde(default)]
     pub priority: Priority,
     /// Tasks with the same key share their run time history.
@@ -183,13 +190,16 @@ impl Spec {
     }
 }
 
-/// What rtq itself would have expected a task to take, worked out when it was
-/// added, whether or not that was used. Saved because history moves on, and soon
-/// includes the task's own run.
+/// What a task was expected to take apart from `--estimate`, worked out when it
+/// was added, whether or not that was used. Saved because history moves on, and
+/// soon includes the task's own run, and a program is asked only once.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnEstimates {
     /// From earlier runs with the same key. None when there were none.
     pub history_secs: Option<u64>,
+    /// What the program given with `--estimator` answered.
+    #[serde(default)]
+    pub estimator_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
