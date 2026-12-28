@@ -35,6 +35,7 @@
   dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
   dl.options { margin: 0; }
   #task-env dd { overflow-wrap: anywhere; white-space: pre-wrap; }
+  #task-script details { margin: .5rem 0 .5rem 1rem; }
   pre { border: 1px solid var(--line); border-radius: 6px; padding: .6rem .8rem; max-height: 65vh; overflow: auto; font-size: .82rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   nav { display: flex; gap: 1.2rem; border-bottom: 1px solid var(--line); margin-top: 1rem; }
   nav a { color: var(--muted); text-decoration: none; padding: .35rem 0; border-bottom: 2px solid transparent; }
@@ -83,8 +84,7 @@
 </details>
 <details id="task-script" hidden>
   <summary></summary>
-  <p class="meta"></p>
-  <pre></pre>
+  <div></div>
 </details>
 <h2>Log</h2>
 <p><a id="task-log-link" target="_blank">Open the log on its own</a> <span class="meta" id="task-log-note"></span></p>
@@ -458,18 +458,36 @@ function fillEnvFile(file) {
 function fillScript(view, script) {
   const text = JSON.stringify(script);
   if (view.script === text) return;
-  view.script = text;
   const box = $('task-script');
   box.hidden = script === null;
-  if (script === null) return;
-  const name = script.path.split(/[\\/]/).pop();
-  box.querySelector('summary').textContent = 'Script ' + name;
+  if (script === null) {
+    view.script = text;
+    return;
+  }
+  box.querySelector('summary').textContent = 'Script ' + fileName(script.path);
+  // Only what changed is touched, so the scripts that were opened stay open.
+  const state = {};
+  update(state, box.querySelector('div'), scriptContents(script));
+  // Text the user holds is left as it was, and is come back to.
+  if (!state.stale) view.script = text;
+}
+
+const fileName = path => path.split(/[\\/]/).pop();
+
+// What is shown of one script, followed by the scripts that it calls.
+function scriptContents(script) {
   const version = script.text === null ? ''
     : script.as_now ? ', as the file is now' : ', as it was when the task started';
-  box.querySelector('p').textContent = script.note ? script.path + ': ' + script.note : script.path + version;
-  const code = box.querySelector('pre');
-  code.hidden = script.text === null;
-  code.textContent = script.text ?? '';
+  const parts = [el('p', 'meta', script.note ? script.path + ': ' + script.note : script.path + version)];
+  if (script.text !== null) parts.push(el('pre', '', script.text));
+  for (const call of script.calls ?? []) {
+    const details = el('details');
+    details.dataset.key = call.path;
+    const name = 'Script ' + fileName(call.path) + (call.text === null ? ' (not shown)' : '');
+    details.append(el('summary', '', name), ...scriptContents(call));
+    parts.push(details);
+  }
+  return parts;
 }
 
 // The copy never changes, so this is done once for each view of a task.
@@ -578,7 +596,7 @@ async function refreshTask() {
     }
     if (script !== undefined) {
       fillScript(view, script);
-      view.scriptKept = t.state !== 'queued' && !script?.as_now;
+      view.scriptKept = t.state !== 'queued' && !script?.as_now && view.script === JSON.stringify(script);
     }
     view.stale = false;
     update(view, $('task-head'), [el('h2', '', 'Task #' + t.id), el('div', 'title', t.title)]);
@@ -616,6 +634,8 @@ function show(id) {
     $(part).hidden = true;
     $(part).open = false;
   }
+  // Or a script of the last task could stay open in this one.
+  $('task-script').querySelector('div').replaceChildren();
   if (id !== null) {
     $('task-log-link').href = '/log/' + id;
     refreshTask();

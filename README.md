@@ -74,8 +74,8 @@ Variables in a `.rtq.env` file in that folder or above are added to it, and a
 `prepend PATH=tools` line there puts a folder in front of `PATH`; see
 [env files](docs/guide.md#env-files). A
 script is read when its task starts, not when it is submitted, so do not reuse a
-temporary script's file name for another task. The web page shows that script, and
-a copy of it is kept with the task.
+temporary script's file name for another task. The web page shows that script and
+the scripts it calls, and copies of them are kept with the task.
 
 A command that matches a pattern in a `.rtq-deny` file, in the task's folder or
 above, is refused; see [refusing commands](docs/guide.md#refusing-commands).
