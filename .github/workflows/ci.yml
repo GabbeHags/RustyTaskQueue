@@ -11,6 +11,12 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request makes the run for the old one useless, so cancel
+# it. Each push to main has a group of its own and is never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   # A rebase merge of a branch that already contained main puts the same files on
   # main as its pull request tested. Anything less certain than that is tested.
