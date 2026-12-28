@@ -85,9 +85,13 @@ pub struct Spec {
     #[serde(default)]
     pub needs: Vec<Resource>,
     pub estimate_secs: Option<u64>,
-    /// The program asked how long the task will take, as a full path.
+    /// The program asked how long the task will take: a full path, or a bare
+    /// name to look up on `PATH`.
     #[serde(default)]
     pub estimator: Option<String>,
+    /// Its own arguments, which come before the task's command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub estimator_args: Vec<String>,
     /// What it answered. Only carried to the background process, which keeps it
     /// in `own_estimates`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -100,6 +100,10 @@ fn asked(old: &Spec, new: &Spec, same_after: bool) -> Vec<Row> {
         }),
         both("--estimate", &|s| s.estimate_secs.map(format_secs)),
         both("--estimator", &|s| s.estimator.clone()),
+        // One a line, as they can hold spaces.
+        both("--estimator-arg", &|s| {
+            (!s.estimator_args.is_empty()).then(|| s.estimator_args.join("\n"))
+        }),
         both("Priority", &|s| {
             Some(format!("{:?}", s.priority).to_lowercase())
         }),

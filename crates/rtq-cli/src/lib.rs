@@ -71,9 +71,17 @@ struct TaskArgs {
     #[arg(long, value_parser = parse_duration)]
     estimate: Option<u64>,
     /// A program that prints how many seconds it will take; it gets the command
-    /// as its arguments
-    #[arg(long, value_name = "PATH", conflicts_with = "estimate")]
+    /// as its arguments. A name without a folder is looked up on PATH
+    #[arg(long, value_name = "PROGRAM", conflicts_with = "estimate")]
     estimator: Option<PathBuf>,
+    /// An argument for the estimator, before the command (repeatable)
+    #[arg(
+        long,
+        value_name = "ARG",
+        requires = "estimator",
+        allow_hyphen_values = true
+    )]
+    estimator_arg: Vec<String>,
     /// What the task is heavy on
     #[arg(long, value_delimiter = ',')]
     needs: Vec<Need>,
@@ -249,6 +257,7 @@ fn options(task: TaskArgs) -> SubmitOptions {
         needs: task.needs.into_iter().map(Resource::from).collect(),
         estimate_secs: task.estimate,
         estimator: task.estimator,
+        estimator_args: task.estimator_arg,
         priority: task.priority.map(Priority::from),
         key: task.key,
         after: task.after,
@@ -295,9 +304,12 @@ fn given_options(args: impl Iterator<Item = std::ffi::OsString>) -> Option<Vec<(
             continue;
         }
         let values = matches.get_raw(id)?.map(|v| v.to_string_lossy());
-        // One row for each variable.
+        // One row for each variable, and for each argument, which may hold a
+        // comma itself.
         if matches!(long, "env" | "secret-env") {
             given.extend(values.map(|v| (long.to_string(), shown(long, &v))));
+        } else if long == "estimator-arg" {
+            given.extend(values.map(|v| (long.to_string(), v.into_owned())));
         } else {
             given.push((long.to_string(), values.collect::<Vec<_>>().join(",")));
         }
@@ -316,6 +328,9 @@ fn as_typed(args: impl Iterator<Item = std::ffi::OsString>) -> String {
         let arg = arg.to_string_lossy();
         // After `--` everything belongs to the program.
         let arg = match pending.take() {
+            // Kept as it is, and not read as an option even when it looks
+            // like one: `--` here does not end the options.
+            Some("estimator-arg") => arg.into_owned(),
             Some(option) => shown(option, &arg),
             None if !options => arg.into_owned(),
             None => match arg.strip_prefix("--").and_then(|a| a.split_once('=')) {
@@ -323,7 +338,7 @@ fn as_typed(args: impl Iterator<Item = std::ffi::OsString>) -> String {
                     format!("--{option}={}", shown(option, value))
                 }
                 _ => {
-                    pending = ["env", "secret-env"]
+                    pending = ["env", "secret-env", "estimator-arg"]
                         .into_iter()
                         .find(|option| arg.strip_prefix("--") == Some(*option));
                     options = arg != "--";
@@ -666,6 +681,41 @@ mod tests {
             expected.map(|(name, value)| (name.to_string(), value.to_string()))
         );
         assert_eq!(list(&["rtq", "submit", "--", "cargo"]), []);
+    }
+
+    #[test]
+    fn an_argument_for_the_estimator_is_not_read_as_an_option_of_rtq() {
+        let args = [
+            "submit",
+            "--estimator",
+            "python",
+            "--estimator-arg",
+            "--",
+            "--estimator-arg=--sizes=1,2",
+            "--estimator-arg",
+            "--env",
+            "--secret-env",
+            "DB=two",
+            "--",
+            "tool",
+        ];
+        assert_eq!(
+            as_typed(args.into_iter().map(Into::into)),
+            "rtq submit --estimator python --estimator-arg -- --estimator-arg=--sizes=1,2 \
+             --estimator-arg --env --secret-env DB=**** -- tool"
+        );
+        let rows = given_options(["rtq"].into_iter().chain(args).map(Into::into)).unwrap();
+        let rows: Vec<String> = rows.iter().map(|(n, v)| format!("{n} {v}")).collect();
+        assert_eq!(
+            rows,
+            [
+                "estimator python",
+                "estimator-arg --",
+                "estimator-arg --sizes=1,2",
+                "estimator-arg --env",
+                "secret-env DB=****",
+            ]
+        );
     }
 
     #[test]
