@@ -16,6 +16,7 @@ use rtq_core::client;
 use rtq_core::daemon::Daemon;
 use rtq_core::events::Next;
 use rtq_core::sched::View;
+use rtq_core::store::Setting;
 use rtq_core::variables::Variable;
 
 const PAGE: &str = include_str!("index.html");
@@ -352,7 +353,29 @@ fn queue(daemon: &Daemon) -> ResponseBox {
 }
 
 fn settings(daemon: &Daemon) -> ResponseBox {
-    json(&daemon.settings().0.settings())
+    /// A setting and where on this computer it acts.
+    #[derive(Serialize)]
+    struct Shown {
+        #[serde(flatten)]
+        setting: Setting,
+        paths: Vec<String>,
+    }
+    let shown: Vec<Shown> = daemon
+        .settings()
+        .0
+        .settings()
+        .into_iter()
+        .map(|setting| Shown {
+            paths: daemon
+                .store
+                .setting_paths(setting.key)
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect(),
+            setting,
+        })
+        .collect();
+    json(&shown)
 }
 
 fn answer(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> ResponseBox {

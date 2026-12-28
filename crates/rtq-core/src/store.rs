@@ -308,12 +308,35 @@ impl Store {
         Ok(Store { home })
     }
 
+    fn tasks_dir(&self) -> PathBuf {
+        self.home.join("tasks")
+    }
+
     pub fn task_dir(&self, id: u64) -> PathBuf {
-        self.home.join("tasks").join(id.to_string())
+        self.tasks_dir().join(id.to_string())
     }
 
     pub fn log_path(&self, id: u64) -> PathBuf {
         self.task_dir(id).join("output.log")
+    }
+
+    fn history_file(&self) -> PathBuf {
+        self.home.join("history.jsonl")
+    }
+
+    fn parts_file(&self) -> PathBuf {
+        self.home.join("parts.jsonl")
+    }
+
+    /// The files and folders that a setting is about, for showing to a person.
+    /// `<id>` stands for the id of any task. Empty for a setting that has none.
+    pub fn setting_paths(&self, key: &str) -> Vec<PathBuf> {
+        match key {
+            "web_log_mb" => vec![self.tasks_dir().join("<id>").join("output.log")],
+            "keep_logs_gb" => vec![self.tasks_dir()],
+            "keep_history" => vec![self.history_file(), self.parts_file()],
+            _ => Vec::new(),
+        }
     }
 
     fn script_path(&self, id: u64) -> PathBuf {
@@ -636,13 +659,13 @@ impl Store {
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.home.join("history.jsonl"))?;
+            .open(self.history_file())?;
         writeln!(file, "{}", serde_json::to_string(&entry)?)?;
         Ok(())
     }
 
     fn runs(&self) -> Vec<HistoryEntry> {
-        let text = fs::read_to_string(self.home.join("history.jsonl")).unwrap_or_default();
+        let text = fs::read_to_string(self.history_file()).unwrap_or_default();
         text.lines()
             .filter_map(|line| serde_json::from_str(line).ok())
             .collect()
@@ -668,13 +691,13 @@ impl Store {
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.home.join("parts.jsonl"))?;
+            .open(self.parts_file())?;
         file.write_all(text.as_bytes())?;
         Ok(())
     }
 
     fn part_runs(&self) -> Vec<PartEntry> {
-        let text = fs::read_to_string(self.home.join("parts.jsonl")).unwrap_or_default();
+        let text = fs::read_to_string(self.parts_file()).unwrap_or_default();
         text.lines()
             .filter_map(|line| serde_json::from_str(line).ok())
             .collect()
@@ -688,14 +711,14 @@ impl Store {
     /// many scripts and programs.
     pub fn trim_history(&self, keep: usize) -> Result<()> {
         let runs = self.runs();
-        trim(&self.home.join("history.jsonl"), &runs, keep, |run| {
+        trim(&self.history_file(), &runs, keep, |run| {
             (&run.key, run.at_ms)
         })?;
         let parts = self.part_runs();
         if parts.is_empty() {
             return Ok(());
         }
-        trim(&self.home.join("parts.jsonl"), &parts, keep, |part| {
+        trim(&self.parts_file(), &parts, keep, |part| {
             (kind_of(&part.key), part.at_ms)
         })
     }

@@ -698,7 +698,8 @@ Open it with `rtq web` or from the tray icon. It is normally at
   [how far its scripts have got](#how-far-the-scripts-have-got),
   [the processes it started](#the-processes-of-a-task) and
   [what it used of the computer](#what-a-task-used).
-- **Settings** changes the settings.
+- **Settings** changes the settings. Under a setting about files, it shows their
+  full path on this computer.
 - **Restart** and **Stop** act on `rtq` itself, and ask first when tasks are
   running or waiting. After a restart the page reconnects by itself. After a
   stop, start `rtq` again with `rtq start`.
