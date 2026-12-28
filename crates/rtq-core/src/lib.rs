@@ -19,6 +19,7 @@ pub mod graph;
 mod ipc;
 pub mod lookup;
 pub mod model;
+mod platform;
 pub mod processes;
 mod project;
 pub mod sched;

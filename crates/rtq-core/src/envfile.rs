@@ -6,6 +6,7 @@
 use anyhow::{Result, bail};
 
 use crate::model::is_secret_name;
+use crate::platform::PATH_LIST_SEPARATOR;
 
 /// What a line does to the variable it names.
 #[derive(Debug, PartialEq, Eq)]
@@ -14,11 +15,6 @@ pub enum Change<'a> {
     /// A folder to put in front of a list of folders, such as `PATH`.
     Prepend(&'a str),
 }
-
-#[cfg(windows)]
-const SEPARATOR: char = ';';
-#[cfg(not(windows))]
-const SEPARATOR: char = ':';
 
 /// The lines of a file, in its order: the name of each and what it does. An
 /// error names the line and never repeats it, as it may hold a secret.
@@ -46,7 +42,7 @@ pub fn parse(text: &str) -> Result<Vec<(&str, Change<'_>)>> {
             continue;
         }
         // An empty entry in `PATH` means the current folder.
-        if value.is_empty() || value.contains(SEPARATOR) {
+        if value.is_empty() || value.contains(PATH_LIST_SEPARATOR) {
             bail!("line {number} needs one folder");
         }
         // What is added is saved and shown, so it must not be a secret.
@@ -85,7 +81,7 @@ fn variable(line: &str) -> Option<(&str, &str)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Change, SEPARATOR, parse};
+    use super::{Change, PATH_LIST_SEPARATOR, parse};
 
     #[test]
     fn values_are_taken_as_written() {
@@ -133,7 +129,10 @@ mod tests {
         for (bad, says) in [
             ("prepend PATH".to_string(), "is not NAME=VALUE"),
             ("prepend PATH=".to_string(), "needs one folder"),
-            (format!("prepend PATH=a{SEPARATOR}b"), "needs one folder"),
+            (
+                format!("prepend PATH=a{PATH_LIST_SEPARATOR}b"),
+                "needs one folder",
+            ),
             (
                 "prepend API_KEY=hidden-text".to_string(),
                 "adds to a variable that is hidden as a secret",

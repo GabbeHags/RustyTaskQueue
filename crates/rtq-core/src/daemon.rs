@@ -20,6 +20,7 @@ use crate::graph::{self, Graph};
 use crate::ipc::{self, Request, Response};
 use crate::lookup::FileCopy;
 use crate::model::{OwnEstimates, Spec, State, Task, now_ms};
+use crate::platform;
 use crate::processes::{Tracker, Tree};
 use crate::sched::{self, Snapshot};
 use crate::script::{self, Script};
@@ -807,7 +808,7 @@ fn start(spec: &Spec, log: &std::path::Path) -> Result<(std::process::Child, Pro
 fn build_command(spec: &Spec) -> Result<Command> {
     let first = spec.command.first().context("the command is empty")?;
     if spec.shell {
-        return Ok(shell_command(&spec.command_line()));
+        return Ok(platform::shell_command(&spec.command_line()));
     }
     // Look the program up in the submitter's PATH. This also finds `npm.cmd`
     // and other scripts, which plain process creation on Windows does not.
@@ -816,21 +817,6 @@ fn build_command(spec: &Spec) -> Result<Command> {
     let mut command = Command::new(program);
     command.args(&spec.command[1..]);
     Ok(command)
-}
-
-#[cfg(windows)]
-fn shell_command(line: &str) -> Command {
-    use std::os::windows::process::CommandExt;
-    let mut command = Command::new("cmd.exe");
-    command.raw_arg(format!("/d /s /c \"{line}\""));
-    command
-}
-
-#[cfg(not(windows))]
-fn shell_command(line: &str) -> Command {
-    let mut command = Command::new("sh");
-    command.args(["-c", line]);
-    command
 }
 
 fn serve(daemon: Arc<Daemon>, listener: TcpListener, token: String) {

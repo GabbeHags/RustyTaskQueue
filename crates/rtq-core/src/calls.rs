@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::platform;
 use crate::script::{self, Ctx, Dialect, OWN, Script, Target};
 use crate::wrappers;
 
@@ -352,10 +353,10 @@ fn here_document(line: &str) -> Option<String> {
 fn own_folder(line: &str, dialect: Dialect) -> String {
     let own = OWN.to_string();
     // A script written for Windows names folders with `\`.
-    let line = if cfg!(windows) || dialect == Dialect::Sh {
+    let line = if dialect == Dialect::Sh {
         line.to_string()
     } else {
-        line.replace('\\', "/")
+        platform::with_native_separators(line)
     };
     match dialect {
         // It ends in a separator of its own.

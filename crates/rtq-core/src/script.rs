@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Spec, State, Task};
+use crate::platform::SHELL_DIALECT;
 use crate::wrappers;
 
 /// A larger script is not shown, so that a task cannot fill the disk or the page.
@@ -183,12 +184,7 @@ pub(crate) fn context(spec: &Spec) -> Ctx {
 fn find(spec: &Spec) -> Option<(PathBuf, bool)> {
     let ctx = context(spec);
     let target = if spec.shell {
-        let dialect = if cfg!(windows) {
-            Dialect::Cmd
-        } else {
-            Dialect::Sh
-        };
-        in_line(&spec.command_line(), dialect, ctx)
+        in_line(&spec.command_line(), SHELL_DIALECT, ctx)
     } else {
         in_words(&spec.command, Dialect::Direct, &ctx)
     }?;

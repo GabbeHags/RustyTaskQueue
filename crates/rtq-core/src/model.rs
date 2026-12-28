@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::deny::Refusal;
 use crate::lookup::FileCopy;
+use crate::platform;
 
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
@@ -184,13 +185,7 @@ impl Spec {
     pub fn search_path(&self) -> Option<&str> {
         let env = self.env.as_ref()?;
         env.iter()
-            .find(|(name, _)| {
-                if cfg!(windows) {
-                    name.eq_ignore_ascii_case("PATH")
-                } else {
-                    *name == "PATH"
-                }
-            })
+            .find(|(name, _)| platform::same_name(name, "PATH"))
             .map(|(_, value)| value.as_str())
     }
 

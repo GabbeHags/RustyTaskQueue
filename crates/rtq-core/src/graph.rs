@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::calls;
 use crate::model::{State, Task};
+use crate::platform;
 use crate::processes::Tree;
 use crate::script::{self, Ctx, Dialect, OWN, Script, builtin};
 use crate::wrappers;
@@ -90,12 +91,7 @@ impl Seen {
 
 /// The same path written another way.
 fn key(path: &str) -> String {
-    let path = path.replace('\\', "/");
-    if cfg!(windows) {
-        path.to_lowercase()
-    } else {
-        path
-    }
+    platform::path_key(path.replace('\\', "/"))
 }
 
 fn file_name(path: &str) -> &str {
@@ -378,18 +374,12 @@ pub(crate) fn programs(tree: &Tree, ctx: &Ctx) -> Vec<(Vec<String>, u64)> {
     programs
 }
 
-/// Whether two keys name one path, where Windows may have written a folder in
-/// its short form, such as `RUNNER~1` for `runneradmin`, in one of them.
+/// Whether two keys name one path, though a folder may be written two ways.
 fn same_path(a: &str, b: &str) -> bool {
-    let short = |short: &str, long: &str| {
-        short.split_once('~').is_some_and(|(start, rest)| {
-            rest.starts_with(|c: char| c.is_ascii_digit()) && long.starts_with(start)
-        })
-    };
     a.split('/').count() == b.split('/').count()
         && a.split('/')
             .zip(b.split('/'))
-            .all(|(a, b)| a == b || (cfg!(windows) && (short(a, b) || short(b, a))))
+            .all(|(a, b)| platform::same_folder_name(a, b))
 }
 
 /// The script a process was started to run.

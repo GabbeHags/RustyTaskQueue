@@ -7,6 +7,7 @@ use serde::Serialize;
 use similar::{ChangeTag, TextDiff};
 
 use crate::model::{HIDDEN, Spec, Task, format_secs};
+use crate::platform::name_key;
 use crate::script::Script;
 
 /// One thing that both tasks have, or one of them.
@@ -122,33 +123,25 @@ fn asked(old: &Spec, new: &Spec, same_after: bool) -> Vec<Row> {
     rows
 }
 
-/// Windows does not tell upper and lower case apart in variable names.
-fn key(name: &str) -> String {
-    match cfg!(windows) {
-        true => name.to_uppercase(),
-        false => name.to_string(),
-    }
-}
-
-/// Each variable of a task by `key`, with its name and what may be shown of it.
+/// Each variable of a task by `name_key`, with its name and what may be shown of it.
 /// An inherited value is never shown, only that the task had the variable.
 fn variables_of(spec: &Spec) -> BTreeMap<String, (String, String)> {
     let mut all: BTreeMap<String, (String, String)> = spec
         .environment()
         .into_iter()
-        .map(|(name, _)| (key(&name), (name, "inherited".to_string())))
+        .map(|(name, _)| (name_key(&name), (name, "inherited".to_string())))
         .collect();
     let mut given: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
     // The last folder added is in front, so it is listed first.
     for (name, folder) in spec.prepended.iter().rev() {
         given
-            .entry(key(name))
+            .entry(name_key(name))
             .or_insert_with(|| (name.clone(), Vec::new()))
             .1
             .push(format!("prepend {folder}"));
     }
     for (name, value) in &spec.set_env {
-        given.insert(key(name), (name.clone(), vec![value.clone()]));
+        given.insert(name_key(name), (name.clone(), vec![value.clone()]));
     }
     for (key, (name, lines)) in given {
         all.insert(key, (name, lines.join("\n")));
@@ -161,7 +154,7 @@ fn variables(old: &Spec, new: &Spec, notes: &mut Vec<String>) -> Vec<Row> {
     let changed: Option<BTreeSet<String>> = new
         .changed_secrets
         .as_ref()
-        .map(|names| names.iter().map(|n| key(n)).collect());
+        .map(|names| names.iter().map(|n| name_key(n)).collect());
     let mut unknown = Vec::new();
     let mut inherited = false;
     let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();

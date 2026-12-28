@@ -71,6 +71,7 @@ run the real program are in `tests/cli.rs`.
 | `compare.rs` | What differs between a resubmitted task and the old one. No side effects |
 | `estimate.rs` | What scripts are expected to take, and what a run teaches. No side effects |
 | `ipc.rs` | Messages to and from the background process |
+| `platform.rs` | What differs between systems, with a file for each under `platform/` |
 | `testing.rs` | Generated input for the property tests |
 
 ## Rules the design depends on
@@ -99,8 +100,10 @@ run the real program are in `tests/cli.rs`.
   default. A change that deletes anything needs a yes first.
 - `unsafe` lives only in `crates/rtq-sys`, which offers safe functions. The rest
   of the project forbids it.
-- Windows comes first. Keep code for one system behind `cfg` so that others can
-  be added.
+- Windows comes first. Code for one system is in a file of its own, such as
+  `windows.rs` or `unix.rs`, so that others can be added. `cfg` for the system
+  only picks that file, and the rest of the program asks through what the files
+  share. In `rtq-core` that is `platform.rs`.
 - There is one lock for the whole machine. Tasks already say what they need, so
   that separate CPU, GPU and disk locks can come later.
 
