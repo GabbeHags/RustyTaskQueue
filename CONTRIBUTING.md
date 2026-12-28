@@ -96,7 +96,8 @@ otherwise end that task.
 ## Open a pull request
 
 Say what changed and why, what you tried by hand, and what you did not check.
-Link the issue with `Closes #<number>`.
+Link the issue with `Closes #<number>`. The
+[pull request template](.github/pull_request_template.md) has a place for each.
 
 `main` takes changes through pull requests only. The same checks run on each
 one and must pass, and it needs the repository owner's approval. The owner cannot
