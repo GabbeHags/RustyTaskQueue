@@ -101,6 +101,9 @@ pub struct View {
     /// replaced.
     #[serde(default)]
     pub set_env: BTreeMap<String, String>,
+    /// The folders an env file added in front of inherited variables.
+    #[serde(default)]
+    pub prepended: Vec<(String, String)>,
     pub cwd: String,
     pub worktree: Option<String>,
     pub branch: Option<String>,
@@ -161,6 +164,7 @@ pub fn view(task: &Task, history: &History, log: String, now: u64) -> View {
         rtq_command: task.spec.rtq_command.clone(),
         rtq_options: task.spec.rtq_options.clone(),
         set_env: task.spec.set_env.clone(),
+        prepended: task.spec.prepended.clone(),
         cwd: task.spec.cwd.clone(),
         worktree: task.spec.worktree.clone(),
         branch: task.spec.branch.clone(),

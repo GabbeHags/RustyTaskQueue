@@ -817,6 +817,61 @@ fn a_task_gets_the_variables_of_one_env_file() {
     assert_eq!(rtq.run(&["status", "5"]).status.code(), Some(127));
 }
 
+#[test]
+fn an_env_file_adds_folders_to_path() {
+    let rtq = Rtq::new("env-prepend");
+    let project = rtq.home.join("project");
+    let deep = project.join("src");
+    let tools = project.join("tools");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::create_dir_all(&tools).unwrap();
+    // A program that only the added folder has.
+    let program = tools.join(if cfg!(windows) {
+        "rtq-own-tool.cmd"
+    } else {
+        "rtq-own-tool"
+    });
+    let text = if cfg!(windows) {
+        "@echo own-tool-ran\r\n"
+    } else {
+        "#!/bin/sh\necho own-tool-ran\n"
+    };
+    write_env(&program, text);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    write_env(&project.join(".rtq.env"), "prepend PATH=tools\n");
+    let cwd = deep.display().to_string();
+
+    // Both the program that is named and one in a shell line are found.
+    let out = rtq.ok(&["run", "--cwd", &cwd, "--", "rtq-own-tool"]);
+    assert!(out.contains("own-tool-ran"), "{out}");
+    // The inherited `PATH` is still there: `git` is found on it.
+    let out = rtq.ok(&[
+        "run",
+        "--cwd",
+        &cwd,
+        "--shell",
+        "rtq-own-tool && git --version",
+    ]);
+    assert!(out.contains("own-tool-ran"), "{out}");
+    assert!(out.contains("git version"), "{out}");
+
+    // Only the folder is kept once the task has ended, and it is added again.
+    let status = rtq.ok(&["status", "2", "--json"]);
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(status["prepended"][0][1], tools.display().to_string());
+    assert_eq!(status["set_env"], serde_json::json!({}));
+    let copy = std::fs::read_to_string(rtq.home.join("tasks/2/env_file.json")).unwrap();
+    assert!(copy.contains("prepend PATH=tools"), "{copy}");
+    std::fs::remove_file(project.join(".rtq.env")).unwrap();
+    let again = rtq.ok(&["resubmit", "2"]);
+    let out = rtq.ok(&["wait", &again]);
+    assert!(out.contains("own-tool-ran"), "{out}");
+}
+
 fn write_env(path: &std::path::Path, text: &str) {
     std::fs::write(path, text).unwrap();
 }

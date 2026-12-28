@@ -366,6 +366,18 @@ function variableList(variables) {
   return list;
 }
 
+// The variables that were given, and the folders added to inherited ones, in the
+// order they are searched: the last one added is in front.
+function setVariables(t) {
+  const added = new Map();
+  for (const [name, folder] of t.prepended) added.set(name, [folder, ...added.get(name) ?? []]);
+  const variables = [
+    ...[...added].map(([name, folders]) => ['prepend ' + name, folders.join('\n')]),
+    ...Object.entries(t.set_env),
+  ];
+  return variables.length ? variableList(variables) : 'None';
+}
+
 // Kept apart from the facts: its button shows and hides it.
 function fillEnvironment(view, env) {
   const box = $('task-env');
@@ -508,7 +520,7 @@ function facts(t) {
     ['Command', t.command],
     ['rtq options', optionList(t)],
     ['rtq command', t.rtq_command ?? 'Not recorded'],
-    ['Set variables', Object.keys(t.set_env).length ? variableList(Object.entries(t.set_env)) : 'None'],
+    ['Set variables', setVariables(t)],
     ['Folder', t.cwd],
     ['Worktree', t.worktree],
     ['Branch', t.branch],

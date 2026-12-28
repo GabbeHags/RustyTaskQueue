@@ -70,7 +70,8 @@ Options for `submit` and `run`:
 | `--force` | Add the task even if it is refused |
 
 A task runs in the folder and with the environment it was submitted from.
-Variables in a `.rtq.env` file in that folder or above are added to it; see
+Variables in a `.rtq.env` file in that folder or above are added to it, and a
+`prepend PATH=tools` line there puts a folder in front of `PATH`; see
 [env files](docs/guide.md#env-files). A
 script is read when its task starts, not when it is submitted, so do not reuse a
 temporary script's file name for another task. The web page shows that script, and
