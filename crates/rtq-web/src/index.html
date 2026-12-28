@@ -95,7 +95,7 @@
   #page-diff td.new, #page-diff pre .new { background: light-dark(#1a7f3718, #4ac26b22); }
   #page-diff pre div { min-height: 1.45em; }
   #page-diff pre .gap { color: var(--muted); }
-  #diff-all { font: inherit; padding: .15rem .6rem; }
+  #diff-all, #rtq-log-older { font: inherit; padding: .15rem .6rem; }
   .setting { border-bottom: 1px solid var(--line); padding: .7rem 0; }
   .setting label { font-weight: 600; font-family: ui-monospace, monospace; }
   .setting p { margin: .2rem 0 .4rem; }
@@ -176,6 +176,7 @@
 <main id="page-logs" hidden>
 <p class="meta">What rtq itself did and what went wrong in it, not the output of tasks.</p>
 <p class="meta" id="rtq-log-dir"></p>
+<button id="rtq-log-older" type="button" hidden>Show older</button>
 <pre id="rtq-log"></pre>
 </main>
 <main id="page-settings" hidden><div id="setting-list"></div></main>
@@ -658,8 +659,50 @@ loadSettings();
 // rtq's own log: its end when the tab is first opened, then what follows.
 let logAt = '';
 let logBusy = false;
-// Old lines are dropped past this, or a page left open would only grow.
-const LOG_SHOWN = 1 << 20;
+// Old lines are dropped past this, or a page left open would only grow. What is
+// asked for with `Show older` comes on top of it.
+let logShown = 1 << 20;
+
+// A piece of the log as text, which knows where it starts so that what comes
+// before it can be asked for.
+function logPiece(log) {
+  const piece = document.createTextNode(localTimes(log.text));
+  piece.from = 'before_file=' + log.start_file + '&before_offset=' + log.start_offset;
+  piece.older = log.older;
+  return piece;
+}
+
+// Older lines can be asked for as long as the first piece shown has any.
+function offerOlder() {
+  $('rtq-log-older').hidden = !$('rtq-log').firstChild?.older;
+}
+
+$('rtq-log-older').addEventListener('click', async () => {
+  const box = $('rtq-log');
+  const first = box.firstChild;
+  if (!first) return;
+  $('rtq-log-older').disabled = true;
+  try {
+    const answer = await fetch('/api/rtq-log?' + first.from, { cache: 'no-store' });
+    if (!answer.ok) throw new Error(await answer.text());
+    const log = await answer.json();
+    // The first piece may have been dropped while this was read.
+    if (box.firstChild !== first) return;
+    if (log.text === '') first.older = false;
+    else {
+      const piece = logPiece(log);
+      box.prepend(piece);
+      logShown += piece.length;
+      // What was just asked for is what is shown.
+      box.scrollTop = 0;
+    }
+    offerOlder();
+  } catch {
+    // The status line already says that rtq does not answer.
+  } finally {
+    $('rtq-log-older').disabled = false;
+  }
+});
 
 // Each line starts with its time in UTC, shown here as the time it was here.
 function localTimes(text) {
@@ -680,8 +723,12 @@ async function refreshLog() {
       const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 4;
       more = log.text !== '' && !$('page-logs').hidden;
       if (log.text === '') break;
-      box.append(localTimes(log.text));
-      while (box.textContent.length > LOG_SHOWN && box.childNodes.length > 1) box.firstChild.remove();
+      box.append(logPiece(log));
+      while (box.textContent.length > logShown && box.childNodes.length > 1) {
+        box.firstChild.remove();
+        box.firstChild.older = true;
+      }
+      offerOlder();
       if (atEnd && !held(box)) box.scrollTop = box.scrollHeight;
     }
   } catch {

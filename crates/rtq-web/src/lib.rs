@@ -334,23 +334,30 @@ fn end_start(
 /// How much of rtq's own log one answer holds.
 const LOG_PIECE: u64 = 256 * 1024;
 
-/// rtq's own log: its end, or with `?file=2&offset=300` what follows that
-/// place. With it, where the logs are.
+/// rtq's own log: its end, with `?file=2&offset=300` what follows that place,
+/// or with `?before_file=2&before_offset=300` what comes before it. With it,
+/// where the logs are.
 fn rtq_log(daemon: &Daemon, query: &str) -> ResponseBox {
     let number = |name: &str| {
         let mut pairs = query.split(['?', '&']).filter_map(|p| p.split_once('='));
         pairs.find(|(key, _)| *key == name)?.1.parse::<u64>().ok()
     };
-    let from = number("file")
-        .zip(number("offset"))
-        .map(|(file, offset)| LogCursor { file, offset });
+    let place = |file: &str, offset: &str| {
+        number(file)
+            .zip(number(offset))
+            .map(|(file, offset)| LogCursor { file, offset })
+    };
+    let read = match place("before_file", "before_offset") {
+        Some(before) => daemon.read_log_before(before, LOG_PIECE),
+        None => daemon.read_log(place("file", "offset"), LOG_PIECE),
+    };
     #[derive(Serialize)]
     struct Answer {
         #[serde(flatten)]
         chunk: rtq_core::journal::Chunk,
         dir: String,
     }
-    match daemon.read_log(from, LOG_PIECE) {
+    match read {
         Ok(chunk) => json(&Answer {
             chunk,
             dir: daemon.log_dir().display().to_string(),

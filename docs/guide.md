@@ -971,7 +971,8 @@ be saved or a tray icon that could not be shown. Tasks are named by their number
 Command lines, variables and task output are left out. The times are in UTC.
 
 The `Logs` tab of the web page shows it, in local time, with new lines as they
-come, and says which folder it is in.
+come, and says which folder it is in. The old and new logs are read as one. The
+tab opens at the end, and `Show older` goes further back.
 
 At `rtq_log_mb` the log is renamed to `rtq.1.log`, then `rtq.2.log` and so on,
 so the highest number is the newest of the older ones. Over `rtq_log_keep` the

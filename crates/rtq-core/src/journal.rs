@@ -49,12 +49,18 @@ pub struct Cursor {
     pub offset: u64,
 }
 
-/// Whole lines of the log, and where to read on from.
+/// Whole lines of the log, and where they start and end.
 #[derive(Debug, Serialize)]
 pub struct Chunk {
     pub text: String,
+    /// Where to read on from.
     pub file: u64,
     pub offset: u64,
+    /// Where to read back from.
+    pub start_file: u64,
+    pub start_offset: u64,
+    /// Whether there is anything before the start.
+    pub older: bool,
 }
 
 pub struct Journal {
@@ -160,54 +166,98 @@ impl Journal {
     /// `most` bytes, except that one longer line is given by itself.
     pub fn read(&self, from: Option<Cursor>, most: u64) -> io::Result<Chunk> {
         let _busy = self.busy();
-        let older = self.numbers();
-        let current = older.last().map_or(1, |n| n + 1);
-        let files: Vec<(u64, PathBuf)> = older
-            .iter()
-            .map(|&n| (n, self.older(n)))
-            .chain([(current, self.current())])
-            .collect();
+        let files = self.files();
+        let current = files.last().map_or(1, |(n, _)| *n);
         // A place past the end is one from before the logs were removed.
         let from = match from.filter(|from| from.file <= current) {
             Some(from) => from,
-            None => end(&files, most)?,
-        };
-        let mut chunk = Chunk {
-            text: String::new(),
-            file: from.file,
-            offset: from.offset,
-        };
-        for (number, path) in files.iter().filter(|(n, _)| *n >= from.file) {
-            // The file asked for may have been deleted since.
-            let mut offset = if *number == from.file { from.offset } else { 0 };
-            let file = match File::open(path) {
-                Ok(file) => file,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            if offset > file.metadata()?.len() {
-                offset = 0;
+            None => {
+                let end = Cursor {
+                    file: current,
+                    offset: u64::MAX,
+                };
+                back(&files, end, most)?
             }
-            let mut lines = BufReader::new(file);
-            lines.seek(SeekFrom::Start(offset))?;
-            let mut line = Vec::new();
-            loop {
-                (chunk.file, chunk.offset) = (*number, offset);
-                line.clear();
-                lines.read_until(b'\n', &mut line)?;
-                if !line.ends_with(b"\n") {
-                    break;
-                }
-                let size = (chunk.text.len() + line.len()) as u64;
-                if !chunk.text.is_empty() && size > most {
-                    return Ok(chunk);
-                }
-                chunk.text.push_str(&String::from_utf8_lossy(&line));
-                offset += line.len() as u64;
-            }
-        }
-        Ok(chunk)
+        };
+        lines(&files, from, None, most)
     }
+
+    /// The lines just before `before`, over as many files as it takes to fill
+    /// `most` bytes, so that a new log is no break in what is read.
+    pub fn read_before(&self, before: Cursor, most: u64) -> io::Result<Chunk> {
+        let _busy = self.busy();
+        let files = self.files();
+        let start = back(&files, before, most)?;
+        lines(&files, start, Some(before), u64::MAX)
+    }
+
+    /// Every log with its number, oldest first; the one written to is last.
+    fn files(&self) -> Vec<(u64, PathBuf)> {
+        let older = self.numbers();
+        let current = older.last().map_or(1, |n| n + 1);
+        older
+            .iter()
+            .map(|&n| (n, self.older(n)))
+            .chain([(current, self.current())])
+            .collect()
+    }
+}
+
+/// Whole lines from `from` on, up to `until` and up to `most` bytes.
+fn lines(
+    files: &[(u64, PathBuf)],
+    from: Cursor,
+    until: Option<Cursor>,
+    most: u64,
+) -> io::Result<Chunk> {
+    let before_start = |(number, path): &(u64, PathBuf)| {
+        *number < from.file && fs::metadata(path).is_ok_and(|m| m.len() > 0)
+    };
+    let mut chunk = Chunk {
+        text: String::new(),
+        file: from.file,
+        offset: from.offset,
+        start_file: from.file,
+        start_offset: from.offset,
+        older: files.iter().any(before_start)
+            || (from.offset > 0 && files.iter().any(|(n, _)| *n == from.file)),
+    };
+    for (number, path) in files.iter().filter(|(n, _)| *n >= from.file) {
+        if until.is_some_and(|until| *number > until.file) {
+            break;
+        }
+        // The file asked for may have been deleted since.
+        let mut offset = if *number == from.file { from.offset } else { 0 };
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if offset > file.metadata()?.len() {
+            offset = 0;
+        }
+        let mut file = BufReader::new(file);
+        file.seek(SeekFrom::Start(offset))?;
+        let mut line = Vec::new();
+        loop {
+            (chunk.file, chunk.offset) = (*number, offset);
+            if until.is_some_and(|until| *number == until.file && offset >= until.offset) {
+                break;
+            }
+            line.clear();
+            file.read_until(b'\n', &mut line)?;
+            if !line.ends_with(b"\n") {
+                break;
+            }
+            let size = (chunk.text.len() + line.len()) as u64;
+            if !chunk.text.is_empty() && size > most {
+                return Ok(chunk);
+            }
+            chunk.text.push_str(&String::from_utf8_lossy(&line));
+            offset += line.len() as u64;
+        }
+    }
+    Ok(chunk)
 }
 
 /// How many of `have` older logs are over the number to keep.
@@ -218,15 +268,16 @@ fn over(have: usize, keep: u64) -> usize {
     }
 }
 
-/// Where the last `most` bytes of these files start, at the start of a line.
-fn end(files: &[(u64, PathBuf)], most: u64) -> io::Result<Cursor> {
+/// Where the `most` bytes before `before` start, at the start of a line. A line
+/// longer than that is taken whole.
+fn back(files: &[(u64, PathBuf)], before: Cursor, most: u64) -> io::Result<Cursor> {
     let mut left = most;
-    let mut start = Cursor {
-        file: files.last().map_or(1, |(n, _)| *n),
-        offset: 0,
-    };
-    for (number, path) in files.iter().rev() {
-        let size = fs::metadata(path).map_or(0, |m| m.len());
+    let mut start = before;
+    for (number, path) in files.iter().rev().filter(|(n, _)| *n <= before.file) {
+        let mut size = fs::metadata(path).map_or(0, |m| m.len());
+        if *number == before.file {
+            size = size.min(before.offset);
+        }
         if size <= left {
             left -= size;
             start = Cursor {
@@ -239,12 +290,16 @@ fn end(files: &[(u64, PathBuf)], most: u64) -> io::Result<Cursor> {
         // there.
         let edge = size - left;
         let mut file = BufReader::new(File::open(path)?);
-        file.seek(SeekFrom::Start(edge - 1))?;
+        file.seek(SeekFrom::Start(edge.saturating_sub(1)))?;
         let mut skipped = Vec::new();
         file.by_ref().read_until(b'\n', &mut skipped)?;
-        let offset = edge - 1 + skipped.len() as u64;
-        // With no line starting within the limit, the newer files are all.
-        if offset < size || start.file == *number {
+        let mut offset = edge.saturating_sub(1) + skipped.len() as u64;
+        // No line starts within the limit, and nothing is taken yet: the line
+        // is looked for further back.
+        if offset >= size && left == most {
+            offset = last_line(&mut file, size, most)?;
+        }
+        if offset < size {
             start = Cursor {
                 file: *number,
                 offset,
@@ -253,6 +308,25 @@ fn end(files: &[(u64, PathBuf)], most: u64) -> io::Result<Cursor> {
         break;
     }
     Ok(start)
+}
+
+/// Where the line that ends at `end` starts.
+fn last_line(file: &mut (impl Read + Seek), end: u64, step: u64) -> io::Result<u64> {
+    let mut far = step.max(1);
+    loop {
+        far = far.saturating_mul(2);
+        let from = end.saturating_sub(far);
+        file.seek(SeekFrom::Start(from))?;
+        let mut near = Vec::new();
+        // Without the break that ends the line itself.
+        file.by_ref().take(end - from - 1).read_to_end(&mut near)?;
+        if let Some(at) = near.iter().rposition(|&byte| byte == b'\n') {
+            return Ok(from + at as u64 + 1);
+        }
+        if from == 0 {
+            return Ok(0);
+        }
+    }
 }
 
 /// One line of the log.
@@ -446,6 +520,40 @@ mod properties {
             if limits.keep == 0 && steps.iter().any(|s| matches!(s, Step::Read)) {
                 prop_assert!(written.contains(&followed));
             }
+            let _ = fs::remove_dir_all(&journal.dir);
+        }
+
+        /// Opens the log and asks for older lines until there are none.
+        #[test]
+        fn reading_back_gives_every_kept_line_once_across_rotations(
+            messages in prop::collection::vec("[a-zé€😀 ]{0,60}", 0..40),
+            limits in limits(),
+            most in 1u64..400,
+        ) {
+            let journal = tests_dir();
+            for message in &messages {
+                journal.write(Level::Info, message, limits, 0).unwrap();
+            }
+            let mut chunk = journal.read(None, most).unwrap();
+            let mut seen = chunk.text.clone();
+            while chunk.older {
+                let before = Cursor {
+                    file: chunk.start_file,
+                    offset: chunk.start_offset,
+                };
+                chunk = journal.read_before(before, most).unwrap();
+                prop_assert!(!chunk.text.is_empty());
+                prop_assert!(
+                    chunk.text.len() as u64 <= most || chunk.text.lines().count() == 1
+                );
+                seen.insert_str(0, &chunk.text);
+            }
+            let kept: String = journal
+                .files()
+                .iter()
+                .map(|(_, path)| fs::read_to_string(path).unwrap_or_default())
+                .collect();
+            prop_assert_eq!(seen, kept);
             let _ = fs::remove_dir_all(&journal.dir);
         }
     }
