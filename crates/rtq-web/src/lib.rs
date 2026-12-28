@@ -173,7 +173,7 @@ fn task(daemon: &Daemon, id: &str) -> ResponseBox {
         env: Vec<(String, Option<String>)>,
         variables: Vec<Variable>,
     }
-    match daemon.snapshot(Some(id), 0).find(id) {
+    match daemon.snapshot(&[id], 0).find(id) {
         Some(view) => json(&Detail {
             view,
             env: daemon.environment(id).unwrap_or_default(),
@@ -343,7 +343,7 @@ fn queue(daemon: &Daemon) -> ResponseBox {
     }
     let (config, config_error) = daemon.settings();
     json(&Page {
-        queue: daemon.snapshot(None, 30),
+        queue: daemon.snapshot(&[], 30),
         version: rtq_core::VERSION,
         restart_pending: daemon.restart_pending(&config),
         refresh_secs: config.page_refresh_secs(),
@@ -364,7 +364,7 @@ fn answer(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> Respon
     match (request.method(), request.url()) {
         (Method::Get, "/") => reply(200, "text/html; charset=utf-8", PAGE),
         (Method::Get, "/api/queue") => queue(daemon),
-        (Method::Get, "/api/finished") => json(&daemon.snapshot(None, usize::MAX).finished),
+        (Method::Get, "/api/finished") => json(&daemon.snapshot(&[], usize::MAX).finished),
         (Method::Get, url) if url.starts_with("/api/task/") => {
             task(daemon, &url["/api/task/".len()..])
         }
@@ -447,7 +447,7 @@ fn control(
         return (text(400, error), None);
     }
     if !control.confirmed {
-        let queue = daemon.snapshot(None, 0);
+        let queue = daemon.snapshot(&[], 0);
         let warn = match control.action {
             Action::Stop => client::stop_warning,
             Action::Restart => client::restart_warning,

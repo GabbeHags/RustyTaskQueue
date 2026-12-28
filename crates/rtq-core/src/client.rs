@@ -713,12 +713,24 @@ pub fn resubmit(store: &Store, old: &Task, given: SubmitOptions) -> Result<Resub
 }
 
 /// The queue as it is now. Without a background process it comes from disk.
-pub fn snapshot(store: &Store, id: Option<u64>, finished: usize) -> Result<Snapshot> {
+/// The tasks `ids` are in it however long ago they finished.
+pub fn snapshot(store: &Store, ids: &[u64], finished: usize) -> Result<Snapshot> {
     if let Some(info) = running_daemon(store) {
-        return match ipc::call(&info, Request::Snapshot { id, finished })? {
-            Response::Snapshot(snapshot) => Ok(*snapshot),
-            _ => bail!("unexpected answer from the background process"),
+        let (id, more) = match ids.split_first() {
+            Some((&id, more)) => (Some(id), more),
+            None => (None, ids),
         };
+        let mut snapshot = ask_snapshot(&info, id, more.to_vec(), finished)?;
+        // An older background process knows nothing of `more`, so what it left
+        // out is asked for one at a time.
+        for &id in more {
+            if snapshot.find(id).is_none() {
+                let alone = ask_snapshot(&info, Some(id), Vec::new(), 0)?;
+                let found = alone.finished.into_iter().find(|v| v.id == id);
+                snapshot.finished.extend(found);
+            }
+        }
+        return Ok(snapshot);
     }
     let mut tasks = store.load_tasks();
     // Without a background process nothing can still be running.
@@ -732,8 +744,20 @@ pub fn snapshot(store: &Store, id: Option<u64>, finished: usize) -> Result<Snaps
     let now = now_ms();
     let config = store.config()?;
     Ok(sched::snapshot(
-        &tasks, &history, &config, log_of, now, finished, id,
+        &tasks, &history, &config, log_of, now, finished, ids,
     ))
+}
+
+fn ask_snapshot(
+    info: &DaemonInfo,
+    id: Option<u64>,
+    more: Vec<u64>,
+    finished: usize,
+) -> Result<Snapshot> {
+    match ipc::call(info, Request::Snapshot { id, more, finished })? {
+        Response::Snapshot(snapshot) => Ok(*snapshot),
+        _ => bail!("unexpected answer from the background process"),
+    }
 }
 
 pub fn cancel(store: &Store, id: u64) -> Result<String> {
