@@ -131,12 +131,11 @@ This also hides some harmless ones, such as `GIT_AUTHOR_NAME`.
 - Names are matched without regard to case on Windows, and with it on Linux.
 
 On the web page, a task's view lists the variables set with these two options or
-by an env file. Below that are two drop-downs: the variables
-[the task touched](#the-variables-a-task-touched), and every variable of the
-task. An inherited one is shown as
-`****` if its name marks it as secret, **but any other secret you have in your
-environment is shown as it is**. Once the task has finished, only the names of
-inherited variables are kept.
+by an env file. Below that is a drop-down with the variables
+[the task touched](#the-variables-a-task-touched) and their values. An inherited
+one is shown as `****` if its name marks it as secret, **but any other secret you
+have in your environment is shown as it is**. Once the task has finished, only the
+names of inherited variables are kept.
 
 ### Env files
 
@@ -719,8 +718,9 @@ to, each with why:
 
 **This is a guess.** Nothing tells `rtq` what a program reads from its
 environment. A variable that a program reads by itself, and that `rtq` does not
-know of, is missing: the other drop-down has them all. A name in a comment counts
-too. A process that is over before its environment can be read adds nothing.
+know of, is missing, and the web page shows it nowhere else. A name in a comment
+counts too. A process that is over before its environment can be read adds
+nothing.
 
 On Windows, `rtq` reads the environment of a task's processes out of their
 memory, as process viewers do. A variable that was removed is not listed.
