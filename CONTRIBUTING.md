@@ -5,7 +5,8 @@ gets into `main`, for people and agents alike.
 
 ## Report a bug
 
-Open a [GitHub issue](https://github.com/GabbeHags/RustyTaskQueue/issues) with:
+Open a [GitHub issue](https://github.com/GabbeHags/RustyTaskQueue/issues) from the
+[bug report template](.github/ISSUE_TEMPLATE/bug.md) with:
 
 - what you did, as the `rtq` commands you ran
 - what you expected, and what happened instead
@@ -17,7 +18,8 @@ post them.
 
 ## Suggest a change
 
-Open an issue that says what problem you want solved and how to tell that it is.
+Open an issue from the [change template](.github/ISSUE_TEMPLATE/change.md) that says
+what problem you want solved and how to tell that it is.
 Do this before writing a larger change, so the idea is agreed on first. A small
 fix does not need an issue.
 
