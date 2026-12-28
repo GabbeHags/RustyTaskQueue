@@ -159,7 +159,8 @@ something else. Name it with `--env-file .env` if you want it.
 
 - A variable of the file wins over an inherited one, and `--env` and
   `--secret-env` win over the file.
-- Each line is `NAME=VALUE`, and may start with `export `. A value is taken as
+- Each line is `NAME=VALUE`, and may start with `export `, or is
+  [`prepend NAME=FOLDER`](#adding-folders-to-path). A value is taken as
   written: there are no escapes and no `$NAME` or `%NAME%` expansion.
 - Quotes around a whole value are removed. Without them, a `#` after a space
   starts a comment. A value cannot span lines.
@@ -169,10 +170,31 @@ something else. Name it with `--env-file .env` if you want it.
   not added.
 - On the web page, a task's view has an `Env file` drop-down with the file's full
   path. It shows the variables as they were read when the task was added, one
-  `NAME=VALUE` line each, without comments. A hidden value is `****` there and is
+  line each, without comments. A hidden value is `****` there and is
   not written into that copy.
-- A `.rtq.env` that came with a folder can set any variable, `PATH` included.
-  Look at it before you run tasks in a folder that you do not trust.
+- A `.rtq.env` that came with a folder can set any variable, `PATH` included,
+  and put its own programs in front of yours. Look at it before you run tasks in
+  a folder that you do not trust.
+
+#### Adding folders to PATH
+
+A `PATH=` line replaces the `PATH` that a task inherits. A `prepend` line puts a
+folder in front of it instead, so that a project's own tools are found first:
+
+```text
+prepend PATH=tools\bin
+```
+
+- A relative folder is relative to the folder of the env file, not to where the
+  task runs.
+- Write one folder on each line. A later line goes in front of an earlier one.
+- The folder is taken as written, like a value, and need not exist.
+- It also works for other lists of folders, such as `INCLUDE`, but not for a
+  variable whose name marks it as secret.
+- Lines apply in the order of the file, so a `PATH=` line after a `prepend PATH=`
+  line replaces the added folder too. `--env PATH=...` replaces the whole value.
+- `rtq resubmit` of an ended task puts the same folders in front of the `PATH` it
+  is run with.
 
 Things to know:
 

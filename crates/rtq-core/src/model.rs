@@ -85,6 +85,11 @@ pub struct Spec {
     /// may be shown: hidden values are already replaced.
     #[serde(default)]
     pub set_env: BTreeMap<String, String>,
+    /// Folders an env file added in front of inherited variables, as name and
+    /// folder in the order they were added. Kept apart from `set_env`, so that
+    /// no inherited value is saved with them.
+    #[serde(default)]
+    pub prepended: Vec<(String, String)>,
     /// The names in `env`, kept once that is removed.
     #[serde(default)]
     pub env_names: Vec<String>,

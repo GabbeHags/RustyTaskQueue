@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::deny::{self, Refusal};
-use crate::envfile;
+use crate::envfile::{self, Change};
 use crate::ipc::{self, Request, Response};
 use crate::lookup::{self, FileCopy};
 use crate::model::{HIDDEN, Resource, Spec, State, Task, is_secret_name, now_ms};
@@ -89,14 +89,19 @@ pub struct SubmitOptions {
     pub rtq_options: Option<Vec<(String, String)>>,
 }
 
-/// The variables of a task: all of them, and those given with `--env`,
-/// `--secret-env` or an env file as they may be shown. Then the env file, if one
-/// gave any of them.
-type Env = (
-    BTreeMap<String, String>,
-    BTreeMap<String, String>,
-    Option<FileCopy>,
-);
+/// The variables of a task, as `Spec` keeps them.
+#[derive(Debug, Default)]
+struct Env {
+    /// All of them, with their real values.
+    all: BTreeMap<String, String>,
+    /// Those given with `--env`, `--secret-env` or an env file, as they may be
+    /// shown.
+    set: BTreeMap<String, String>,
+    /// Folders added in front of inherited variables.
+    prepended: Vec<(String, String)>,
+    /// The env file as it may be shown, if one was read.
+    file: Option<FileCopy>,
+}
 
 fn current_env() -> BTreeMap<String, String> {
     std::env::vars_os()
@@ -106,27 +111,70 @@ fn current_env() -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Adds the variables of an env file, if one was chosen, and keeps a copy of it
-/// in place of any earlier one. Returns their names.
-fn add_file((env, set_env, copy): &mut Env, file: Option<lookup::Found>) -> Result<Vec<String>> {
+/// Applies the lines of an env file, if one was chosen, and keeps a copy of it
+/// in place of any earlier one. Returns the names it gives a value to.
+fn add_file(env: &mut Env, file: Option<lookup::Found>) -> Result<Vec<String>> {
     let Some(file) = file else {
         return Ok(Vec::new());
     };
-    let variables = envfile::parse(&file.text)
+    let lines = envfile::parse(&file.text)
         .with_context(|| format!("bad env file {}", file.path.display()))?;
-    for (name, value) in &variables {
-        add_variable(env, set_env, name, value, false);
-    }
+    let mut given = Vec::new();
     // Written again from what was read: comments can hold secrets.
-    let lines = variables.iter().map(|(name, value)| {
-        let value = if is_secret_name(name) { HIDDEN } else { value };
-        format!("{name}={value}\n")
-    });
-    *copy = Some(FileCopy {
+    let mut copy = String::new();
+    for (name, change) in lines {
+        match change {
+            Change::Set(value) => {
+                add_variable(env, name, value, false);
+                given.push(name.to_string());
+                let value = if is_secret_name(name) { HIDDEN } else { value };
+                copy += &format!("{name}={value}\n");
+            }
+            Change::Prepend(folder) => {
+                copy += &format!("prepend {name}={folder}\n");
+                // From the file's folder, so that it means the same wherever
+                // the task runs.
+                let base = file.path.parent().unwrap_or(Path::new(""));
+                let folder = std::path::absolute(base.join(folder))?
+                    .into_os_string()
+                    .into_string()
+                    .ok()
+                    .with_context(|| format!("{} is not UTF-8", base.display()))?;
+                prepend(env, name, &folder);
+            }
+        }
+    }
+    env.file = Some(FileCopy {
         path: file.path.display().to_string(),
-        text: lines.collect(),
+        text: copy,
     });
-    Ok(variables.iter().map(|(name, _)| name.to_string()).collect())
+    Ok(given)
+}
+
+/// Puts a folder in front of a variable that lists folders.
+fn prepend(env: &mut Env, name: &str, folder: &str) {
+    // The name as it is already written: Windows calls it `Path`.
+    let name = find_name(&env.all, name).unwrap_or(name).to_string();
+    let value = in_front(folder, env.all.get(&name));
+    env.all.insert(name.clone(), value);
+    match find_name(&env.set, &name).map(str::to_string) {
+        // A hidden value stays hidden, whatever is put in front of it.
+        Some(set) if env.set[&set] == HIDDEN => {}
+        // The whole value was given, so all of it can be shown.
+        Some(set) => {
+            let value = in_front(folder, env.set.get(&set));
+            env.set.insert(set, value);
+        }
+        None => env.prepended.push((name, folder.to_string())),
+    }
+}
+
+fn in_front(folder: &str, list: Option<&String>) -> String {
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    match list {
+        Some(list) if !list.is_empty() => format!("{folder}{separator}{list}"),
+        _ => folder.to_string(),
+    }
 }
 
 /// The options for running a task again: those given now, and the old task's
@@ -184,17 +232,31 @@ fn old_env(old: &Spec, kept: Option<FileCopy>, given: &SubmitOptions) -> Result<
         Some(path) => lookup::find(Some(path), Path::new(""), ENV_FILE, "")?,
         None => None,
     };
-    if let Some(env) = &old.env {
-        let mut env = (env.clone(), old.set_env.clone(), kept);
+    if let Some(all) = &old.env {
+        let mut env = Env {
+            all: all.clone(),
+            set: old.set_env.clone(),
+            prepended: old.prepended.clone(),
+            file: kept,
+        };
         add_file(&mut env, file)?;
         return Ok(env);
     }
     // The task has finished, so only what was given and may be shown is left.
     let mut set_env = old.set_env.clone();
     set_env.retain(|_, value| value != HIDDEN);
-    let mut env = (current_env(), set_env, kept);
-    for (name, value) in &env.1 {
-        set_variable(&mut env.0, name, value);
+    let mut env = Env {
+        all: current_env(),
+        set: set_env,
+        prepended: Vec::new(),
+        file: kept,
+    };
+    for (name, value) in &env.set {
+        set_variable(&mut env.all, name, value);
+    }
+    // In front of what is inherited now: the old value was not kept.
+    for (name, folder) in &old.prepended {
+        prepend(&mut env, name, folder);
     }
     let in_file = add_file(&mut env, file)?;
     let given_again = |name: &str| {
@@ -264,7 +326,7 @@ fn build_spec(
     let key = options
         .key
         .unwrap_or_else(|| project::history_key(&project, &cwd, &command.join(" ")));
-    let (mut env, mut set_env, mut env_file) = environment(&cwd)?;
+    let mut env = environment(&cwd)?;
     for (option, assignments) in [
         ("--env", &options.env),
         ("--secret-env", &options.secret_env),
@@ -276,8 +338,8 @@ fn build_spec(
                 .filter(|(name, _)| !name.is_empty())
                 .with_context(|| format!("{option} needs NAME=VALUE"))?;
             let secret = option == "--secret-env";
-            add_variable(&mut env, &mut set_env, name, value, secret);
-            if secret && let Some(file) = &mut env_file {
+            add_variable(&mut env, name, value, secret);
+            if secret && let Some(file) = &mut env.file {
                 hide_in_file(file, name);
             }
         }
@@ -292,28 +354,25 @@ fn build_spec(
         key,
         worktree: project.worktree.map(|p| p.display().to_string()),
         branch: project.branch,
-        env: Some(env),
-        set_env,
+        env: Some(env.all),
+        set_env: env.set,
+        prepended: env.prepended,
         env_names: Vec::new(),
         rtq_command: options.rtq_command,
         rtq_options: options.rtq_options,
-        env_file,
+        env_file: env.file,
         refusal,
     })
 }
 
-/// Gives the task a variable: `env` gets its value, and `set_env` what may be
+/// Gives the task a variable: `all` gets its value, and `set` what may be
 /// shown of it.
-fn add_variable(
-    env: &mut BTreeMap<String, String>,
-    set_env: &mut BTreeMap<String, String>,
-    name: &str,
-    value: &str,
-    secret: bool,
-) {
-    set_variable(env, name, value);
+fn add_variable(env: &mut Env, name: &str, value: &str, secret: bool) {
+    set_variable(&mut env.all, name, value);
     let hidden = secret || is_secret_name(name);
-    set_variable(set_env, name, if hidden { HIDDEN } else { value });
+    set_variable(&mut env.set, name, if hidden { HIDDEN } else { value });
+    // The new value replaces the folders added before it.
+    env.prepended.retain(|(old, _)| !same_name(old, name));
 }
 
 /// Hides the value of one variable in the copy of an env file.
@@ -335,6 +394,13 @@ fn same_name(a: &str, b: &str) -> bool {
     }
 }
 
+/// The name of this variable as `map` writes it.
+fn find_name<'a>(map: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
+    map.keys()
+        .find(|old| same_name(old, name))
+        .map(String::as_str)
+}
+
 /// Sets a variable, replacing one of the same name.
 fn set_variable(env: &mut BTreeMap<String, String>, name: &str, value: &str) {
     env.retain(|old, _| !same_name(old, name));
@@ -347,7 +413,10 @@ pub fn submit(store: &Store, options: SubmitOptions) -> Result<u64> {
     let spec = build_spec(options, &config.deny_file, |cwd| {
         let setting = &config.env_file;
         let file = lookup::find(env_file.as_deref(), cwd, ENV_FILE, setting)?;
-        let mut env = (current_env(), BTreeMap::new(), None);
+        let mut env = Env {
+            all: current_env(),
+            ..Env::default()
+        };
         add_file(&mut env, file)?;
         Ok(env)
     })?;
@@ -514,8 +583,8 @@ pub fn position(snapshot: &Snapshot, id: u64) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BTreeMap, FileCopy, HIDDEN, Resource, Spec, SubmitOptions, build_spec, inherit, old_env,
-        project, set_variable, stop_warning,
+        BTreeMap, Env, FileCopy, HIDDEN, Resource, Spec, SubmitOptions, add_variable, build_spec,
+        inherit, old_env, prepend, project, set_variable, stop_warning,
     };
 
     fn nothing_given() -> SubmitOptions {
@@ -590,9 +659,9 @@ mod tests {
             secret_env: vec!["RTQ_TEST_HUSH=b".into()],
             ..nothing_given()
         };
-        let (env, set_env, _) = old_env(&old, None, &given).unwrap();
-        assert_eq!(env["RTQ_TEST_PLAIN"], "a");
-        assert!(!set_env.contains_key("RTQ_TEST_HUSH"));
+        let env = old_env(&old, None, &given).unwrap();
+        assert_eq!(env.all["RTQ_TEST_PLAIN"], "a");
+        assert!(!env.set.contains_key("RTQ_TEST_HUSH"));
     }
 
     #[test]
@@ -624,6 +693,37 @@ mod tests {
         set_variable(&mut env, "PATH", "new");
         assert_eq!(env["PATH"], "new");
         assert_eq!(env.len(), if cfg!(windows) { 1 } else { 2 });
+    }
+
+    #[test]
+    fn a_prepended_folder_is_shown_without_what_was_inherited() {
+        let joined = |a: &str, b: &str| format!("{a}{}{b}", if cfg!(windows) { ';' } else { ':' });
+        let mut env = Env {
+            all: BTreeMap::from([("LIB".to_string(), "inherited".to_string())]),
+            ..Env::default()
+        };
+
+        prepend(&mut env, "LIB", "a");
+        assert_eq!(env.all["LIB"], joined("a", "inherited"));
+        assert_eq!(env.set, BTreeMap::new());
+        assert_eq!(env.prepended, [("LIB".to_string(), "a".to_string())]);
+
+        // A value that is set replaces the folders before it, and one added to
+        // it is part of what was given.
+        add_variable(&mut env, "LIB", "given", false);
+        assert!(env.prepended.is_empty());
+        prepend(&mut env, "LIB", "b");
+        assert_eq!(env.set["LIB"], joined("b", "given"));
+        assert!(env.prepended.is_empty());
+
+        add_variable(&mut env, "LIB", "hush", true);
+        prepend(&mut env, "LIB", "c");
+        assert_eq!(env.all["LIB"], joined("c", "hush"));
+        assert_eq!(env.set["LIB"], HIDDEN);
+
+        // Alone, with no separator that would stand for the current folder.
+        prepend(&mut env, "NEW", "d");
+        assert_eq!(env.all["NEW"], "d");
     }
 
     #[test]
