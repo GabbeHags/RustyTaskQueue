@@ -395,6 +395,12 @@ command. All worktrees of one repository therefore share history. Outside a git
 repository it is the folder and the command. If the command differs each time,
 for example because it names a temporary file, give a `--key`.
 
+`rtq` also saves what it would have expected when the task was added, from
+history, whether or not that was used. `rtq status` and the task's view on the
+web page show it as `rtq's estimate`, or `unknown` when there were no earlier
+runs. Once the task has finished, both it and your `--estimate` can be compared
+with how long it ran. With `--json` it is `own_estimates`.
+
 A task that runs longer than expected is marked late. Nothing is stopped for you.
 The times shown for when a waiting task starts are guesses, and say "at least"
 when a task ahead has no estimate or is late.

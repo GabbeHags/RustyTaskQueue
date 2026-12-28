@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use rtq_core::client::{position, snapshot};
 use rtq_core::model::{State, format_secs};
-use rtq_core::sched::View;
+use rtq_core::sched::{Source, View};
 use rtq_core::store::Store;
 
 use crate::out::{self, say, tell};
@@ -62,6 +62,27 @@ pub fn describe(view: &View, position: Option<usize>) -> String {
             format!("{}{code}{ran}{note}", state.label())
         }
     }
+}
+
+/// What `rtq status` adds about estimates. rtq's own is as it was when the task
+/// was added. The given one is only repeated for a finished task, as the line
+/// from `describe` has it until then.
+pub fn estimate_lines(view: &View) -> Vec<String> {
+    let mut lines = Vec::new();
+    let Some(own) = view.own_estimates else {
+        return lines;
+    };
+    if view.state.is_finished()
+        && view.source == Source::Guess
+        && let Some(secs) = view.expected_secs
+    {
+        lines.push(format!("--estimate:     {}", format_secs(secs)));
+    }
+    let own = own.history_secs.map_or("unknown".into(), |secs| {
+        format!("{} (history)", format_secs(secs))
+    });
+    lines.push(format!("rtq's estimate: {own}"));
+    lines
 }
 
 /// One task in `rtq list`. It ends like a shell prompt, since ids are shared by

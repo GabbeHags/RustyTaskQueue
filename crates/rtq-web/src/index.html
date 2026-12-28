@@ -123,6 +123,13 @@ function estimate(t) {
   return t.expected_secs === null ? 'time unknown' : span(t.expected_secs) + ' (' + t.source + ')';
 }
 
+// rtq's own estimate, as it was when the task was added.
+function ownEstimate(t) {
+  if (!t.own_estimates) return null;
+  const secs = t.own_estimates.history_secs;
+  return secs === null ? 'unknown' : span(secs) + ' (history)';
+}
+
 function card(t, position) {
   const c = el('div', 'card ' + t.state + (t.late ? ' late' : ''));
   // So that `update` only changes a card in place for the same task.
@@ -619,6 +626,9 @@ function stateValue(t) {
 
 function facts(t) {
   const when = ms => ms === null ? null : new Date(ms).toLocaleString();
+  // History has moved on once a task is finished, and may include its own run,
+  // so what was saved is shown then.
+  const saved = t.own_estimates && t.finished_ms !== null;
   return [
     ['State', stateValue(t)],
     ['Exit code', t.exit_code],
@@ -636,7 +646,9 @@ function facts(t) {
     ['Finished', when(t.finished_ms)],
     ['Waited', span(t.waited_secs)],
     ['Ran', t.run_secs === null ? null : span(t.run_secs)],
-    ['Expected', estimate(t)],
+    ['--estimate', saved && t.source === 'guess' ? span(t.expected_secs) : null],
+    ["rtq's estimate", ownEstimate(t)],
+    ['Expected', saved ? null : estimate(t)],
     ['Log file', t.started_ms === null ? null : t.log],
   ].filter(([, value]) => value !== null && value !== '');
 }

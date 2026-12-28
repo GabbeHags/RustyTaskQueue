@@ -238,6 +238,33 @@ fn history_gives_the_next_estimate_and_survives_a_restart() {
 }
 
 #[test]
+fn rtqs_own_estimate_is_kept_from_when_the_task_was_added() {
+    let rtq = Rtq::new("own-estimate");
+    let command = sleep_command(1);
+    let add = || rtq.ok(&["submit", "--estimate", "5m", "--shell", &command]);
+    let status = |id: &str| -> serde_json::Value {
+        serde_json::from_str(&rtq.ok(&["status", id, "--json"])).unwrap()
+    };
+
+    let first = add();
+    rtq.ok(&["wait", &first]);
+    // Its own run is in the history by now, and must not count.
+    assert!(status(&first)["own_estimates"]["history_secs"].is_null());
+    let said = rtq.ok(&["status", &first]);
+    assert!(said.contains("--estimate:     5m 00s"), "{said}");
+    assert!(said.contains("rtq's estimate: unknown"), "{said}");
+
+    let second = add();
+    rtq.ok(&["wait", &second]);
+    let view = status(&second);
+    assert!(view["own_estimates"]["history_secs"].as_u64().unwrap() >= 1);
+    assert_eq!(view["expected_secs"], 300);
+    assert_eq!(view["source"], "guess");
+    let said = rtq.ok(&["status", &second]);
+    assert!(said.contains("(history)"), "{said}");
+}
+
+#[test]
 fn the_web_page_answers_local_names_only() {
     let rtq = Rtq::new("web");
     let url = rtq.ok(&["web", "--print"]);

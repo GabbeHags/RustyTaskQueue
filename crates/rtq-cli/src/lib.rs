@@ -398,6 +398,9 @@ fn execute(command: Commands) -> Result<i32> {
                     say!("branch:  {branch}");
                 }
                 say!("log:     {}", view.log);
+                for line in report::estimate_lines(view) {
+                    say!("{line}");
+                }
             }
         }
         Commands::List { finished, json } => {

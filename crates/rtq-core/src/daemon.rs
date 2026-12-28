@@ -15,7 +15,7 @@ use crate::deny::Refusal;
 use crate::events::{Event, Events, Kind, Next, Subscription};
 use crate::ipc::{self, Request, Response};
 use crate::lookup::FileCopy;
-use crate::model::{Spec, State, Task, now_ms};
+use crate::model::{OwnEstimates, Spec, State, Task, now_ms};
 use crate::processes::{Tracker, Tree};
 use crate::sched::{self, Snapshot};
 use crate::script::{self, Script};
@@ -278,7 +278,10 @@ impl Daemon {
         let env_file = spec.env_file.take();
         let refusal = spec.refusal.take();
         let mut core = self.core();
-        let task = Task::new(core.next_id, spec);
+        let mut task = Task::new(core.next_id, spec);
+        task.own_estimates = Some(OwnEstimates {
+            history_secs: core.history.estimate(&task.spec.key),
+        });
         self.store.save_task(&task)?;
         // Only for reading, so the task is added even if this fails.
         if let Some(file) = env_file

@@ -163,6 +163,15 @@ impl Spec {
     }
 }
 
+/// What rtq itself would have expected a task to take, worked out when it was
+/// added, whether or not that was used. Saved because history moves on, and soon
+/// includes the task's own run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnEstimates {
+    /// From earlier runs with the same key. None when there were none.
+    pub history_secs: Option<u64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Task {
     pub id: u64,
@@ -173,6 +182,9 @@ pub struct Task {
     pub finished_ms: Option<u64>,
     pub exit_code: Option<i32>,
     pub note: Option<String>,
+    /// Tasks added before this was recorded do not have it.
+    #[serde(default)]
+    pub own_estimates: Option<OwnEstimates>,
 }
 
 impl Task {
@@ -186,6 +198,7 @@ impl Task {
             finished_ms: None,
             exit_code: None,
             note: None,
+            own_estimates: None,
         }
     }
 
