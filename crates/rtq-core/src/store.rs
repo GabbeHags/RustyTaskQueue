@@ -121,6 +121,27 @@ impl Config {
         }
     }
 
+    /// The values of the settings that are only read when rtq starts.
+    pub fn read_at_start(&self) -> BTreeMap<String, String> {
+        self.settings()
+            .into_iter()
+            .filter(|setting| setting.needs_restart)
+            .map(|setting| (setting.key.to_string(), setting.value))
+            .collect()
+    }
+
+    /// The settings that a restart is needed for, given what the running rtq
+    /// read when it started. One it has not told about counts too.
+    pub fn restart_pending(&self, in_use: &BTreeMap<String, String>) -> Vec<&'static str> {
+        self.settings()
+            .into_iter()
+            .filter(|setting| {
+                setting.needs_restart && in_use.get(setting.key) != Some(&setting.value)
+            })
+            .map(|setting| setting.key)
+            .collect()
+    }
+
     /// Every setting with its current value and what it does.
     pub fn settings(&self) -> Vec<Setting> {
         let default = Config::default();
@@ -209,8 +230,13 @@ fn size(bytes: u64) -> String {
 pub struct DaemonInfo {
     pub pid: u32,
     pub port: u16,
+    /// The port the page got, which may differ from the setting.
     pub web_port: u16,
     pub token: String,
+    /// The settings read at start, by name; see `Config::read_at_start`. An
+    /// older rtq does not write it.
+    #[serde(default)]
+    pub in_use: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -726,6 +752,18 @@ mod tests {
             toml::to_string(&config).unwrap()
         );
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_restart_is_pending_while_the_port_differs() {
+        let mut config = Config::default();
+        let in_use = config.read_at_start();
+        assert!(config.restart_pending(&in_use).is_empty());
+        config.aging = 2.0;
+        assert!(config.restart_pending(&in_use).is_empty());
+        config.web_port = 8000;
+        assert_eq!(config.restart_pending(&in_use), ["web_port"]);
+        assert_eq!(config.restart_pending(&BTreeMap::new()), ["web_port"]);
     }
 
     #[test]

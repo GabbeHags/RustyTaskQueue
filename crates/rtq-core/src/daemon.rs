@@ -143,6 +143,8 @@ pub struct Resubmits {
 
 pub struct Daemon {
     pub store: Store,
+    /// The settings that are only read at start, as they were then.
+    in_use: BTreeMap<String, String>,
     core: Mutex<Core>,
     changed: Condvar,
     events: Events,
@@ -158,6 +160,11 @@ impl Daemon {
         if let Err(e) = self.store.save_task(task) {
             eprintln!("rtq: cannot save task {}: {e:#}", task.id);
         }
+    }
+
+    /// The settings of `config` that wait for a restart.
+    pub fn restart_pending(&self, config: &Config) -> Vec<&'static str> {
+        config.restart_pending(&self.in_use)
     }
 
     /// What happens to the queue from now on. See `Events::subscribe` for
@@ -958,6 +965,7 @@ pub fn run(
     }
     let daemon = Arc::new(Daemon {
         store,
+        in_use: config.read_at_start(),
         core: Mutex::new(core),
         changed: Condvar::new(),
         events,
@@ -971,6 +979,7 @@ pub fn run(
         pid: std::process::id(),
         port: listener.local_addr()?.port(),
         web_port,
+        in_use: daemon.in_use.clone(),
         token: secret.iter().map(|b| format!("{b:02x}")).collect(),
     };
     write_replace(&daemon.store.daemon_file(), &serde_json::to_vec(&info)?)?;
@@ -1004,6 +1013,7 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let daemon = Daemon {
             store: Store { home: home.clone() },
+            in_use: BTreeMap::new(),
             core: Mutex::new(Core {
                 tasks: BTreeMap::new(),
                 history: History::default(),

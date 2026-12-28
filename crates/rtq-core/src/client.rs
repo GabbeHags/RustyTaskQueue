@@ -33,6 +33,15 @@ pub fn is_running(store: &Store) -> bool {
     running_daemon(store).is_some()
 }
 
+/// The settings that the running rtq needs a restart to apply. None when it is
+/// not running, as the next start reads them all.
+pub fn restart_pending(store: &Store) -> Result<Vec<&'static str>> {
+    match running_daemon(store) {
+        Some(info) => Ok(store.config()?.restart_pending(&info.in_use)),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// Returns the background process, starting it if needed.
 pub fn ensure_daemon(store: &Store) -> Result<DaemonInfo> {
     if let Some(info) = running_daemon(store) {
