@@ -4,7 +4,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -597,6 +597,98 @@ fn a_relative_rtq_home_is_one_queue_for_every_process() {
     );
     // Found by its full path too.
     assert_eq!(rtq.state("1"), "succeeded");
+}
+
+/// The settings page says where each setting about files acts. Whatever the
+/// queue's folder is called, and also when `RTQ_HOME` is relative, those are the
+/// full paths of what rtq writes there.
+#[test]
+fn settings_show_where_their_files_are() {
+    let folder =
+        proptest::collection::vec(select(&["a", "B", " ", "é", "-", "_", "(", "'"][..]), 0..8)
+            .prop_map(|pieces| format!("q{}q", pieces.concat()));
+    // Each case starts a background process, so few are tried.
+    let config = ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(8)
+    };
+    let outer = Rtq::new("setting-paths");
+    TestRunner::new(config)
+        .run(&(folder, any::<bool>()), |(folder, relative)| {
+            let rtq = Rtq {
+                home: outer.home.join(folder),
+            };
+            std::fs::create_dir_all(&rtq.home).unwrap();
+            std::fs::write(rtq.home.join("config.toml"), "web_port = 0\n").unwrap();
+            let command = |args: &[&str]| {
+                let mut command = rtq.command(args);
+                if relative {
+                    // The background process takes the folder of the command
+                    // that starts it, so one level up reaches the same queue.
+                    command
+                        .current_dir(&outer.home)
+                        .env("RTQ_HOME", rtq.home.file_name().unwrap());
+                }
+                command.output().unwrap()
+            };
+            prop_assert!(command(&["run", "--shell", "echo done"]).status.success());
+            let url = command(&["web", "--print"]);
+            let url = String::from_utf8_lossy(&url.stdout);
+            let address = url
+                .trim()
+                .trim_start_matches("http://")
+                .trim_end_matches('/');
+            let mut stream = TcpStream::connect(address).unwrap();
+            write!(
+                stream,
+                "GET /api/settings HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            let body = answer.split_once("\r\n\r\n").unwrap().1;
+            let settings: Vec<serde_json::Value> = serde_json::from_str(body).unwrap();
+
+            let mut shown = 0;
+            for setting in &settings {
+                let key = setting["key"].as_str().unwrap();
+                let expected: &[&str] = match key {
+                    "web_log_mb" => &["tasks/<id>/output.log"],
+                    "keep_logs_gb" => &["tasks"],
+                    "keep_history" => &["history.jsonl", "parts.jsonl"],
+                    _ => &[],
+                };
+                let paths: Vec<PathBuf> = setting["paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|path| PathBuf::from(path.as_str().unwrap()))
+                    .collect();
+                prop_assert_eq!(paths.len(), expected.len(), "{}", key);
+                for (path, end) in paths.iter().zip(expected) {
+                    shown += 1;
+                    prop_assert!(path.is_absolute(), "{}", path.display());
+                    prop_assert!(path.ends_with(end), "{}", path.display());
+                    // It is this queue's, and it is really there. Parts are only
+                    // recorded for scripts, so their file may not be.
+                    let real = PathBuf::from(path.to_str().unwrap().replace("<id>", "1"));
+                    if *end != "parts.jsonl" {
+                        prop_assert!(real.exists(), "{}", real.display());
+                    }
+                    let parent = real
+                        .ancestors()
+                        .nth(Path::new(end).components().count())
+                        .unwrap();
+                    prop_assert_eq!(
+                        parent.canonicalize().unwrap(),
+                        rtq.home.canonicalize().unwrap()
+                    );
+                }
+            }
+            prop_assert_eq!(shown, 4);
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]

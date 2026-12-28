@@ -633,6 +633,7 @@ function settingRow(s) {
     }
   });
   row.append(form, el('div', 'meta', 'Default: ' + (s.default || 'empty') + '.'));
+  for (const path of s.paths) row.append(el('div', 'meta', 'Path: ' + path));
   return row;
 }
 
