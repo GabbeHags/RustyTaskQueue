@@ -59,7 +59,8 @@ run the real program are in `tests/cli.rs`.
 | `store.rs` | Files under `~/.rtq`, settings and run time history |
 | `config_version.rs` | The version of the config file's format, migration and backup |
 | `lookup.rs` | Which env file or other such file a task takes |
-| `estimator.rs` | Asking the program given with `--estimator` |
+| `estimator.rs` | Asking the line given with `--estimator-shell` |
+| `launch.rs` | Starting a task or an estimator: the one way to run what the user named |
 | `envfile.rs` | The format of an env file |
 | `deny.rs` | The patterns of commands that are refused |
 | `script.rs` | Which script a command runs, and reading it |

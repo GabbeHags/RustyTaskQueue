@@ -1186,7 +1186,7 @@ function facts(t) {
     ['Waited', span(t.waited_secs)],
     ['Ran', t.run_secs === null ? null : span(t.run_secs)],
     ['--estimate', saved && t.source === 'guess' ? span(t.expected_secs) : null],
-    ['--estimator', saved && t.own_estimates.estimator_secs != null ? span(t.own_estimates.estimator_secs) : null],
+    ['--estimator-shell', saved && t.own_estimates.estimator_secs != null ? span(t.own_estimates.estimator_secs) : null],
     ["rtq's estimate", ownEstimate(t)],
     ['Sum of scripts', scriptSum(t)],
     ['Expected', saved ? null : estimate(t)],

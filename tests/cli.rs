@@ -2013,13 +2013,12 @@ fn an_estimator_is_asked_when_the_task_is_added() {
     let status = |id: &str| -> serde_json::Value {
         serde_json::from_str(&rtq.ok(&["status", id, "--json"])).unwrap()
     };
-    // Answers only when it gets the command and the task's environment.
-    let estimator = script(
-        &rtq,
-        "estimate",
-        "if \"%~1 %MARK%\"==\"echo here\" echo 90.2",
-        "[ \"$1 $MARK\" = \"echo here\" ] && echo 90.2",
-    );
+    // Answers only when the shell has the task's command and environment.
+    let line = if cfg!(windows) {
+        "if \"%RTQ_TASK_COMMAND% %MARK%\"==\"echo here\" echo 90.2"
+    } else {
+        "[ \"$RTQ_TASK_COMMAND $MARK\" = \"echo here\" ] && echo 90.2"
+    };
     let add = |more: &[&str]| {
         let mut args = vec!["submit", "--env", "MARK=here"];
         args.extend(more);
@@ -2030,14 +2029,14 @@ fn an_estimator_is_asked_when_the_task_is_added() {
     // History would say a few seconds at most, and comes after the estimator.
     let first = add(&[]);
     rtq.ok(&["wait", &first]);
-    let second = add(&["--estimator", &estimator]);
+    let second = add(&["--estimator-shell", line]);
     rtq.ok(&["wait", &second]);
     let view = status(&second);
     assert_eq!(view["expected_secs"], 91);
     assert_eq!(view["source"], "estimator");
     assert_eq!(view["own_estimates"]["estimator_secs"], 91);
     let said = rtq.ok(&["status", &second]);
-    assert!(said.contains("--estimator:    1m 31s"), "{said}");
+    assert!(said.contains("--estimator-shell: 1m 31s"), "{said}");
 
     // It is kept when the task is added again, until a time is given.
     let again = rtq.ok(&["resubmit", &second, "--env", "MARK=here"]);
@@ -2051,68 +2050,12 @@ fn an_estimator_is_asked_when_the_task_is_added() {
         "submit",
         "--estimate",
         "1m",
-        "--estimator",
-        &estimator,
+        "--estimator-shell",
+        line,
         "--shell",
         "echo",
     ]);
     assert!(!both.status.success());
-}
-
-#[test]
-fn an_estimator_is_found_on_path_and_gets_its_own_arguments_first() {
-    let rtq = Rtq::new("estimator-args");
-    let status = |id: &str| -> serde_json::Value {
-        serde_json::from_str(&rtq.ok(&["status", id, "--json"])).unwrap()
-    };
-    script(
-        &rtq,
-        "rtq-test-estimate",
-        "if \"%~1 %~2 %~3\"==\"--fast two words echo\" echo 90",
-        "[ \"$1|$2|$3\" = \"--fast|two words|echo\" ] && echo 90",
-    );
-    let folder = rtq.home.display().to_string();
-    let path = std::env::join_paths(
-        std::iter::once(rtq.home.clone())
-            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-    )
-    .unwrap();
-    let path = format!("PATH={}", path.to_str().unwrap());
-
-    // Only the task's PATH has it, so that is the one searched.
-    let first = rtq.ok(&[
-        "submit",
-        "--env",
-        &path,
-        "--estimator",
-        "rtq-test-estimate",
-        "--estimator-arg",
-        "--fast",
-        "--estimator-arg=two words",
-        "--shell",
-        "echo",
-    ]);
-    assert_eq!(status(&first)["expected_secs"], 90, "{folder}");
-    rtq.ok(&["wait", &first]);
-
-    // The arguments are kept with the estimator.
-    let again = rtq.ok(&["resubmit", &first, "--env", &path]);
-    assert_eq!(status(&again)["expected_secs"], 90);
-    rtq.ok(&["wait", &again]);
-
-    // A new estimator does not take over the old one's arguments.
-    let other = rtq.ok(&[
-        "resubmit",
-        &again,
-        "--env",
-        &path,
-        "--estimator",
-        "rtq-test-estimate",
-    ]);
-    assert!(status(&other)["own_estimates"]["estimator_secs"].is_null());
-
-    let alone = rtq.run(&["submit", "--estimator-arg", "x", "--shell", "echo"]);
-    assert!(!alone.status.success());
 }
 
 #[test]
@@ -2122,14 +2065,16 @@ fn a_task_is_added_when_its_estimator_does_not_help() {
     let failing = script(&rtq, "failing", "echo 90\r\nexit /b 1", "echo 90; exit 1");
     let wordy = script(&rtq, "wordy", "echo 90s", "echo 90s");
     let missing = rtq.home.join("missing").display().to_string();
-    for (estimator, warns) in [
+    for (path, warns) in [
         (silent, false),
         (failing, true),
         (wordy, true),
         (missing, true),
     ] {
-        let out = rtq.run(&["submit", "--estimator", &estimator, "--shell", "echo"]);
-        assert!(out.status.success(), "{estimator}");
+        // Quoted, as the temporary folder may have a space in it.
+        let line = format!("\"{path}\"");
+        let out = rtq.run(&["submit", "--estimator-shell", &line, "--shell", "echo"]);
+        assert!(out.status.success(), "{line}");
         let said = String::from_utf8_lossy(&out.stderr);
         assert_eq!(said.contains("no estimate from"), warns, "{said}");
         let id = String::from_utf8_lossy(&out.stdout).trim().to_string();

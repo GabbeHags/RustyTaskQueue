@@ -100,11 +100,7 @@ fn asked(old: &Spec, new: &Spec, same_after: bool) -> Vec<Row> {
             (!needs.is_empty()).then(|| needs.join(", "))
         }),
         both("--estimate", &|s| s.estimate_secs.map(format_secs)),
-        both("--estimator", &|s| s.estimator.clone()),
-        // One a line, as they can hold spaces.
-        both("--estimator-arg", &|s| {
-            (!s.estimator_args.is_empty()).then(|| s.estimator_args.join("\n"))
-        }),
+        both("--estimator-shell", &|s| s.estimator_shell.clone()),
         both("Priority", &|s| {
             Some(format!("{:?}", s.priority).to_lowercase())
         }),
@@ -448,7 +444,6 @@ mod properties {
             ),
             proptest::option::of(any::<u64>()),
             proptest::option::of(text()),
-            proptest::collection::vec(text(), 0..3),
             select(vec![Priority::Normal, Priority::Low]),
             proptest::option::of(any::<u64>()),
         );
@@ -463,7 +458,7 @@ mod properties {
         );
         (command, asked, environment).prop_map(|(command, asked, environment)| {
             let (command, shell, cwd, name, branch) = command;
-            let (needs, estimate_secs, estimator, estimator_args, priority, after) = asked;
+            let (needs, estimate_secs, estimator_shell, priority, after) = asked;
             let (env, env_names, set_env, prepended, changed_secrets) = environment;
             Spec {
                 command,
@@ -473,8 +468,7 @@ mod properties {
                 branch,
                 needs,
                 estimate_secs,
-                estimator,
-                estimator_args,
+                estimator_shell,
                 priority,
                 after,
                 env,

@@ -18,6 +18,7 @@ mod estimator;
 pub mod events;
 pub mod graph;
 mod ipc;
+mod launch;
 pub mod lookup;
 pub mod model;
 mod platform;
