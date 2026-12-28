@@ -2,7 +2,7 @@
 //! call in a branch that is not taken is listed too. A relative path is relative
 //! to the folder the task runs in, not to the folder of the script that calls.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::script::{self, Ctx, Dialect, OWN, Script, Target};
@@ -15,8 +15,9 @@ const TOTAL: usize = 1024 * 1024;
 
 struct Walk {
     as_now: bool,
-    /// Files already read, so that one is not shown twice and loops end.
-    seen: HashSet<PathBuf>,
+    /// Files already read, so that one is not shown twice and loops end, each
+    /// with the name it was shown by.
+    seen: HashMap<PathBuf, String>,
     count: usize,
     bytes: usize,
 }
@@ -27,7 +28,7 @@ pub(crate) fn tree(path: &Path, ctx: Ctx, as_now: bool) -> Script {
     script.as_now = as_now;
     let mut walk = Walk {
         as_now,
-        seen: HashSet::from([identity(path)]),
+        seen: HashMap::from([(identity(path), script.path.clone())]),
         count: 1,
         bytes: script.text.as_ref().map_or(0, String::len),
     };
@@ -42,19 +43,14 @@ fn identity(path: &Path) -> PathBuf {
 
 impl Walk {
     fn follow(&mut self, script: &mut Script, path: &Path, mut ctx: Ctx, depth: usize) {
-        let extension = path.extension().and_then(|e| e.to_str());
-        // Calls inside other languages are not looked for.
-        let dialect = match extension.map(str::to_ascii_lowercase).as_deref() {
-            Some("cmd" | "bat") => Dialect::Cmd,
-            Some("ps1") => Dialect::PowerShell,
-            Some("sh" | "bash") => Dialect::Sh,
-            _ => return,
+        let Some(dialect) = dialect_of(path) else {
+            return;
         };
         let Some(text) = script.text.clone() else {
             return;
         };
         ctx.own = path.parent().map(Path::to_path_buf);
-        let mut listed = HashSet::new();
+        let mut listed = std::collections::HashSet::new();
         for line in lines(&text, dialect) {
             for words in script::split(&line, dialect) {
                 let words = command(words, dialect);
@@ -110,9 +106,12 @@ impl Walk {
             Ok(file) => file,
             Err(why) => return self.unread(name, why.into()),
         };
-        if !self.seen.insert(identity(&file)) {
-            return self.unread(name, "Shown elsewhere in this tree.".into());
+        let identity = identity(&file);
+        if let Some(first) = self.seen.get(&identity) {
+            // Under the first name, so that both are known to be one script.
+            return self.unread(first.clone(), "Shown elsewhere in this tree.".into());
         }
+        self.seen.insert(identity, name.clone());
         let mut script = Script::read(&file);
         script.as_now = self.as_now;
         if !self.as_now && !file.exists() {
@@ -132,9 +131,21 @@ impl Walk {
     }
 }
 
+/// The language of a script whose calls can be read. Calls inside other
+/// languages are not looked for.
+pub(crate) fn dialect_of(path: &Path) -> Option<Dialect> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "cmd" | "bat" => Some(Dialect::Cmd),
+        "ps1" => Some(Dialect::PowerShell),
+        "sh" | "bash" => Some(Dialect::Sh),
+        _ => None,
+    }
+}
+
 /// The lines of a script that may run something, with the ways to name its own
 /// folder replaced by `OWN`.
-fn lines(text: &str, dialect: Dialect) -> Vec<String> {
+pub(crate) fn lines(text: &str, dialect: Dialect) -> Vec<String> {
     let continuation = match dialect {
         Dialect::Cmd => '^',
         Dialect::PowerShell => '`',
@@ -257,7 +268,7 @@ fn replace_any_case(line: &str, from: &str, to: &str) -> String {
 }
 
 /// The command among words that may start with a condition or a loop.
-fn command(mut words: Vec<String>, dialect: Dialect) -> Vec<String> {
+pub(crate) fn command(mut words: Vec<String>, dialect: Dialect) -> Vec<String> {
     if dialect == Dialect::PowerShell {
         for word in &mut words {
             *word = word.trim_matches(['{', '}']).to_string();

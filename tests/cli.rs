@@ -618,6 +618,112 @@ fn the_view_of_one_task_lists_the_variables_it_touched() {
     assert!(!answer.contains(r#"["ADDED""#), "{answer}");
 }
 
+/// Runs real shells, as what they start and how the system writes its command
+/// line is what the graph goes by. Each script pings or sleeps for its own
+/// length, so that no two run the same program.
+#[test]
+fn the_graph_of_a_task_shows_which_scripts_ran() {
+    let rtq = Rtq::new("graph");
+    let file = |name: &str, text: &str| std::fs::write(rtq.home.join(name), text).unwrap();
+    let wait = |secs: u32| {
+        if cfg!(windows) {
+            format!("ping -n {} 127.0.0.1 >{}\n", secs + 1, "$null")
+        } else {
+            format!("sleep {secs}\n")
+        }
+    };
+    // Each script, and whether it is guessed; `None` for one that never runs.
+    let (command, scripts): (_, &[(&str, Option<bool>)]) = if cfg!(windows) {
+        let batch = |secs: u32| format!("@ping -n {} 127.0.0.1 >nul\n", secs + 1);
+        file(
+            "job.cmd",
+            "@call .\\called.cmd\n\
+             @cmd /d /c .\\new.cmd\n\
+             @powershell -NoProfile -ExecutionPolicy Bypass -File .\\tool.ps1\n\
+             @goto :eof\n\
+             @call .\\never.cmd\n",
+        );
+        file("called.cmd", &batch(1));
+        file("new.cmd", &batch(2));
+        file("tool.ps1", ". .\\dot.ps1\n& .\\named.cmd\n");
+        file("dot.ps1", &wait(3));
+        file("named.cmd", &batch(4));
+        file("never.cmd", &batch(5));
+        (
+            ["cmd", "/c", ".\\job.cmd"],
+            &[
+                ("job.cmd", Some(false)),
+                ("called.cmd", Some(true)),
+                ("new.cmd", Some(false)),
+                ("tool.ps1", Some(false)),
+                ("dot.ps1", Some(true)),
+                ("named.cmd", Some(false)),
+                ("never.cmd", None),
+            ],
+        )
+    } else {
+        file(
+            "job.sh",
+            ". ./sourced.sh\nsh ./new.sh\n./direct.sh\nbash ./other.sh\nexit 0\n. ./never.sh\n",
+        );
+        file("sourced.sh", &wait(1));
+        // A last command of its own could take the place of the shell.
+        file("new.sh", &format!("{}:\n", wait(2)));
+        file("direct.sh", &format!("#!/bin/sh\n{}:\n", wait(3)));
+        file("other.sh", &format!("{}:\n", wait(4)));
+        file("never.sh", &wait(5));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let run = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(rtq.home.join("direct.sh"), run).unwrap();
+        }
+        (
+            ["sh", "-e", "job.sh"],
+            &[
+                ("job.sh", Some(false)),
+                ("sourced.sh", Some(true)),
+                ("new.sh", Some(false)),
+                ("direct.sh", Some(false)),
+                ("other.sh", Some(false)),
+                ("never.sh", None),
+            ],
+        )
+    };
+    let id = rtq.ok(&["submit", "--", command[0], command[1], command[2]]);
+    rtq.ok(&["wait", &id]);
+    let url = rtq.ok(&["web", "--print"]);
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let get = |what: &str| -> serde_json::Value {
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "GET /api/{what}/{id} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let graph = get("graph");
+    let processes = get("processes");
+    let nodes = graph["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), scripts.len(), "{graph}");
+    for (name, guessed) in scripts {
+        let node = nodes
+            .iter()
+            .find(|n| n["path"].as_str().unwrap().ends_with(name))
+            .unwrap_or_else(|| panic!("no {name} in {graph}"));
+        let state = if guessed.is_some() { "done" } else { "skipped" };
+        assert_eq!(node["state"], state, "{name}: {graph}\n{processes}");
+        assert_eq!(
+            node["guessed"],
+            guessed.unwrap_or(false),
+            "{name}: {graph}\n{processes}"
+        );
+    }
+}
+
 /// Processes that are over long before the next look at them all.
 #[cfg(windows)]
 #[test]

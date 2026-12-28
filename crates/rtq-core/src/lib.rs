@@ -8,6 +8,7 @@ pub mod daemon;
 pub mod deny;
 mod envfile;
 pub mod events;
+pub mod graph;
 mod ipc;
 pub mod lookup;
 pub mod model;
