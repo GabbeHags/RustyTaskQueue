@@ -6,7 +6,8 @@
 test_workspace = true
 
 exclude_globs = [
-    # The tray icon and the web page are left out as a whole.
+    # The command line, the tray icon and the web page are left out as a whole.
+    "crates/rtq-cli/**",
     "crates/rtq-tray/**",
     "crates/rtq-web/**",
     # Code for other systems is not compiled on Windows, so no test could
