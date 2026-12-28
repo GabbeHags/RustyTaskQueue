@@ -85,6 +85,9 @@ struct TaskArgs {
     /// Tasks with the same key share run time history (default: repository and command)
     #[arg(long)]
     key: Option<String>,
+    /// Start only once this task has succeeded; if it does not, never run
+    #[arg(long, value_name = "ID")]
+    after: Option<u64>,
     /// Add the variables of this file instead of those of `.rtq.env`
     #[arg(long, value_name = "PATH")]
     env_file: Option<PathBuf>,
@@ -136,7 +139,9 @@ enum Commands {
     /// ended, and print the new id
     #[command(
         after_help = "Options left out, and the command, are the old task's. The new task \
-                      joins the end of the queue."
+                      joins the end of the queue. A task that waits for another, or is \
+                      waited for, is added again with its whole chain; the options \
+                      change only the task that is named."
     )]
     Resubmit {
         id: u64,
@@ -240,6 +245,7 @@ fn options(task: TaskArgs) -> SubmitOptions {
         estimate_secs: task.estimate,
         priority: task.priority.map(Priority::from),
         key: task.key,
+        after: task.after,
         env_file: task.env_file,
         env: task.env,
         secret_env: task.secret_env,
@@ -373,7 +379,9 @@ fn confirm_stop(store: &Store) -> Result<Option<i32>> {
     if !snapshot.daemon_running {
         return Ok(None);
     }
-    let Some(warning) = client::stop_warning(snapshot.running.len(), snapshot.waiting.len()) else {
+    let lost = snapshot.lost_by_stopping();
+    let warning = client::stop_warning(snapshot.running.len(), snapshot.waiting.len(), lost);
+    let Some(warning) = warning else {
         return Ok(None);
     };
     let refused = "rtq: not stopped; `rtq stop --yes` stops anyway";
@@ -398,12 +406,23 @@ fn execute(command: Commands) -> Result<i32> {
                 tell!("rtq: there is no task {id}");
                 return Ok(exit::NO_SUCH_TASK);
             };
-            let (new, cancelled) = client::resubmit(&store, &old, options(task))?;
+            let done = client::resubmit(&store, &old, options(task))?;
             // Kept off stdout, which holds only the new id, as for `submit`.
-            if let Some(message) = cancelled {
+            for message in done.cancelled {
                 tell!("rtq: {message}");
             }
-            say!("{new}");
+            if !done.chain.is_empty() {
+                let pairs: Vec<String> = done
+                    .chain
+                    .iter()
+                    .map(|(old, new)| format!("{old} as {new}"))
+                    .collect();
+                tell!(
+                    "rtq: task {id} is part of a chain, so all of it was added again: task {}",
+                    pairs.join(", ")
+                );
+            }
+            say!("{}", done.id);
         }
         Commands::Wait { ids, any, wait } => {
             let options = WaitOptions {

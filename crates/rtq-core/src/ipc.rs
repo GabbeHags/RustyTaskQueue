@@ -13,11 +13,16 @@ use crate::sched::Snapshot;
 use crate::store::DaemonInfo;
 
 const MAX_MESSAGE: u64 = 8 * 1024 * 1024;
+/// The error when the other end hung up instead of answering.
+pub const CLOSED: &str = "the connection closed early";
 
 #[derive(Serialize, Deserialize)]
 pub enum Request {
     Ping,
     Submit(Box<Spec>),
+    /// A task that waits for another. A request of its own, so that an older
+    /// background process turns it down instead of starting it too soon.
+    SubmitAfter(Box<Spec>),
     Cancel(u64),
     /// `id` adds that task to the answer even when it is old.
     Snapshot {
@@ -51,7 +56,7 @@ fn read_line(stream: &TcpStream) -> Result<String> {
     let mut line = String::new();
     BufReader::new(stream.take(MAX_MESSAGE)).read_line(&mut line)?;
     if !line.ends_with('\n') {
-        bail!("the connection closed early");
+        bail!(CLOSED);
     }
     Ok(line)
 }

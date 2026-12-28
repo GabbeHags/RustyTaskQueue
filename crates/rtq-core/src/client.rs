@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
+use crate::daemon;
 use crate::deny::{self, Refusal};
 use crate::envfile::{self, Change};
 use crate::ipc::{self, Request, Response};
@@ -76,6 +77,8 @@ pub struct SubmitOptions {
     /// Normal for a new task when not given.
     pub priority: Option<Priority>,
     pub key: Option<String>,
+    /// The task that must succeed before this one starts.
+    pub after: Option<u64>,
     /// A file of variables for the command, instead of the one that would be
     /// found.
     pub env_file: Option<PathBuf>,
@@ -210,6 +213,7 @@ fn inherit(given: SubmitOptions, old: &Spec) -> SubmitOptions {
         },
         estimate_secs: given.estimate_secs.or(old.estimate_secs),
         priority: given.priority.or(Some(old.priority)),
+        after: given.after.or(old.after),
         key: given
             .key
             .or_else(|| Some(old.key.clone()).filter(|k| *k != made)),
@@ -366,6 +370,7 @@ fn build_spec(
         rtq_command: options.rtq_command,
         rtq_options: options.rtq_options,
         resubmit_of: None,
+        after: options.after,
         env_file: env.file,
         refusal,
     })
@@ -431,7 +436,21 @@ pub fn submit(store: &Store, options: SubmitOptions) -> Result<u64> {
 
 fn add(store: &Store, spec: Spec) -> Result<u64> {
     let info = ensure_daemon(store)?;
-    match ipc::call(&info, Request::Submit(Box::new(spec)))? {
+    let answer = match spec.after {
+        None => ipc::call(&info, Request::Submit(Box::new(spec))),
+        Some(_) => ipc::call(&info, Request::SubmitAfter(Box::new(spec))).map_err(|e| {
+            // An older one drops the request without a word.
+            if e.to_string() == ipc::CLOSED {
+                e.context(
+                    "the running rtq cannot make a task wait for another; an older version \
+                     needs `rtq stop` and `rtq start`",
+                )
+            } else {
+                e
+            }
+        }),
+    };
+    match answer? {
         Response::Submitted(id) => Ok(id),
         _ => bail!("unexpected answer from the background process"),
     }
@@ -478,27 +497,134 @@ pub fn events(store: &Store, mut each: impl FnMut(&str) -> bool) -> Result<()> {
     }
 }
 
-/// Adds `old` again, with the options given now in place of its own, after
-/// cancelling it if it has not ended. Returns the new id, and what happened to
-/// the old task if it was cancelled.
-pub fn resubmit(store: &Store, old: &Task, given: SubmitOptions) -> Result<(u64, Option<String>)> {
-    // Read and checked before the cancel: that removes the old environment, and
-    // a mistake in the options must leave the old task as it was.
-    let options = inherit(given, &old.spec);
-    let env = old_env(&old.spec, store.load_env_file(old.id), &options)?;
-    let mut spec = build_spec(options, &store.config()?.deny_file, |_| Ok(env))?;
-    spec.resubmit_of = Some(old.id);
-    let cancelled = match old.state.is_finished() {
-        true => None,
-        // Before the new one is added: without a background process, adding
-        // starts the queue, which would start the old task.
-        false => Some(cancel(store, old.id)?),
+/// What `resubmit` did.
+pub struct Resubmitted {
+    /// The new number of the task that was named.
+    pub id: u64,
+    /// What happened to the old tasks that had not ended.
+    pub cancelled: Vec<String>,
+    /// The old and new number of each task, when the named one is part of a
+    /// chain; empty otherwise.
+    pub chain: Vec<(u64, u64)>,
+}
+
+/// The options for the other tasks of a chain: none of those given for the
+/// named one, except what they cannot be added again without.
+fn for_the_rest(old: &Spec, given: &SubmitOptions) -> SubmitOptions {
+    // Only a finished task has lost its hidden values.
+    let lost: Vec<&String> = match old.env {
+        Some(_) => Vec::new(),
+        None => old
+            .set_env
+            .iter()
+            .filter(|(_, value)| *value == HIDDEN)
+            .map(|(name, _)| name)
+            .collect(),
     };
-    let id = add(store, spec).with_context(|| match &cancelled {
-        Some(message) => format!("{message}, but the new task was not added"),
-        None => "the task was not added".into(),
+    let needed = |assignments: &[String]| -> Vec<String> {
+        assignments
+            .iter()
+            .filter(|assignment| {
+                assignment
+                    .split_once('=')
+                    .is_some_and(|(new, _)| lost.iter().any(|name| same_name(new, name)))
+            })
+            .cloned()
+            .collect()
+    };
+    SubmitOptions {
+        command: Vec::new(),
+        shell: None,
+        cwd: None,
+        name: None,
+        needs: Vec::new(),
+        estimate_secs: None,
+        priority: None,
+        key: None,
+        after: None,
+        env_file: given.env_file.clone().filter(|_| !lost.is_empty()),
+        env: needed(&given.env),
+        secret_env: needed(&given.secret_env),
+        deny_file: given.deny_file.clone(),
+        force: given.force,
+        rtq_command: given.rtq_command.clone(),
+        // Nothing of this task was changed.
+        rtq_options: Some(Vec::new()),
+    }
+}
+
+/// Adds `old` again, with the options given now in place of its own, after
+/// cancelling it if it has not ended. When it waits for another task, or one
+/// waits for it, the whole chain is added again, waiting as before.
+pub fn resubmit(store: &Store, old: &Task, given: SubmitOptions) -> Result<Resubmitted> {
+    let mut tasks: BTreeMap<u64, Task> =
+        store.load_tasks().into_iter().map(|t| (t.id, t)).collect();
+    tasks.insert(old.id, old.clone());
+    let chain = sched::chain(&tasks, old.id).map_err(|(task, gone)| {
+        anyhow!(
+            "task {task} waited for task {gone}, which was deleted, so the chain cannot be \
+             added again as a whole; add its tasks anew"
+        )
     })?;
-    Ok((id, cancelled))
+    let whole = chain.len() > 1;
+    if whole && given.after.is_some() {
+        bail!("--after cannot change what a task of a chain waits for");
+    }
+    // Everything is read and checked before the cancel: that removes the old
+    // environment, and a mistake must leave the old tasks as they were.
+    let deny_file = store.config()?.deny_file;
+    let prepare = |task: &Task, options: SubmitOptions| -> Result<Spec> {
+        let options = inherit(options, &task.spec);
+        let env = old_env(&task.spec, store.load_env_file(task.id), &options)?;
+        let mut spec = build_spec(options, &deny_file, |_| Ok(env))?;
+        spec.resubmit_of = Some(task.id);
+        Ok(spec)
+    };
+    let mut specs = BTreeMap::new();
+    for task in chain.iter().filter(|t| t.id != old.id) {
+        let spec = prepare(task, for_the_rest(&task.spec, &given))
+            .with_context(|| format!("cannot add task {} of the chain again", task.id))?;
+        specs.insert(task.id, spec);
+    }
+    specs.insert(old.id, prepare(old, given)?);
+
+    // Before the new ones are added: without a background process, adding starts
+    // the queue, which would start an old task. Those that wait go first, so
+    // each is cancelled by name.
+    let mut cancelled = Vec::new();
+    for task in chain.iter().rev().filter(|t| !t.state.is_finished()) {
+        cancelled.push(cancel(store, task.id)?);
+    }
+    let mut ids: BTreeMap<u64, u64> = BTreeMap::new();
+    for task in &chain {
+        let Some(mut spec) = specs.remove(&task.id) else {
+            continue;
+        };
+        if let Some(after) = task.spec.after {
+            spec.after = ids.get(&after).copied();
+        }
+        let id = add(store, spec).with_context(|| {
+            let mut done = cancelled.clone();
+            done.extend(
+                ids.iter()
+                    .map(|(old, new)| format!("task {old} was added as {new}")),
+            );
+            match done.is_empty() {
+                true => "the task was not added".into(),
+                false => format!("{}, but not all was added", done.join(", ")),
+            }
+        })?;
+        ids.insert(task.id, id);
+    }
+    Ok(Resubmitted {
+        id: ids[&old.id],
+        cancelled,
+        chain: if whole {
+            ids.into_iter().collect()
+        } else {
+            Vec::new()
+        },
+    })
 }
 
 /// The queue as it is now. Without a background process it comes from disk.
@@ -534,8 +660,10 @@ pub fn cancel(store: &Store, id: u64) -> Result<String> {
     // Holding its lock keeps it from starting while the file changes.
     let lock = File::create(store.daemon_lock())?;
     if lock.try_lock().is_ok() {
-        let mut task = store
-            .load_task(id)
+        let mut tasks: BTreeMap<u64, Task> =
+            store.load_tasks().into_iter().map(|t| (t.id, t)).collect();
+        let task = tasks
+            .get_mut(&id)
             .with_context(|| format!("there is no task {id}"))?;
         if task.state != State::Queued {
             return Ok(format!("task {id} is not waiting or running"));
@@ -543,8 +671,12 @@ pub fn cancel(store: &Store, id: u64) -> Result<String> {
         task.state = State::Cancelled;
         task.finished_ms = Some(now_ms());
         task.spec.forget_env();
-        store.save_task(&task)?;
-        return Ok(format!("task {id} removed from the queue"));
+        store.save_task(task)?;
+        let ended = daemon::end_blocked(&mut tasks);
+        for id in &ended {
+            store.save_task(&tasks[id])?;
+        }
+        return Ok(daemon::removed(id, &ended));
     }
     drop(lock);
     let info = ensure_daemon(store)?;
@@ -556,20 +688,28 @@ pub fn cancel(store: &Store, id: u64) -> Result<String> {
 
 /// What stopping now would do to the tasks, to ask before doing it. `None` when
 /// nothing runs or waits.
-pub fn stop_warning(running: usize, waiting: usize) -> Option<String> {
-    warning(running, waiting, "will stay queued until rtq starts again")
-}
-
-/// The same, for stopping and starting again at once.
-pub fn restart_warning(running: usize, waiting: usize) -> Option<String> {
+/// `lost` of the waiting tasks wait for a running one, directly or through
+/// others, and so will not run.
+pub fn stop_warning(running: usize, waiting: usize, lost: usize) -> Option<String> {
     warning(
         running,
         waiting,
+        lost,
+        "will stay queued until rtq starts again",
+    )
+}
+
+/// The same, for stopping and starting again at once.
+pub fn restart_warning(running: usize, waiting: usize, lost: usize) -> Option<String> {
+    warning(
+        running,
+        waiting,
+        lost,
         "will stay queued and run after the restart",
     )
 }
 
-fn warning(running: usize, waiting: usize, then: &str) -> Option<String> {
+fn warning(running: usize, waiting: usize, lost: usize, then: &str) -> Option<String> {
     if running + waiting == 0 {
         return None;
     }
@@ -581,8 +721,15 @@ fn warning(running: usize, waiting: usize, then: &str) -> Option<String> {
             plural(running)
         ));
     }
-    if waiting > 0 {
-        lines.push(format!("{waiting} {} waiting and {then}.", plural(waiting)));
+    let stay = waiting.saturating_sub(lost);
+    if stay > 0 {
+        lines.push(format!("{stay} {} waiting and {then}.", plural(stay)));
+    }
+    if lost > 0 {
+        lines.push(format!(
+            "{lost} {} waiting for a running one and will not run.",
+            plural(lost)
+        ));
     }
     Some(lines.join("\n"))
 }
@@ -645,6 +792,7 @@ mod tests {
             estimate_secs: None,
             priority: None,
             key: None,
+            after: None,
             env_file: None,
             env: Vec::new(),
             secret_env: Vec::new(),
@@ -786,15 +934,20 @@ mod tests {
 
     #[test]
     fn stopping_is_only_questioned_when_there_are_tasks() {
-        assert_eq!(stop_warning(0, 0), None);
+        assert_eq!(stop_warning(0, 0, 0), None);
         assert_eq!(
-            stop_warning(1, 0).unwrap(),
+            stop_warning(1, 0, 0).unwrap(),
             "1 task is running and will be stopped."
         );
         assert_eq!(
-            stop_warning(0, 2).unwrap(),
+            stop_warning(0, 2, 0).unwrap(),
             "2 tasks are waiting and will stay queued until rtq starts again."
         );
-        assert_eq!(stop_warning(1, 1).unwrap().lines().count(), 2);
+        assert_eq!(stop_warning(1, 1, 0).unwrap().lines().count(), 2);
+        assert_eq!(
+            stop_warning(1, 1, 1).unwrap(),
+            "1 task is running and will be stopped.\n\
+             1 task is waiting for a running one and will not run."
+        );
     }
 }

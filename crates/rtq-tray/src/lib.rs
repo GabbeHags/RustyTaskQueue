@@ -44,7 +44,8 @@ mod windows {
     /// Whether to exit: asks first when tasks are running or waiting.
     fn may_exit(daemon: &Daemon) -> bool {
         let queue = daemon.snapshot(None, 0);
-        rtq_core::client::stop_warning(queue.running.len(), queue.waiting.len()).is_none_or(
+        let lost = queue.lost_by_stopping();
+        rtq_core::client::stop_warning(queue.running.len(), queue.waiting.len(), lost).is_none_or(
             |warning| {
                 let text = format!("{warning}\n\nExit anyway?");
                 rtq_sys::confirm("Rusty Task Queue", &text)

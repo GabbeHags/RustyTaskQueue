@@ -73,6 +73,8 @@ run the real program are in `tests/cli.rs`.
   the running one is; the starts that other commands make stay silent.
 - The page opens only when asked for: `rtq web` or the tray icon.
 - Nothing stops, merges or replaces a task by itself. A late task is only marked.
+  The one exception was asked for by whoever added it: a task with `--after` ends
+  without running when the task it waits for does not succeed.
 - A task keeps running when whoever submitted it goes away.
 - Stopping `rtq` while tasks run or wait needs a yes, or `--yes`. A command never
   waits for an answer when there is no terminal.

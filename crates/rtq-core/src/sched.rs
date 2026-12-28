@@ -69,7 +69,89 @@ pub fn order<'a>(
             });
         }
     }
-    queued
+    behind_what_they_wait_for(queued)
+}
+
+/// Moves each task behind the queued one it waits for, which it would otherwise
+/// be shown and counted as starting before.
+fn behind_what_they_wait_for(mut sorted: Vec<&Task>) -> Vec<&Task> {
+    let mut unplaced: BTreeSet<u64> = sorted.iter().map(|t| t.id).collect();
+    let mut placed = Vec::with_capacity(sorted.len());
+    while !sorted.is_empty() {
+        let next = sorted
+            .iter()
+            .position(|t| t.spec.after.is_none_or(|id| !unplaced.contains(&id)))
+            .unwrap_or(0);
+        let task = sorted.remove(next);
+        unplaced.remove(&task.id);
+        placed.push(task);
+    }
+    placed
+}
+
+/// The queued tasks that can never start, as what one waits for did not succeed,
+/// and why. One pass in the order of the ids also finds those that wait for the
+/// ones found, as a task only waits for an earlier one.
+pub fn never_start(tasks: &BTreeMap<u64, Task>) -> Vec<(u64, String)> {
+    let mut found: Vec<(u64, String)> = Vec::new();
+    for task in tasks.values().filter(|t| t.state == State::Queued) {
+        let Some(after) = task.spec.after else {
+            continue;
+        };
+        let what = match tasks.get(&after).map(|t| t.state) {
+            _ if found.iter().any(|(id, _)| *id == after) => "did not run",
+            Some(State::Failed) => "failed",
+            Some(State::Cancelled) => "was cancelled",
+            Some(State::Interrupted) => "was interrupted",
+            Some(State::Queued | State::Running | State::Succeeded) => continue,
+            None => "is gone",
+        };
+        found.push((
+            task.id,
+            format!("not run: task {after}, which it waited for, {what}"),
+        ));
+    }
+    found
+}
+
+/// The tasks that one which has not ended waits for, directly or through others.
+/// They are not deleted, so the chain can still be followed and added again.
+pub fn waited_for(tasks: &BTreeMap<u64, Task>) -> BTreeSet<u64> {
+    let mut found = BTreeSet::new();
+    for task in tasks.values().filter(|t| !t.state.is_finished()) {
+        let mut next = task.spec.after;
+        while let Some(id) = next {
+            if !found.insert(id) {
+                break;
+            }
+            next = tasks.get(&id).and_then(|t| t.spec.after);
+        }
+    }
+    found
+}
+
+/// Every task tied to `id` by what waits for what, itself included, each after
+/// the one it waits for. Fails with a task and the one it waited for when that
+/// one has been deleted.
+pub fn chain(tasks: &BTreeMap<u64, Task>, id: u64) -> Result<Vec<&Task>, (u64, u64)> {
+    let mut first = id;
+    while let Some(after) = tasks.get(&first).and_then(|t| t.spec.after) {
+        if !tasks.contains_key(&after) {
+            return Err((first, after));
+        }
+        first = after;
+    }
+    let mut found = BTreeSet::from([first]);
+    Ok(tasks
+        .values()
+        .filter(|t| {
+            let tied = t.id == first || t.spec.after.is_some_and(|after| found.contains(&after));
+            if tied {
+                found.insert(t.id);
+            }
+            tied
+        })
+        .collect())
 }
 
 /// Whether tasks that waited before and still do have changed places. Tasks
@@ -127,6 +209,9 @@ pub struct View {
     /// The task this one was resubmitted from.
     #[serde(default)]
     pub resubmit_of: Option<u64>,
+    /// The task that must succeed before this one starts.
+    #[serde(default)]
+    pub after: Option<u64>,
     /// The variables given with `--env` or `--secret-env`, hidden values
     /// replaced.
     #[serde(default)]
@@ -181,6 +266,20 @@ impl Snapshot {
             .chain(&self.finished)
             .find(|v| v.id == id)
     }
+
+    /// How many waiting tasks will not run if the running ones are cut off.
+    pub fn lost_by_stopping(&self) -> usize {
+        let mut cut: BTreeSet<u64> = self.running.iter().map(|v| v.id).collect();
+        let mut lost = 0;
+        // Each comes after the one it waits for.
+        for view in &self.waiting {
+            if view.after.is_some_and(|id| cut.contains(&id)) {
+                cut.insert(view.id);
+                lost += 1;
+            }
+        }
+        lost
+    }
 }
 
 pub fn view(task: &Task, history: &History, log: String, now: u64) -> View {
@@ -199,6 +298,7 @@ pub fn view(task: &Task, history: &History, log: String, now: u64) -> View {
         rtq_command: task.spec.rtq_command.clone(),
         rtq_options: task.spec.rtq_options.clone(),
         resubmit_of: task.spec.resubmit_of,
+        after: task.spec.after,
         set_env: task.spec.set_env.clone(),
         prepended: task.spec.prepended.clone(),
         cwd: task.spec.cwd.clone(),
@@ -338,6 +438,86 @@ mod tests {
         ];
         // The middle of 30, 600, 900 is 600, so task 2 ties with task 1.
         assert_eq!(sorted(&tasks, &Config::default(), 0), [3, 1, 2, 4]);
+    }
+
+    fn map(tasks: impl IntoIterator<Item = Task>) -> BTreeMap<u64, Task> {
+        tasks.into_iter().map(|t| (t.id, t)).collect()
+    }
+
+    /// A task that waits for another.
+    fn then(id: u64, estimate: u64, after: u64) -> Task {
+        let mut t = task(id, Some(estimate), 0);
+        t.spec.after = Some(after);
+        t
+    }
+
+    #[test]
+    fn a_task_is_ordered_behind_the_one_it_waits_for() {
+        let tasks = [
+            task(1, Some(600), 0),
+            then(2, 1, 1),
+            then(3, 1, 2),
+            task(4, Some(900), 0),
+            then(5, 1, 9),
+        ];
+        // 9 is not waiting, so 5 is ordered by its estimate alone.
+        assert_eq!(sorted(&tasks, &Config::default(), 0), [5, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn whoever_waits_for_a_task_that_did_not_succeed_never_starts() {
+        let mut failed = task(1, None, 0);
+        failed.state = State::Failed;
+        let mut succeeded = task(2, None, 0);
+        succeeded.state = State::Succeeded;
+        let tasks = map([
+            failed,
+            succeeded,
+            then(3, 1, 1),
+            then(4, 1, 3),
+            then(5, 1, 2),
+            then(6, 1, 5),
+        ]);
+        let found = never_start(&tasks);
+        assert_eq!(
+            found,
+            [
+                (3, "not run: task 1, which it waited for, failed".into()),
+                (
+                    4,
+                    "not run: task 3, which it waited for, did not run".into()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn what_an_unfinished_task_waits_for_is_followed_to_the_start() {
+        let mut first = task(1, None, 0);
+        first.state = State::Succeeded;
+        let mut second = then(2, 1, 1);
+        second.state = State::Succeeded;
+        let mut aside = task(4, None, 0);
+        aside.state = State::Succeeded;
+        let tasks = map([first, second, then(3, 1, 2), aside]);
+        assert_eq!(waited_for(&tasks), BTreeSet::from([1, 2]));
+    }
+
+    #[test]
+    fn a_chain_is_found_from_any_of_its_tasks() {
+        let tasks = map([
+            task(1, None, 0),
+            task(2, None, 0),
+            then(3, 1, 1),
+            then(4, 1, 1),
+            then(5, 1, 3),
+            then(7, 1, 6),
+        ]);
+        for id in [1, 3, 4, 5] {
+            assert_eq!(ids(&chain(&tasks, id).unwrap()), [1, 3, 4, 5], "{id}");
+        }
+        assert_eq!(ids(&chain(&tasks, 2).unwrap()), [2]);
+        assert_eq!(chain(&tasks, 7).unwrap_err(), (7, 6));
     }
 
     #[test]
