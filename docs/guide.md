@@ -78,8 +78,7 @@ Everything after `--` is the program and its arguments. The `--` is required.
 | --- | --- |
 | `--name <title>` | A short title for the queue. Without it the command is shown |
 | `--estimate <time>` | Your guess of the run time: `45s`, `5m`, `1h30m`, or seconds |
-| `--estimator <program>` | A [program that says how long it will take](#asking-a-program-for-the-estimate), instead of `--estimate` |
-| `--estimator-arg <arg>` | An argument for that program; repeatable |
+| `--estimator-shell "<line>"` | A [command line that says how long it will take](#asking-a-program-for-the-estimate), instead of `--estimate` |
 | `--after <number>` | Start only once [that task has succeeded](#tasks-that-wait-for-another) |
 | `--needs cpu,gpu,disk` | What the task is heavy on. It is only shown, and does not change what runs |
 | `--priority <normal\|low>` | A `low` task [waits for the normal ones](#which-task-runs-next). Default: `normal` |
@@ -92,8 +91,8 @@ Everything after `--` is the program and its arguments. The `--` is required.
 | `--deny-file <path>` | Use this [refusal file](#refusing-commands) |
 | `--force` | Add the task even if the refusal file matches it |
 
-A task runs in that folder with the environment variables it was added from. The
-program is looked up in that `PATH`, so scripts such as `npm.cmd` are found.
+A task runs in that folder with the environment variables it was added from.
+[Naming a program](#naming-a-program) says how the program is found.
 
 Use `--shell` for things only a shell can do, such as `&&`, pipes or redirection:
 
@@ -107,6 +106,19 @@ To run PowerShell, name it:
 ```powershell
 rtq run -- powershell -NoProfile -File .\build.ps1
 ```
+
+### Naming a program
+
+A task and its [estimator](#asking-a-program-for-the-estimate) both run in the
+task's folder with the task's environment, and a shell line means the same in
+both. A program after `--` is found by the rules for a name and a path.
+
+| You write | What runs |
+| --- | --- |
+| A name, such as `python` | Looked up on the task's `PATH`, so scripts such as `npm.cmd` are found |
+| A full path | That program. On Windows the extension can be left out |
+| A relative path, such as `.\tools\build.cmd` | The same, from the task's folder (`--cwd`), not from where you are |
+| A line, with `--shell` or `--estimator-shell` | The line, as `cmd` (or `sh`) reads it |
 
 ### Environment variables
 
@@ -250,37 +262,28 @@ it waits for.
 ### Asking a program for the estimate
 
 A project may know better than history how long its build will take, for example
-from a Ninja dry run. Name a program that works it out:
+from a Ninja dry run. Give a command line that works it out:
 
 ```powershell
-rtq run --estimator .\tools\estimate.cmd -- cmake --build build
+rtq run --estimator-shell ".\tools\estimate.cmd" -- cmake --build build
 ```
 
-The estimator can be anything that can be run. Give each argument of its own
-with `--estimator-arg`; write `--estimator-arg=--fast` or `--estimator-arg
---fast`, whichever you like:
+The line runs through the shell, as one given to `--shell` does:
 
 ```powershell
-rtq run --estimator python --estimator-arg tools/estimate.py --estimator-arg=--fast -- cmake --build build
+rtq run --estimator-shell "python tools/estimate.py --fast" -- cmake --build build
 ```
 
-That asks `python tools/estimate.py --fast cmake --build build`.
-
-- A name without a folder, such as `python`, is looked up on the task's `PATH`.
-  A path is from where you are, not from `--cwd`, so a program in the current
-  folder is written `.\estimate.cmd` or `./estimate.sh`.
-- Arguments are passed on unchanged. A relative path in one is read from the
-  task's folder, where the estimator runs. They are shown and saved as typed, so
-  pass a secret with `--secret-env` instead.
+- It runs as written, in the task's folder with the task's environment. It is
+  shown and saved as typed, so pass a secret with `--secret-env` instead.
+- The task's program and arguments, or with `--shell` the whole line, are in the
+  variable `RTQ_TASK_COMMAND`, joined with spaces. In `cmd`,
+  `%RTQ_TASK_COMMAND%` is read as part of the line, so an `&` in it starts
+  another command; read the variable from a script instead.
 - It must print the number of seconds and nothing else, such as `90`. There is no
   unit. A fraction is rounded up, so `90.2` counts as 91.
-- After its own arguments it gets the task's program and arguments, or with
-  `--shell` the whole line as one. It runs in the task's folder with the task's
-  environment.
-- On Windows it is a program, or a `.cmd` or `.bat` file. Run a PowerShell
-  script with `--estimator powershell --estimator-arg=-File --estimator-arg
-  estimate.ps1`. On Linux, a script needs a first line such
-  as `#!/bin/sh` and the right to be run.
+- On Linux, a script named in the line needs a first line such as `#!/bin/sh`
+  and the right to be run.
 - `rtq` runs it once, as the task is added, and `submit` waits until it ends,
   however long that takes. `rtq` says that it is still waiting after 10
   seconds, after a minute and then every minute. The `--timeout` of `rtq run`
@@ -288,8 +291,8 @@ That asks `python tools/estimate.py --fast cmake --build build`.
 - When it prints nothing, it does not know, and history is used. When it fails
   or prints something else, `rtq` says so and the task is added all the same.
 
-`--estimator` cannot be given together with `--estimate`. No file in a project
-makes `rtq` run a program: only this option does.
+`--estimator-shell` cannot be given together with `--estimate`. No file in a
+project makes `rtq` run a line to ask: only this option does.
 
 ### Running a task again
 
@@ -321,8 +324,8 @@ Only what differs is shown, until you ask for all.
 and the rest are kept, as are the command and the folder. A new program after
 `--`, or `--shell`, replaces the old command. A history key that `rtq` made itself
 is made again, so it follows a new command or folder. `--estimate` and
-`--estimator` replace each other, and a kept estimator is asked again, with its
-`--estimator-arg`s. A new `--estimator` starts without the old arguments. If an option is wrong,
+`--estimator-shell` replace each other, and a kept estimator is asked again. If an
+option is wrong,
 such as a folder that does not exist, task 7 is left as it was.
 
 A task that [waits for another](#tasks-that-wait-for-another), or is waited for,
@@ -539,7 +542,7 @@ time it has waited.
 The expected time of a task is, in this order:
 
 1. your `--estimate`;
-2. else what your [`--estimator`](#asking-a-program-for-the-estimate) printed;
+2. else what your [`--estimator-shell`](#asking-a-program-for-the-estimate) printed;
 3. else what the task's scripts add up to, when every part of them is known;
 4. else the median of the last five successful runs with the same key;
 5. else unknown.

@@ -1,14 +1,16 @@
-//! Asking a program of the submitter's how long a task will take.
+//! Asking a command line of the submitter's how long a task will take.
 
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use rtq_sys::ProcessTree;
+
+use crate::launch;
 
 /// After how long to say that the answer is still waited for: 10 seconds, a
 /// minute, and then every minute. It is never ended for being slow.
@@ -17,27 +19,24 @@ pub fn warnings() -> impl Iterator<Item = Duration> {
     std::iter::once(Duration::from_secs(10)).chain(minutes)
 }
 
-/// Runs `file` in the task's folder and environment, with `args` and then the
-/// task's command as its arguments, and reads the number of seconds it prints. None when it prints
-/// nothing, which says that it does not know. `waiting` is called with each of
-/// the times in `warn_at` that passes before it ends.
+/// Runs `line` through the shell in the task's folder and environment, and
+/// reads the number of seconds it prints. It finds the task's command in
+/// `RTQ_TASK_COMMAND`: added to the line, the shell would read the command
+/// again, and run what follows an `&` in it. None when it prints nothing, which
+/// says that it does not know. `waiting` is called with each of the times in
+/// `warn_at` that passes before it ends.
 pub fn ask(
-    file: &Path,
-    args: &[String],
+    line: &str,
     command_line: &[String],
     cwd: &Path,
     env: &BTreeMap<String, String>,
     warn_at: impl IntoIterator<Item = Duration>,
     mut waiting: impl FnMut(Duration),
 ) -> Result<Option<u64>> {
-    let mut command = Command::new(file);
+    let line = [line.to_string()];
+    let mut command = launch::command(&line, true, cwd, Some(env))?;
     command
-        .args(args)
-        .args(command_line)
-        .current_dir(cwd)
-        .env_clear()
-        .envs(env)
-        .stdin(Stdio::null())
+        .env("RTQ_TASK_COMMAND", command_line.join(" "))
         .stdout(Stdio::piped());
     // A tree, so that what it started does not outlive it or keep the pipe open.
     let (mut child, tree) = ProcessTree::spawn(&mut command).context("cannot run it")?;
@@ -121,25 +120,17 @@ mod tests {
 
     #[test]
     fn a_slow_one_is_waited_for_and_warned_about() {
-        let (program, args) = if cfg!(windows) {
-            ("cmd", ["/c", "ping -n 4 127.0.0.1 >nul & echo 5"])
+        let line = if cfg!(windows) {
+            "ping -n 4 127.0.0.1 >nul & echo 5"
         } else {
-            ("sh", ["-c", "sleep 3; echo 5"])
+            "sleep 3; echo 5"
         };
-        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let env = std::env::vars().collect();
-        let program = which::which(program).unwrap();
         let warn_at = [1, 2, 600].map(Duration::from_secs);
         let mut warned = Vec::new();
-        let secs = ask(
-            &program,
-            &args,
-            &[],
-            &std::env::temp_dir(),
-            &env,
-            warn_at,
-            |passed| warned.push(passed.as_secs()),
-        )
+        let secs = ask(line, &[], &std::env::temp_dir(), &env, warn_at, |passed| {
+            warned.push(passed.as_secs())
+        })
         .unwrap();
         assert_eq!(secs, Some(5));
         assert_eq!(warned, [1, 2]);

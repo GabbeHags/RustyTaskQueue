@@ -58,8 +58,7 @@ Options for `submit` and `run`:
 | --- | --- |
 | `--name` | A short title for the queue |
 | `--estimate 5m` | Your guess of the run time |
-| `--estimator <program>` | A program that prints the run time in seconds, instead of `--estimate`; see [asking a program](docs/guide.md#asking-a-program-for-the-estimate) |
-| `--estimator-arg <arg>` | An argument for that program; repeatable |
+| `--estimator-shell "<line>"` | A command line that prints the run time in seconds, instead of `--estimate`; see [asking a program](docs/guide.md#asking-a-program-for-the-estimate) |
 | `--needs cpu,gpu,disk` | What the task is heavy on. Shown now; separate locks may use it later |
 | `--priority low` | Start it only when no normal task is waiting |
 | `--cwd <dir>` | Folder to run in |
@@ -135,7 +134,7 @@ A task added with `--priority low` starts only when no normal task is waiting,
 in either order. Waiting does not raise it, so it can wait for as long as normal
 tasks keep arriving.
 
-The expected time is `--estimate` if given, else what the `--estimator` program
+The expected time is `--estimate` if given, else what the `--estimator-shell` line
 printed, else what the task's [scripts add up to](docs/guide.md#time-estimates),
 else the median of the last five successful runs with the same key, else
 unknown. Unknown tasks rank in the middle.

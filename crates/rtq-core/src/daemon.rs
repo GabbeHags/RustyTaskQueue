@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Write;
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -18,9 +17,9 @@ use crate::estimate;
 use crate::events::{Event, Events, Kind, Next, Subscription};
 use crate::graph::{self, Graph};
 use crate::ipc::{self, Request, Response};
+use crate::launch;
 use crate::lookup::FileCopy;
 use crate::model::{OwnEstimates, Spec, State, Task, now_ms};
-use crate::platform;
 use crate::processes::{Tracker, Tree};
 use crate::sched::{self, Snapshot};
 use crate::script::{self, Script};
@@ -804,32 +803,15 @@ pub(crate) fn removed(id: u64, ended: &[u64]) -> String {
     message
 }
 
-fn start(spec: &Spec, log: &std::path::Path) -> Result<(std::process::Child, ProcessTree)> {
-    let mut command = build_command(spec)?;
-    command.current_dir(&spec.cwd);
-    if let Some(env) = &spec.env {
-        command.env_clear().envs(env);
-    }
+pub(crate) fn start(
+    spec: &Spec,
+    log: &std::path::Path,
+) -> Result<(std::process::Child, ProcessTree)> {
+    let cwd = std::path::Path::new(&spec.cwd);
+    let mut command = launch::command(&spec.command, spec.shell, cwd, spec.env.as_ref())?;
     let out = File::create(log).context("cannot create the log file")?;
-    command
-        .stdin(Stdio::null())
-        .stdout(out.try_clone()?)
-        .stderr(out);
+    command.stdout(out.try_clone()?).stderr(out);
     Ok(ProcessTree::spawn(&mut command)?)
-}
-
-fn build_command(spec: &Spec) -> Result<Command> {
-    let first = spec.command.first().context("the command is empty")?;
-    if spec.shell {
-        return Ok(platform::shell_command(&spec.command_line()));
-    }
-    // Look the program up in the submitter's PATH. This also finds `npm.cmd`
-    // and other scripts, which plain process creation on Windows does not.
-    let program = which::which_in(first, spec.search_path(), &spec.cwd)
-        .with_context(|| format!("cannot find the program '{first}'"))?;
-    let mut command = Command::new(program);
-    command.args(&spec.command[1..]);
-    Ok(command)
 }
 
 fn serve(daemon: Arc<Daemon>, listener: TcpListener, token: String) {

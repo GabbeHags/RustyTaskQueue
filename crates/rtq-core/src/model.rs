@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::deny::Refusal;
+use crate::launch;
 use crate::lookup::FileCopy;
-use crate::platform;
 
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
@@ -86,13 +86,9 @@ pub struct Spec {
     #[serde(default)]
     pub needs: Vec<Resource>,
     pub estimate_secs: Option<u64>,
-    /// The program asked how long the task will take: a full path, or a bare
-    /// name to look up on `PATH`.
+    /// The command line that is asked how long the task will take.
     #[serde(default)]
-    pub estimator: Option<String>,
-    /// Its own arguments, which come before the task's command.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub estimator_args: Vec<String>,
+    pub estimator_shell: Option<String>,
     /// What it answered. Only carried to the background process, which keeps it
     /// in `own_estimates`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -183,10 +179,7 @@ impl Spec {
 
     /// The submitter's `PATH`, where programs are looked up.
     pub fn search_path(&self) -> Option<&str> {
-        let env = self.env.as_ref()?;
-        env.iter()
-            .find(|(name, _)| platform::same_name(name, "PATH"))
-            .map(|(_, value)| value.as_str())
+        launch::search_path(self.env.as_ref()?)
     }
 
     pub fn title(&self) -> String {
@@ -201,7 +194,7 @@ impl Spec {
 pub struct OwnEstimates {
     /// From earlier runs with the same key. None when there were none.
     pub history_secs: Option<u64>,
-    /// What the program given with `--estimator` answered.
+    /// What the line given with `--estimator-shell` answered.
     #[serde(default)]
     pub estimator_secs: Option<u64>,
     /// What the scripts add up to, when every part of them was known.

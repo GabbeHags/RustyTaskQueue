@@ -105,7 +105,7 @@ pub fn estimate_lines(view: &View) -> Vec<String> {
     if view.state.is_finished()
         && let Some(secs) = own.estimator_secs
     {
-        lines.push(format!("--estimator:    {}", format_secs(secs)));
+        lines.push(format!("--estimator-shell: {}", format_secs(secs)));
     }
     let own = own.history_secs.map_or("unknown".into(), |secs| {
         format!("{} (history)", format_secs(secs))
