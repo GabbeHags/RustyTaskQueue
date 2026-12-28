@@ -411,3 +411,161 @@ mod tests {
         assert_eq!(diff.old.unwrap().note, "no copy");
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+    use proptest::sample::select;
+
+    use super::*;
+    use crate::model::{Priority, Resource, State};
+
+    const PIECES: &[&str] = &["a", "echo ", " ", "\t", "\n", "\r", "\r\n"];
+
+    fn text() -> impl Strategy<Value = String> {
+        crate::testing::text(PIECES)
+    }
+
+    /// Few names and values, so that one variable is often named in more than
+    /// one way, also in another case, and often has a hidden value.
+    fn name() -> impl Strategy<Value = String> {
+        select(vec!["A", "a", "PATH", "Path", "TOKEN", "api_key"]).prop_map(str::to_string)
+    }
+
+    fn value() -> impl Strategy<Value = String> {
+        prop_oneof![
+            Just(HIDDEN.to_string()),
+            select(vec!["", "1", "inherited"]).prop_map(str::to_string),
+            text(),
+        ]
+    }
+
+    fn spec() -> impl Strategy<Value = Spec> {
+        let command = (
+            proptest::collection::vec(text(), 0..4),
+            any::<bool>(),
+            text(),
+            proptest::option::of(text()),
+            proptest::option::of(text()),
+        );
+        let asked = (
+            proptest::collection::vec(
+                select(vec![Resource::Cpu, Resource::Gpu, Resource::Disk]),
+                0..4,
+            ),
+            proptest::option::of(any::<u64>()),
+            proptest::option::of(text()),
+            proptest::collection::vec(text(), 0..3),
+            select(vec![Priority::Normal, Priority::Low]),
+            proptest::option::of(any::<u64>()),
+        );
+        let environment = (
+            proptest::option::of(proptest::collection::btree_map(name(), value(), 0..6)),
+            proptest::collection::vec(name(), 0..6),
+            proptest::collection::btree_map(name(), value(), 0..6),
+            proptest::collection::vec((name(), text()), 0..4),
+            // What `resubmit` records when nothing changed: no name, or nothing
+            // at all when the old values were gone.
+            proptest::option::of(Just(Vec::new())),
+        );
+        (command, asked, environment).prop_map(|(command, asked, environment)| {
+            let (command, shell, cwd, name, branch) = command;
+            let (needs, estimate_secs, estimator, estimator_args, priority, after) = asked;
+            let (env, env_names, set_env, prepended, changed_secrets) = environment;
+            Spec {
+                command,
+                shell,
+                cwd,
+                name,
+                branch,
+                needs,
+                estimate_secs,
+                estimator,
+                estimator_args,
+                priority,
+                after,
+                env,
+                env_names,
+                set_env,
+                prepended,
+                changed_secrets,
+                ..Spec::default()
+            }
+        })
+    }
+
+    fn task() -> impl Strategy<Value = Task> {
+        let state = select(vec![
+            State::Queued,
+            State::Running,
+            State::Succeeded,
+            State::Failed,
+            State::Cancelled,
+            State::Interrupted,
+        ]);
+        (any::<u64>(), spec(), state, any::<Option<i32>>()).prop_map(
+            |(id, spec, state, exit_code)| {
+                let mut task = Task::new(id, spec);
+                task.state = state;
+                task.exit_code = exit_code;
+                task
+            },
+        )
+    }
+
+    /// A script and those it calls. Few paths, so that one is often called more
+    /// than once, with and without its text.
+    fn script() -> impl Strategy<Value = Script> {
+        let alone = (
+            select(vec!["a.sh", "b.cmd", "c.py"]),
+            proptest::option::of(text()),
+            proptest::option::of(text()),
+            any::<bool>(),
+        )
+            .prop_map(|(path, text, note, as_now)| Script {
+                path: path.to_string(),
+                text,
+                note,
+                as_now,
+                calls: Vec::new(),
+                line: None,
+                own_process: false,
+            })
+            .boxed();
+        alone.clone().prop_recursive(3, 12, 3, move |inner| {
+            (alone.clone(), proptest::collection::vec(inner, 0..4))
+                .prop_map(|(script, calls)| Script { calls, ..script })
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn a_task_compared_with_itself_shows_no_difference(
+            task in task(),
+            waited_secs in any::<u64>(),
+            run_secs in any::<Option<u64>>(),
+            script in proptest::option::of(script()),
+            same_after in any::<bool>(),
+        ) {
+            let compared = || Compared {
+                task: &task,
+                waited_secs,
+                run_secs,
+                script: script.clone(),
+            };
+            let comparison = compare(&compared(), &compared(), same_after);
+            let rows = comparison
+                .asked
+                .iter()
+                .chain(&comparison.variables)
+                .chain(&comparison.went);
+            for row in rows {
+                prop_assert!(!row.differs && row.old == row.new, "{row:?}");
+            }
+            for diff in &comparison.scripts {
+                prop_assert!(!diff.differs, "{diff:?}");
+                prop_assert!(diff.lines.iter().all(|(tag, _)| *tag == Tag::Same), "{diff:?}");
+            }
+        }
+    }
+}
