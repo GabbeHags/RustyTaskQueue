@@ -260,18 +260,24 @@ fn log(daemon: &Daemon, path: &str) -> ResponseBox {
     .boxed()
 }
 
-/// The queue as the page shows it. The version comes with every answer, so a
-/// page left open over an update shows the new one.
+/// The queue as the page shows it. The version and the refresh time come with
+/// every answer, so a page left open follows an update or a changed setting.
 fn queue(daemon: &Daemon) -> ResponseBox {
     #[derive(Serialize)]
     struct Page<T> {
         #[serde(flatten)]
         queue: T,
         version: &'static str,
+        refresh_secs: u64,
     }
     json(&Page {
         queue: daemon.snapshot(None, 30),
         version: rtq_core::VERSION,
+        refresh_secs: daemon
+            .store
+            .config()
+            .unwrap_or_default()
+            .page_refresh_secs(),
     })
 }
 

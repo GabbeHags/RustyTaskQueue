@@ -264,6 +264,7 @@ async function refresh() {
   try {
     const q = await (await fetch('/api/queue', { cache: 'no-store' })).json();
     $('version').textContent = q.version;
+    refreshEvery(q.refresh_secs);
     latest = { q, at: performance.now() };
     drawQueue();
     await fillFinished(q);
@@ -986,6 +987,21 @@ function showTab() {
 window.addEventListener('hashchange', showTab);
 showTab();
 
+// Everything is also read on a timer, in case an event was lost. The setting for
+// it comes with the queue; 0 turns it off.
+let refreshSecs = null;
+let refreshTimer;
+function refreshEvery(secs) {
+  // Started anew only on a change, or each read would put off the next.
+  if (secs === refreshSecs) return;
+  refreshSecs = secs;
+  clearInterval(refreshTimer);
+  if (secs === 0) return;
+  // A longer delay than a timer can hold would make it fire all the time.
+  refreshTimer = setInterval(() => { if (!document.hidden) refreshAll(); },
+    Math.min(secs * 1000, 2 ** 31 - 1));
+}
+
 // Reads everything. Events that come while it reads make it read once more,
 // however many they are.
 let reading = false;
@@ -1039,12 +1055,8 @@ refreshAll();
 setInterval(() => { if (!document.hidden && latest) drawQueue(); }, 1000);
 // The open task's log and processes grow without an event.
 setInterval(() => { if (!document.hidden && !restarting) refreshTask(); }, 2000);
-// In case an event was lost.
-setInterval(() => {
-  if (document.hidden) return;
-  listen();
-  refreshAll();
-}, 30000);
+// A stream the browser has given up on is opened again.
+setInterval(() => { if (!document.hidden) listen(); }, 30000);
 </script>
 </body>
 </html>

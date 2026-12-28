@@ -377,6 +377,11 @@ fn the_web_page_answers_local_names_only() {
     let good = get(address);
     assert!(good.starts_with("HTTP/1.1 200"), "{good}");
     assert!(good.contains("\"waiting\""));
+    // An open page learns a changed refresh time with the queue.
+    assert!(good.contains("\"refresh_secs\":30"), "{good}");
+    rtq.ok(&["config", "set", "web_refresh_secs", "5"]);
+    let changed = get(address);
+    assert!(changed.contains("\"refresh_secs\":5"), "{changed}");
     assert!(get("attacker.example").starts_with("HTTP/1.1 403"));
 }
 
