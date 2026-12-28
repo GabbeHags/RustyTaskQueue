@@ -79,6 +79,7 @@ Everything after `--` is the program and its arguments. The `--` is required.
 | `--name <title>` | A short title for the queue. Without it the command is shown |
 | `--estimate <time>` | Your guess of the run time: `45s`, `5m`, `1h30m`, or seconds |
 | `--needs cpu,gpu,disk` | What the task is heavy on. It is only shown, and does not change what runs |
+| `--priority <normal\|low>` | A `low` task [waits for the normal ones](#which-task-runs-next). Default: `normal` |
 | `--cwd <folder>` | The folder to run in. Default: the current one |
 | `--shell "<line>"` | Run a command line through the shell, instead of `--` and a program |
 | `--key <text>` | Tasks with the same key share their run time history |
@@ -406,6 +407,15 @@ The setting `order` decides which waiting task is next:
 For example, with `aging` at 1, a 10 minute task that has waited 8 minutes goes
 before a new 3 minute task.
 
+A task that can wait, such as a long loop that repeats a test, is added with
+`--priority low`. It starts only when no normal task is waiting, in either order.
+Waiting does not raise it, however long it has waited, so it can wait for as long
+as normal tasks keep arriving. Among themselves, low tasks are ordered by their
+expected time alone in the `shortest` order, without `aging`, and by arrival in
+`fifo`. A running low task is not stopped or paused when a normal one is added.
+`rtq resubmit <number> --priority normal` moves a low task up, at the cost of the
+time it has waited.
+
 ## Time estimates
 
 The expected time of a task is, in this order:
@@ -436,7 +446,7 @@ Change them on the web page (tab `Settings`) or with `rtq config set`.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `order` | `shortest` | `shortest` or `fifo`, see [above](#which-task-runs-next) |
-| `aging` | `1` | How much waiting counts in the `shortest` order. `0` turns it off. Not used with `fifo` |
+| `aging` | `1` | How much waiting counts in the `shortest` order. `0` turns it off. Not used with `fifo` or for low priority tasks |
 | `web_port` | `7878` | The port of the web page. If it is taken, or `0`, a free port is used. Applies after a restart |
 | `keep_logs_gb` | `0` | How many GB of finished tasks and logs to keep, such as `0.5`. `0` keeps all |
 | `keep_history` | `0` | How many kinds of task keep their run times. `0` keeps all |

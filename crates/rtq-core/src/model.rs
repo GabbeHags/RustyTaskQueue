@@ -63,6 +63,16 @@ pub fn is_secret_name(name: &str) -> bool {
         .any(|word| name.contains(word))
 }
 
+/// How urgent the submitter says a task is. In the order they are picked: every
+/// waiting task of one comes before any of the next.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Priority {
+    #[default]
+    Normal,
+    Low,
+}
+
 /// What the submitter asked for.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Spec {
@@ -75,6 +85,8 @@ pub struct Spec {
     #[serde(default)]
     pub needs: Vec<Resource>,
     pub estimate_secs: Option<u64>,
+    #[serde(default)]
+    pub priority: Priority,
     /// Tasks with the same key share their run time history.
     pub key: String,
     pub worktree: Option<String>,

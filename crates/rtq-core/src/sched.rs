@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{OwnEstimates, Resource, State, Task};
+use crate::model::{OwnEstimates, Priority, Resource, State, Task};
 use crate::store::{Config, History, Order};
 
 /// Assumed for a task of unknown length when no waiting task has an estimate.
@@ -29,7 +29,8 @@ pub fn expected(task: &Task, history: &History) -> (Option<u64>, Source) {
     }
 }
 
-/// The queued tasks in the order they will start.
+/// The queued tasks in the order they will start. A low priority task comes
+/// after every normal one, whatever the order and however long it has waited.
 pub fn order<'a>(
     queued: Vec<&'a Task>,
     history: &History,
@@ -38,21 +39,34 @@ pub fn order<'a>(
 ) -> Vec<&'a Task> {
     let mut queued = queued;
     match config.order {
-        Order::Fifo => queued.sort_by_key(|t| t.id),
+        Order::Fifo => queued.sort_by_key(|t| (t.spec.priority, t.id)),
         Order::Shortest => {
-            // A task of unknown length ranks in the middle of the known ones.
-            let mut known: Vec<u64> = queued
-                .iter()
-                .filter_map(|t| expected(t, history).0)
-                .collect();
-            known.sort_unstable();
-            let middle = known.get(known.len() / 2).copied().unwrap_or(UNKNOWN_SECS);
-            let score = |t: &Task| {
-                let length = expected(t, history).0.unwrap_or(middle) as f64;
-                let waited = now.saturating_sub(t.submitted_ms) as f64 / 1000.0;
-                length - config.aging * waited
+            // A task of unknown length ranks in the middle of the known ones of
+            // its priority, so that adding low tasks does not move normal ones.
+            let middle = |priority: Priority| {
+                let mut known: Vec<u64> = queued
+                    .iter()
+                    .filter(|t| t.spec.priority == priority)
+                    .filter_map(|t| expected(t, history).0)
+                    .collect();
+                known.sort_unstable();
+                known.get(known.len() / 2).copied().unwrap_or(UNKNOWN_SECS)
             };
-            queued.sort_by(|a, b| score(a).total_cmp(&score(b)).then(a.id.cmp(&b.id)));
+            let (normal, low) = (middle(Priority::Normal), middle(Priority::Low));
+            let score = |t: &Task| {
+                let waited = now.saturating_sub(t.submitted_ms) as f64 / 1000.0;
+                let (middle, aging) = match t.spec.priority {
+                    Priority::Normal => (normal, config.aging),
+                    // Its estimate alone places it among the other low tasks.
+                    Priority::Low => (low, 0.0),
+                };
+                expected(t, history).0.unwrap_or(middle) as f64 - aging * waited
+            };
+            queued.sort_by(|a, b| {
+                (a.spec.priority.cmp(&b.spec.priority))
+                    .then_with(|| score(a).total_cmp(&score(b)))
+                    .then(a.id.cmp(&b.id))
+            });
         }
     }
     queued
@@ -124,6 +138,8 @@ pub struct View {
     pub worktree: Option<String>,
     pub branch: Option<String>,
     pub needs: Vec<Resource>,
+    #[serde(default)]
+    pub priority: Priority,
     pub submitted_ms: u64,
     pub started_ms: Option<u64>,
     pub finished_ms: Option<u64>,
@@ -189,6 +205,7 @@ pub fn view(task: &Task, history: &History, log: String, now: u64) -> View {
         worktree: task.spec.worktree.clone(),
         branch: task.spec.branch.clone(),
         needs: task.spec.needs.clone(),
+        priority: task.spec.priority,
         submitted_ms: task.submitted_ms,
         started_ms: task.started_ms,
         finished_ms: task.finished_ms,
@@ -332,6 +349,43 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(sorted(&tasks, &no_aging, 900), [2, 1]);
+    }
+
+    fn low(mut task: Task) -> Task {
+        task.spec.priority = Priority::Low;
+        task
+    }
+
+    #[test]
+    fn low_tasks_wait_for_normal_ones_however_long_they_have_waited() {
+        let tasks = [
+            low(task(1, Some(600), 0)),
+            low(task(2, Some(30), 90_000)),
+            task(3, Some(900), 90_000),
+        ];
+        // Task 1 has waited a day, which counts for nothing: the low tasks go
+        // by their estimates.
+        assert_eq!(sorted(&tasks, &Config::default(), 90_000), [3, 2, 1]);
+        let fifo = Config {
+            order: Order::Fifo,
+            ..Config::default()
+        };
+        assert_eq!(sorted(&tasks, &fifo, 90_000), [3, 1, 2]);
+    }
+
+    #[test]
+    fn an_unknown_length_ranks_among_tasks_of_its_priority() {
+        let tasks = [
+            task(1, Some(100), 0),
+            task(2, None, 0),
+            low(task(3, Some(10), 0)),
+            low(task(4, None, 0)),
+            low(task(5, Some(20), 0)),
+            low(task(6, Some(30), 0)),
+        ];
+        // The low estimates do not move the middle of the normal ones, or task 2
+        // would be taken for 30 seconds and go first.
+        assert_eq!(sorted(&tasks, &Config::default(), 0), [1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
