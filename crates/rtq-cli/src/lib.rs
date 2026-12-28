@@ -70,6 +70,10 @@ struct TaskArgs {
     /// How long you think it will take, such as 45s, 5m or 1h30m
     #[arg(long, value_parser = parse_duration)]
     estimate: Option<u64>,
+    /// A program that prints how many seconds it will take; it gets the command
+    /// as its arguments
+    #[arg(long, value_name = "PATH", conflicts_with = "estimate")]
+    estimator: Option<PathBuf>,
     /// What the task is heavy on
     #[arg(long, value_delimiter = ',')]
     needs: Vec<Need>,
@@ -243,6 +247,7 @@ fn options(task: TaskArgs) -> SubmitOptions {
         name: task.name,
         needs: task.needs.into_iter().map(Resource::from).collect(),
         estimate_secs: task.estimate,
+        estimator: task.estimator,
         priority: task.priority.map(Priority::from),
         key: task.key,
         after: task.after,

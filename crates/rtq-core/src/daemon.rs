@@ -324,6 +324,7 @@ impl Daemon {
         }
         let mut task = Task::new(core.next_id, spec);
         task.own_estimates = Some(OwnEstimates {
+            estimator_secs: task.spec.estimator_secs.take(),
             history_secs: core.history.estimate(&task.spec.key),
         });
         self.store.save_task(&task)?;

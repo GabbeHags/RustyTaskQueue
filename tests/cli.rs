@@ -1830,3 +1830,103 @@ fn the_web_page_is_sent_events() {
     until(&mut page, r#""event":"added""#);
     until(&mut second, r#""event":"finished""#);
 }
+
+/// Writes a script that can be run as it is, and returns its path.
+fn script(rtq: &Rtq, name: &str, windows: &str, unix: &str) -> String {
+    if cfg!(windows) {
+        let path = rtq.home.join(format!("{name}.cmd"));
+        std::fs::write(&path, format!("@echo off\r\n{windows}\r\n")).unwrap();
+        return path.display().to_string();
+    }
+    let path = rtq.home.join(name);
+    // Written by another process: one that this one forks meanwhile would hold
+    // the file open, and then it cannot be run.
+    let status = Command::new("sh")
+        .args([
+            "-c",
+            "printf '#!/bin/sh\\n%s\\n' \"$1\" > \"$0\" && chmod +x \"$0\"",
+        ])
+        .arg(&path)
+        .arg(unix)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    path.display().to_string()
+}
+
+#[test]
+fn an_estimator_is_asked_when_the_task_is_added() {
+    let rtq = Rtq::new("estimator");
+    let status = |id: &str| -> serde_json::Value {
+        serde_json::from_str(&rtq.ok(&["status", id, "--json"])).unwrap()
+    };
+    // Answers only when it gets the command and the task's environment.
+    let estimator = script(
+        &rtq,
+        "estimate",
+        "if \"%~1 %MARK%\"==\"echo here\" echo 90.2",
+        "[ \"$1 $MARK\" = \"echo here\" ] && echo 90.2",
+    );
+    let add = |more: &[&str]| {
+        let mut args = vec!["submit", "--env", "MARK=here"];
+        args.extend(more);
+        args.extend(["--shell", "echo"]);
+        rtq.ok(&args)
+    };
+
+    // History would say a few seconds at most, and comes after the estimator.
+    let first = add(&[]);
+    rtq.ok(&["wait", &first]);
+    let second = add(&["--estimator", &estimator]);
+    rtq.ok(&["wait", &second]);
+    let view = status(&second);
+    assert_eq!(view["expected_secs"], 91);
+    assert_eq!(view["source"], "estimator");
+    assert_eq!(view["own_estimates"]["estimator_secs"], 91);
+    let said = rtq.ok(&["status", &second]);
+    assert!(said.contains("--estimator:    1m 31s"), "{said}");
+
+    // It is kept when the task is added again, until a time is given.
+    let again = rtq.ok(&["resubmit", &second, "--env", "MARK=here"]);
+    assert_eq!(status(&again)["expected_secs"], 91);
+    let timed = rtq.ok(&["resubmit", &again, "--estimate", "5m"]);
+    let view = status(&timed);
+    assert_eq!(view["expected_secs"], 300);
+    assert!(view["own_estimates"]["estimator_secs"].is_null());
+
+    let both = rtq.run(&[
+        "submit",
+        "--estimate",
+        "1m",
+        "--estimator",
+        &estimator,
+        "--shell",
+        "echo",
+    ]);
+    assert!(!both.status.success());
+}
+
+#[test]
+fn a_task_is_added_when_its_estimator_does_not_help() {
+    let rtq = Rtq::new("bad-estimator");
+    let silent = script(&rtq, "silent", "exit /b 0", "exit 0");
+    let failing = script(&rtq, "failing", "echo 90\r\nexit /b 1", "echo 90; exit 1");
+    let wordy = script(&rtq, "wordy", "echo 90s", "echo 90s");
+    let missing = rtq.home.join("missing").display().to_string();
+    for (estimator, warns) in [
+        (silent, false),
+        (failing, true),
+        (wordy, true),
+        (missing, true),
+    ] {
+        let out = rtq.run(&["submit", "--estimator", &estimator, "--shell", "echo"]);
+        assert!(out.status.success(), "{estimator}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(said.contains("no estimate from"), warns, "{said}");
+        let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let view: serde_json::Value =
+            serde_json::from_str(&rtq.ok(&["status", &id, "--json"])).unwrap();
+        assert!(view["own_estimates"]["estimator_secs"].is_null());
+        assert_ne!(view["source"], "estimator");
+    }
+}
