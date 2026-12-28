@@ -152,6 +152,14 @@ fn script(daemon: &Daemon, id: &str) -> ResponseBox {
     }
 }
 
+/// The env file of a task; `null` if it was given none.
+fn env_file(daemon: &Daemon, id: &str) -> ResponseBox {
+    match id.parse::<u64>() {
+        Ok(id) => json(&daemon.env_file(id)),
+        Err(_) => text(404, "not found"),
+    }
+}
+
 /// The output of a task, read from disk as it is sent. `12?from=300` leaves out
 /// the first 300 bytes, so a growing log need not be sent again.
 fn log(daemon: &Daemon, path: &str) -> ResponseBox {
@@ -215,6 +223,9 @@ fn answer(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> Respon
         (Method::Get, "/api/finished") => json(&daemon.snapshot(None, usize::MAX).finished),
         (Method::Get, url) if url.starts_with("/api/task/") => {
             task(daemon, &url["/api/task/".len()..])
+        }
+        (Method::Get, url) if url.starts_with("/api/env-file/") => {
+            env_file(daemon, &url["/api/env-file/".len()..])
         }
         (Method::Get, url) if url.starts_with("/api/script/") => {
             script(daemon, &url["/api/script/".len()..])

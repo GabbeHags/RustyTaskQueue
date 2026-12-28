@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 
 use crate::client;
 use crate::ipc::{self, Request, Response};
+use crate::lookup::FileCopy;
 use crate::model::{Spec, State, Task, now_ms};
 use crate::sched::{self, Snapshot};
 use crate::script::{self, Script};
@@ -137,10 +138,22 @@ impl Daemon {
         Some(self.core().tasks.get(&id)?.spec.environment())
     }
 
-    fn submit(&self, spec: Spec) -> Result<u64> {
+    /// The env file of a task, if it was given one.
+    pub fn env_file(&self, id: u64) -> Option<FileCopy> {
+        self.store.load_env_file(id)
+    }
+
+    fn submit(&self, mut spec: Spec) -> Result<u64> {
+        let env_file = spec.env_file.take();
         let mut core = self.core();
         let task = Task::new(core.next_id, spec);
         self.store.save_task(&task)?;
+        // Only for reading, so the task is added even if this fails.
+        if let Some(file) = env_file
+            && let Err(e) = self.store.save_env_file(task.id, &file)
+        {
+            eprintln!("rtq: cannot keep the env file of task {}: {e:#}", task.id);
+        }
         core.next_id += 1;
         let id = task.id;
         core.tasks.insert(id, task);

@@ -5,6 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::lookup::FileCopy;
+
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -92,6 +94,10 @@ pub struct Spec {
     /// The options given in that command, by name, with their values as typed.
     #[serde(default)]
     pub rtq_options: Option<Vec<(String, String)>>,
+    /// The env file as it may be shown. Only carried to the background process,
+    /// which keeps it apart, as only the view of one task needs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_file: Option<FileCopy>,
 }
 
 impl Spec {

@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use crate::deny;
 use crate::envfile;
 use crate::ipc::{self, Request, Response};
-use crate::lookup;
+use crate::lookup::{self, FileCopy};
 use crate::model::{HIDDEN, Resource, Spec, State, Task, is_secret_name, now_ms};
 use crate::project;
 use crate::sched::{self, Snapshot};
@@ -90,8 +90,13 @@ pub struct SubmitOptions {
 }
 
 /// The variables of a task: all of them, and those given with `--env`,
-/// `--secret-env` or an env file as they may be shown.
-type Env = (BTreeMap<String, String>, BTreeMap<String, String>);
+/// `--secret-env` or an env file as they may be shown. Then the env file, if one
+/// gave any of them.
+type Env = (
+    BTreeMap<String, String>,
+    BTreeMap<String, String>,
+    Option<FileCopy>,
+);
 
 fn current_env() -> BTreeMap<String, String> {
     std::env::vars_os()
@@ -101,8 +106,9 @@ fn current_env() -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Adds the variables of an env file, if one was chosen. Returns their names.
-fn add_file((env, set_env): &mut Env, file: Option<lookup::Found>) -> Result<Vec<String>> {
+/// Adds the variables of an env file, if one was chosen, and keeps a copy of it
+/// in place of any earlier one. Returns their names.
+fn add_file((env, set_env, copy): &mut Env, file: Option<lookup::Found>) -> Result<Vec<String>> {
     let Some(file) = file else {
         return Ok(Vec::new());
     };
@@ -111,6 +117,15 @@ fn add_file((env, set_env): &mut Env, file: Option<lookup::Found>) -> Result<Vec
     for (name, value) in &variables {
         add_variable(env, set_env, name, value, false);
     }
+    // Written again from what was read: comments can hold secrets.
+    let lines = variables.iter().map(|(name, value)| {
+        let value = if is_secret_name(name) { HIDDEN } else { value };
+        format!("{name}={value}\n")
+    });
+    *copy = Some(FileCopy {
+        path: file.path.display().to_string(),
+        text: lines.collect(),
+    });
     Ok(variables.iter().map(|(name, _)| name.to_string()).collect())
 }
 
@@ -162,7 +177,7 @@ fn inherit(given: SubmitOptions, old: &Spec) -> SubmitOptions {
 
 /// The environment to run a task again in, before the variables given with
 /// `--env` and `--secret-env` now.
-fn old_env(old: &Spec, given: &SubmitOptions) -> Result<Env> {
+fn old_env(old: &Spec, kept: Option<FileCopy>, given: &SubmitOptions) -> Result<Env> {
     // Only a file that is named now: one that would be found was either read for
     // the old task, or came after it.
     let file = match &given.env_file {
@@ -170,31 +185,24 @@ fn old_env(old: &Spec, given: &SubmitOptions) -> Result<Env> {
         None => None,
     };
     if let Some(env) = &old.env {
-        let mut env = (env.clone(), old.set_env.clone());
+        let mut env = (env.clone(), old.set_env.clone(), kept);
         add_file(&mut env, file)?;
         return Ok(env);
     }
     // The task has finished, so only what was given and may be shown is left.
     let mut set_env = old.set_env.clone();
     set_env.retain(|_, value| value != HIDDEN);
-    let mut env = (current_env(), set_env);
+    let mut env = (current_env(), set_env, kept);
     for (name, value) in &env.1 {
         set_variable(&mut env.0, name, value);
     }
     let in_file = add_file(&mut env, file)?;
-    let same = |new: &str, old: &str| {
-        if cfg!(windows) {
-            new.eq_ignore_ascii_case(old)
-        } else {
-            new == old
-        }
-    };
     let given_again = |name: &str| {
-        in_file.iter().any(|new| same(new, name))
+        in_file.iter().any(|new| same_name(new, name))
             || given.env.iter().chain(&given.secret_env).any(|assignment| {
                 assignment
                     .split_once('=')
-                    .is_some_and(|(new, _)| same(new, name))
+                    .is_some_and(|(new, _)| same_name(new, name))
             })
     };
     let missing: Vec<&str> = old
@@ -249,7 +257,7 @@ fn build_spec(
     let key = options
         .key
         .unwrap_or_else(|| project::history_key(&project, &cwd, &command.join(" ")));
-    let (mut env, mut set_env) = environment(&cwd)?;
+    let (mut env, mut set_env, mut env_file) = environment(&cwd)?;
     for (option, assignments) in [
         ("--env", &options.env),
         ("--secret-env", &options.secret_env),
@@ -262,6 +270,9 @@ fn build_spec(
                 .with_context(|| format!("{option} needs NAME=VALUE"))?;
             let secret = option == "--secret-env";
             add_variable(&mut env, &mut set_env, name, value, secret);
+            if secret && let Some(file) = &mut env_file {
+                hide_in_file(file, name);
+            }
         }
     }
     Ok(Spec {
@@ -279,6 +290,7 @@ fn build_spec(
         env_names: Vec::new(),
         rtq_command: options.rtq_command,
         rtq_options: options.rtq_options,
+        env_file,
     })
 }
 
@@ -296,12 +308,28 @@ fn add_variable(
     set_variable(set_env, name, if hidden { HIDDEN } else { value });
 }
 
-/// Sets a variable, replacing one of the same name. Windows does not tell
-/// upper and lower case apart in these names.
-fn set_variable(env: &mut BTreeMap<String, String>, name: &str, value: &str) {
+/// Hides the value of one variable in the copy of an env file.
+fn hide_in_file(file: &mut FileCopy, name: &str) {
+    let lines = file.text.lines().map(|line| match line.split_once('=') {
+        Some((old, _)) if same_name(old, name) => format!("{old}={HIDDEN}\n"),
+        _ => format!("{line}\n"),
+    });
+    file.text = lines.collect();
+}
+
+/// Whether two names are of the same variable. Windows does not tell upper and
+/// lower case apart in these.
+fn same_name(a: &str, b: &str) -> bool {
     if cfg!(windows) {
-        env.retain(|old, _| !old.eq_ignore_ascii_case(name));
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
     }
+}
+
+/// Sets a variable, replacing one of the same name.
+fn set_variable(env: &mut BTreeMap<String, String>, name: &str, value: &str) {
+    env.retain(|old, _| !same_name(old, name));
     env.insert(name.to_string(), value.to_string());
 }
 
@@ -311,7 +339,7 @@ pub fn submit(store: &Store, options: SubmitOptions) -> Result<u64> {
     let spec = build_spec(options, &config.deny_file, |cwd| {
         let setting = &config.env_file;
         let file = lookup::find(env_file.as_deref(), cwd, ENV_FILE, setting)?;
-        let mut env = (current_env(), BTreeMap::new());
+        let mut env = (current_env(), BTreeMap::new(), None);
         add_file(&mut env, file)?;
         Ok(env)
     })?;
@@ -333,7 +361,7 @@ pub fn resubmit(store: &Store, old: &Task, given: SubmitOptions) -> Result<(u64,
     // Read and checked before the cancel: that removes the old environment, and
     // a mistake in the options must leave the old task as it was.
     let options = inherit(given, &old.spec);
-    let env = old_env(&old.spec, &options)?;
+    let env = old_env(&old.spec, store.load_env_file(old.id), &options)?;
     let spec = build_spec(options, &store.config()?.deny_file, |_| Ok(env))?;
     let cancelled = match old.state.is_finished() {
         true => None,
@@ -478,8 +506,8 @@ pub fn position(snapshot: &Snapshot, id: u64) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BTreeMap, HIDDEN, Resource, Spec, SubmitOptions, inherit, old_env, project, set_variable,
-        stop_warning,
+        BTreeMap, FileCopy, HIDDEN, Resource, Spec, SubmitOptions, build_spec, inherit, old_env,
+        project, set_variable, stop_warning,
     };
 
     fn nothing_given() -> SubmitOptions {
@@ -545,16 +573,41 @@ mod tests {
             ]),
             ..Spec::default()
         };
-        let error = old_env(&old, &nothing_given()).unwrap_err().to_string();
+        let error = old_env(&old, None, &nothing_given())
+            .unwrap_err()
+            .to_string();
         assert!(error.ends_with(": RTQ_TEST_HUSH"), "{error}");
 
         let given = SubmitOptions {
             secret_env: vec!["RTQ_TEST_HUSH=b".into()],
             ..nothing_given()
         };
-        let (env, set_env) = old_env(&old, &given).unwrap();
+        let (env, set_env, _) = old_env(&old, None, &given).unwrap();
         assert_eq!(env["RTQ_TEST_PLAIN"], "a");
         assert!(!set_env.contains_key("RTQ_TEST_HUSH"));
+    }
+
+    #[test]
+    fn a_new_secret_is_hidden_in_the_kept_env_file_too() {
+        let old = Spec {
+            env: Some(BTreeMap::new()),
+            ..Spec::default()
+        };
+        let kept = FileCopy {
+            path: "x.env".into(),
+            text: "RTQ_TEST_A=shown\nRTQ_TEST_B=b\n".into(),
+        };
+        let given = SubmitOptions {
+            shell: Some("echo".into()),
+            secret_env: vec!["RTQ_TEST_A=other".into()],
+            ..nothing_given()
+        };
+        let env = old_env(&old, Some(kept), &given).unwrap();
+        let spec = build_spec(given, "", |_| Ok(env)).unwrap();
+        assert_eq!(
+            spec.env_file.unwrap().text,
+            "RTQ_TEST_A=****\nRTQ_TEST_B=b\n"
+        );
     }
 
     #[test]

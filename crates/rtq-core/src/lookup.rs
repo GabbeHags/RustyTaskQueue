@@ -5,11 +5,19 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 
 /// The file that was chosen, and what is in it.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Found {
     pub path: PathBuf,
+    pub text: String,
+}
+
+/// What is kept of such a file with a task, to be read in its view.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileCopy {
+    pub path: String,
     pub text: String,
 }
 
