@@ -25,6 +25,7 @@ use crate::sched::{self, Snapshot};
 use crate::script::{self, Script};
 use crate::store::{self, Config, DaemonInfo, History, Store, write_replace};
 use crate::touched::{self, Touched};
+use crate::usage::{self, Usage};
 use rtq_sys::{Change, ProcessTree};
 
 /// A finished task is not deleted sooner than this after it ended.
@@ -44,6 +45,7 @@ struct Running {
     tree: Arc<ProcessTree>,
     cancelled: bool,
     processes: Arc<Mutex<Tracker>>,
+    usage: Arc<Mutex<Usage>>,
 }
 
 /// Looks once at the processes of a task.
@@ -473,6 +475,23 @@ impl Daemon {
         }
     }
 
+    /// What a task used over time. `None` for a task that has not started or
+    /// ran before this was recorded.
+    pub fn usage(&self, id: u64) -> Option<Usage> {
+        let running = self.core().running.get(&id).map(|r| r.usage.clone());
+        match running {
+            Some(usage) => Some(usage.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+            None => self.store.load_usage(id),
+        }
+    }
+
+    fn keep_usage(&self, id: u64, usage: &Mutex<Usage>) {
+        let usage = usage.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = self.store.save_usage(id, &usage) {
+            eprintln!("rtq: cannot keep the resource use of task {id}: {e:#}");
+        }
+    }
+
     /// The scripts of a task as a graph, with how far it has got.
     pub fn graph(&self, id: u64) -> Option<Graph> {
         let task = self.core().tasks.get(&id)?.clone();
@@ -545,6 +564,7 @@ impl Daemon {
             for (id, running) in &core.running {
                 running.tree.kill();
                 self.keep_processes(*id, &running.processes, true);
+                self.keep_usage(*id, &running.usage);
             }
             let cut_off: Vec<u64> = core.running.keys().copied().chain(core.starting).collect();
             for id in &cut_off {
@@ -620,6 +640,7 @@ impl Daemon {
             }
         };
         let processes = Arc::new(Mutex::new(Tracker::new(&spec)));
+        let usage = Arc::new(Mutex::new(Usage::new()));
         {
             let mut core = self.core();
             // A cancel or shutdown may have arrived while the process started.
@@ -634,6 +655,7 @@ impl Daemon {
                     tree: tree.clone(),
                     cancelled,
                     processes: processes.clone(),
+                    usage: usage.clone(),
                 },
             );
         }
@@ -642,12 +664,20 @@ impl Daemon {
             let (tree, processes) = (tree.clone(), processes.clone());
             std::thread::spawn(move || watch(&tree, &processes))
         };
+        let (task_ended, ended) = std::sync::mpsc::channel();
+        let sampler = {
+            let (tree, usage) = (tree.clone(), usage.clone());
+            std::thread::spawn(move || usage::measure(&tree, &usage, &ended))
+        };
         let status = child.wait();
+        drop(task_ended);
         tree.wake();
         let _ = watcher.join();
-        // Once more, for what the task leaves behind. It is saved before the
-        // task stops being running, so the page never finds neither.
+        let _ = sampler.join();
+        // Once more, for what the task leaves behind.
         look(&tree, &processes);
+        // What was recorded is saved before the task stops being running, so
+        // the page never finds neither.
         let (cancelled, stopping) = {
             let core = self.core();
             let cancelled = core.running.get(&id).is_some_and(|r| r.cancelled);
@@ -656,6 +686,7 @@ impl Daemon {
         // When stopping, `stop_tasks` has kept them.
         if !stopping {
             self.keep_processes(id, &processes, cancelled);
+            self.keep_usage(id, &usage);
         }
         let running = self.core().running.remove(&id);
         let cancelled = running.is_some_and(|r| r.cancelled);

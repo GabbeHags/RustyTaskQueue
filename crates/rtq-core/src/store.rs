@@ -14,6 +14,7 @@ use crate::model::Task;
 use crate::processes::Tree;
 use crate::sched;
 use crate::script::Script;
+use crate::usage::Usage;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -315,6 +316,20 @@ impl Store {
 
     pub fn load_processes(&self, id: u64) -> Option<Tree> {
         let bytes = fs::read(self.processes_path(id)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn usage_path(&self, id: u64) -> PathBuf {
+        self.task_dir(id).join("usage.json")
+    }
+
+    /// Keeps what a task used, in its folder like the script.
+    pub fn save_usage(&self, id: u64, usage: &Usage) -> Result<()> {
+        write_replace(&self.usage_path(id), &serde_json::to_vec(usage)?)
+    }
+
+    pub fn load_usage(&self, id: u64) -> Option<Usage> {
+        let bytes = fs::read(self.usage_path(id)).ok()?;
         serde_json::from_slice(&bytes).ok()
     }
 

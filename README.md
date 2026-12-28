@@ -81,7 +81,8 @@ temporary script's file name for another task. The web page shows that script an
 the scripts it calls, with a graph of how far the task has got through them, and
 copies of them are kept with the task. It also shows
 [the tree of processes](docs/guide.md#the-processes-of-a-task) that the task
-started.
+started, and graphs of
+[the CPU, memory, GPU and VRAM it used](docs/guide.md#what-a-task-used).
 
 A command that matches a pattern in a `.rtq-deny` file, in the task's folder or
 above, is refused; see [refusing commands](docs/guide.md#refusing-commands).

@@ -655,6 +655,64 @@ fn the_processes_of_a_task_are_kept_as_a_tree() {
 }
 
 #[test]
+fn what_a_task_used_is_measured_and_kept() {
+    let rtq = Rtq::new("usage");
+    // A shell that only counts, so that it keeps one processor busy.
+    let busy = if cfg!(windows) {
+        "for /l %i in (1,0,2) do @rem"
+    } else {
+        "while :; do :; done"
+    };
+    let id = rtq.ok(&["submit", "--shell", busy]);
+    let url = rtq.ok(&["web", "--print"]);
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let usage = || -> serde_json::Value {
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "GET /api/usage/{id} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+
+    // It grows while the task runs.
+    let started = Instant::now();
+    while usage()["times"].as_array().is_none_or(|t| t.len() < 2) {
+        assert!(started.elapsed() < Duration::from_secs(30), "{}", usage());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    rtq.ok(&["cancel", &id]);
+    rtq.until(&id, "cancelled");
+
+    let kept = usage();
+    let points = kept["times"].as_array().unwrap().len();
+    for measure in ["cpu", "memory"] {
+        assert_eq!(
+            kept[measure]["points"].as_array().unwrap().len(),
+            points,
+            "{kept}"
+        );
+        assert!(kept[measure]["average"].as_f64().unwrap() > 0.0, "{kept}");
+        assert!(
+            kept[measure]["max"].as_f64() >= kept[measure]["average"].as_f64(),
+            "{kept}"
+        );
+    }
+    // Loosely, as the machine may be busy with other things.
+    assert!(kept["cpu"]["max"].as_f64().unwrap() > 0.2, "{kept}");
+    assert!(
+        rtq.home
+            .join("tasks")
+            .join(&id)
+            .join("usage.json")
+            .is_file()
+    );
+}
+
+#[test]
 fn the_view_of_one_task_lists_the_variables_it_touched() {
     let rtq = Rtq::new("touched");
     // A script that names one variable and gives the shell inside it another.

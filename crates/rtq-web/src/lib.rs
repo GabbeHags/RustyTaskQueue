@@ -240,6 +240,14 @@ fn processes(daemon: &Daemon, id: &str) -> ResponseBox {
     }
 }
 
+/// What a task used over time; `null` if it was not recorded.
+fn usage(daemon: &Daemon, id: &str) -> ResponseBox {
+    match id.parse::<u64>() {
+        Ok(id) => json(&daemon.usage(id)),
+        Err(_) => text(404, "not found"),
+    }
+}
+
 /// The output of a task, read from disk as it is sent. `12?from=300` leaves out
 /// the first 300 bytes, so a growing log need not be sent again.
 fn log(daemon: &Daemon, path: &str) -> ResponseBox {
@@ -330,6 +338,9 @@ fn answer(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> Respon
         }
         (Method::Get, url) if url.starts_with("/api/processes/") => {
             processes(daemon, &url["/api/processes/".len()..])
+        }
+        (Method::Get, url) if url.starts_with("/api/usage/") => {
+            usage(daemon, &url["/api/usage/".len()..])
         }
         (Method::Get, url) if url.starts_with("/log/") => log(daemon, &url["/log/".len()..]),
         (Method::Get, "/api/instance") => json(&serde_json::json!({ "pid": std::process::id() })),

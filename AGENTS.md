@@ -66,6 +66,7 @@ run the real program are in `tests/cli.rs`.
 | `wrappers.rs` | What `start`, `nohup` and the like run, and where an `if` ends |
 | `processes.rs` | The tree of processes a task has started |
 | `touched.rs` | Which variables of a task it seems to use, and why |
+| `usage.rs` | What a task used of the CPU, memory and GPUs over time |
 | `graph.rs` | How far a task has got through its scripts. No side effects |
 | `compare.rs` | What differs between a resubmitted task and the old one. No side effects |
 | `estimate.rs` | What scripts are expected to take, and what a run teaches. No side effects |
