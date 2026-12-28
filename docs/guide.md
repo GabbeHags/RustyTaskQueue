@@ -845,7 +845,7 @@ and are kept with it. Point at a graph to read one moment.
 
 | Graph | What it shows |
 | --- | --- |
-| CPU | Processors in use, out of those the computer has |
+| CPU | How much of all the computer's processors together was in use, in percent. Cores in use, if their number could not be read |
 | Memory | RAM that the processes have to themselves. Memory they share is left out |
 | GPU | How busy the busiest engine of the GPU was (3D, compute, video and so on), as Task Manager shows for a process |
 | VRAM | The GPU's own memory. RAM that the GPU shares is left out |
