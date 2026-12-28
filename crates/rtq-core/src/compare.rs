@@ -1,0 +1,407 @@
+//! What differs between a resubmitted task and the one it came from, for the
+//! diff view of the web page. No side effects.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Serialize;
+use similar::{ChangeTag, TextDiff};
+
+use crate::model::{HIDDEN, Spec, Task, format_secs};
+use crate::script::Script;
+
+/// One thing that both tasks have, or one of them.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Row {
+    pub name: String,
+    /// `None` when that task has no such thing.
+    pub old: Option<String>,
+    pub new: Option<String>,
+    pub differs: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Side {
+    pub path: String,
+    /// Which text of the script this is, or why there is none.
+    pub note: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tag {
+    Same,
+    Old,
+    New,
+}
+
+/// One script of either task, line by line.
+#[derive(Debug, Serialize)]
+pub struct ScriptDiff {
+    pub old: Option<Side>,
+    pub new: Option<Side>,
+    /// False when a task runs this script and there is no text of it, so that
+    /// nothing is said about its lines.
+    pub comparable: bool,
+    pub differs: bool,
+    pub lines: Vec<(Tag, String)>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Comparison {
+    /// What was asked for.
+    pub asked: Vec<Row>,
+    pub variables: Vec<Row>,
+    /// How it went.
+    pub went: Vec<Row>,
+    pub scripts: Vec<ScriptDiff>,
+    /// What could not be compared.
+    pub notes: Vec<String>,
+}
+
+/// A task with what is needed of it besides itself.
+pub struct Compared<'a> {
+    pub task: &'a Task,
+    pub waited_secs: u64,
+    pub run_secs: Option<u64>,
+    pub script: Option<Script>,
+}
+
+fn row(name: impl Into<String>, old: Option<String>, new: Option<String>) -> Row {
+    let differs = old != new;
+    Row {
+        name: name.into(),
+        old,
+        new,
+        differs,
+    }
+}
+
+fn command(spec: &Spec) -> String {
+    match spec.shell {
+        true => format!("--shell {}", spec.command_line()),
+        false => spec.command_line(),
+    }
+}
+
+fn asked(old: &Spec, new: &Spec, same_after: bool) -> Vec<Row> {
+    let both = |name, of: &dyn Fn(&Spec) -> Option<String>| row(name, of(old), of(new));
+    let mut rows = vec![
+        both("Command", &|s| Some(command(s))),
+        both("Folder", &|s| Some(s.cwd.clone())),
+        both("Branch", &|s| s.branch.clone()),
+        both("Title", &|s| Some(s.title())),
+        both("Needs", &|s| {
+            let needs: Vec<String> = s
+                .needs
+                .iter()
+                .map(|n| format!("{n:?}").to_lowercase())
+                .collect();
+            (!needs.is_empty()).then(|| needs.join(", "))
+        }),
+        both("--estimate", &|s| s.estimate_secs.map(format_secs)),
+        both("--estimator", &|s| s.estimator.clone()),
+        both("Priority", &|s| {
+            Some(format!("{:?}", s.priority).to_lowercase())
+        }),
+        both("Waits for", &|s| s.after.map(|id| format!("task #{id}"))),
+    ];
+    // Arguments that join to the same line can still be split differently.
+    if old.command != new.command && !rows[0].differs {
+        let apart = |s: &Spec| Some(s.command.join("\n"));
+        rows[0] = row("Command, one argument a line", apart(old), apart(new));
+    }
+    // A chain is added again as a whole, so the numbers change but not the tie.
+    if same_after && let Some(after) = rows.last_mut() {
+        after.differs = false;
+    }
+    rows.retain(|r| r.old.is_some() || r.new.is_some());
+    rows
+}
+
+/// Windows does not tell upper and lower case apart in variable names.
+fn key(name: &str) -> String {
+    match cfg!(windows) {
+        true => name.to_uppercase(),
+        false => name.to_string(),
+    }
+}
+
+/// Each variable of a task by `key`, with its name and what may be shown of it.
+/// An inherited value is never shown, only that the task had the variable.
+fn variables_of(spec: &Spec) -> BTreeMap<String, (String, String)> {
+    let mut all: BTreeMap<String, (String, String)> = spec
+        .environment()
+        .into_iter()
+        .map(|(name, _)| (key(&name), (name, "inherited".to_string())))
+        .collect();
+    let mut given: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+    // The last folder added is in front, so it is listed first.
+    for (name, folder) in spec.prepended.iter().rev() {
+        given
+            .entry(key(name))
+            .or_insert_with(|| (name.clone(), Vec::new()))
+            .1
+            .push(format!("prepend {folder}"));
+    }
+    for (name, value) in &spec.set_env {
+        given.insert(key(name), (name.clone(), vec![value.clone()]));
+    }
+    for (key, (name, lines)) in given {
+        all.insert(key, (name, lines.join("\n")));
+    }
+    all
+}
+
+fn variables(old: &Spec, new: &Spec, notes: &mut Vec<String>) -> Vec<Row> {
+    let (before, after) = (variables_of(old), variables_of(new));
+    let changed: Option<BTreeSet<String>> = new
+        .changed_secrets
+        .as_ref()
+        .map(|names| names.iter().map(|n| key(n)).collect());
+    let mut unknown = Vec::new();
+    let mut inherited = false;
+    let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    let rows = names
+        .into_iter()
+        .map(|k| {
+            let name = &after.get(k).or_else(|| before.get(k)).map(|v| &v.0);
+            let name = name.cloned().unwrap_or_default();
+            let value = |of: &BTreeMap<String, (String, String)>| of.get(k).map(|v| v.1.clone());
+            let mut row = row(name, value(&before), value(&after));
+            let both = |wanted: &str| {
+                [&row.old, &row.new]
+                    .iter()
+                    .all(|v| v.as_deref() == Some(wanted))
+            };
+            inherited |= both("inherited");
+            if both(HIDDEN) {
+                match &changed {
+                    None => unknown.push(row.name.clone()),
+                    Some(changed) if changed.contains(k) => {
+                        row.new = Some(format!("{HIDDEN} (changed)"));
+                        row.differs = true;
+                    }
+                    Some(_) => {}
+                }
+            }
+            row
+        })
+        .collect();
+    if inherited {
+        notes.push(
+            "Inherited values are not compared: only the names of the old task's are kept.".into(),
+        );
+    }
+    if !unknown.is_empty() {
+        notes.push(format!(
+            "It is not known whether these hidden values changed: {}.",
+            unknown.join(", ")
+        ));
+    }
+    rows
+}
+
+fn went(old: &Compared, new: &Compared) -> Vec<Row> {
+    let both = |name, of: &dyn Fn(&Compared) -> Option<String>| row(name, of(old), of(new));
+    let mut rows = vec![
+        both("State", &|c| Some(c.task.state.label().to_string())),
+        both("Exit code", &|c| c.task.exit_code.map(|x| x.to_string())),
+        both("Waited", &|c| Some(format_secs(c.waited_secs))),
+        both("Ran", &|c| c.run_secs.map(format_secs)),
+    ];
+    rows.retain(|r| r.old.is_some() || r.new.is_some());
+    rows
+}
+
+fn side(script: &Script) -> Side {
+    let note = match &script.note {
+        Some(note) => note.clone(),
+        None if script.as_now => "The file as it is now, as the task has not started.".into(),
+        None => "The copy from when the task started.".into(),
+    };
+    Side {
+        path: script.path.clone(),
+        note,
+    }
+}
+
+fn script_diff(old: Option<&Script>, new: Option<&Script>) -> ScriptDiff {
+    let comparable = [old, new].iter().flatten().all(|s| s.text.is_some());
+    // Or a file that only changed its line endings would differ on every line.
+    let text = |s: Option<&Script>| {
+        s.and_then(|s| s.text.as_deref())
+            .unwrap_or_default()
+            .replace("\r\n", "\n")
+    };
+    let (before, after) = (text(old), text(new));
+    let lines: Vec<(Tag, String)> = match comparable {
+        true => TextDiff::from_lines(&before, &after)
+            .iter_all_changes()
+            .map(|change| {
+                let tag = match change.tag() {
+                    ChangeTag::Equal => Tag::Same,
+                    ChangeTag::Delete => Tag::Old,
+                    ChangeTag::Insert => Tag::New,
+                };
+                (tag, change.value().trim_end_matches('\n').to_string())
+            })
+            .collect(),
+        false => Vec::new(),
+    };
+    ScriptDiff {
+        old: old.map(side),
+        new: new.map(side),
+        comparable,
+        differs: old.is_none() || new.is_none() || lines.iter().any(|(tag, _)| *tag != Tag::Same),
+        lines,
+    }
+}
+
+/// The scripts that a script calls, and theirs, once for each file.
+fn called<'a>(script: &'a Script, into: &mut BTreeMap<&'a str, &'a Script>) {
+    for call in &script.calls {
+        // A copy with the text wins over a later mention without it.
+        let kept = into.entry(&call.path).or_insert(call);
+        if kept.text.is_none() {
+            *kept = call;
+        }
+        called(call, into);
+    }
+}
+
+/// The two scripts the commands name, then those they call, matched by path.
+fn scripts(old: Option<&Script>, new: Option<&Script>) -> Vec<ScriptDiff> {
+    if old.is_none() && new.is_none() {
+        return Vec::new();
+    }
+    let mut diffs = vec![script_diff(old, new)];
+    let (mut before, mut after) = (BTreeMap::new(), BTreeMap::new());
+    if let Some(script) = old {
+        called(script, &mut before);
+    }
+    if let Some(script) = new {
+        called(script, &mut after);
+    }
+    // A script that could not be read names none, so those of the other task
+    // would all look added or removed.
+    if [old, new].iter().flatten().any(|s| s.text.is_none()) {
+        return diffs;
+    }
+    let paths: BTreeSet<&str> = before.keys().chain(after.keys()).copied().collect();
+    diffs.extend(
+        paths
+            .into_iter()
+            .map(|path| script_diff(before.get(path).copied(), after.get(path).copied())),
+    );
+    diffs
+}
+
+/// `same_after` says that the new task waits for what was added again from the
+/// task that the old one waited for.
+pub fn compare(old: &Compared, new: &Compared, same_after: bool) -> Comparison {
+    let mut notes = Vec::new();
+    let variables = variables(&old.task.spec, &new.task.spec, &mut notes);
+    Comparison {
+        asked: asked(&old.task.spec, &new.task.spec, same_after),
+        variables,
+        went: went(old, new),
+        scripts: scripts(old.script.as_ref(), new.script.as_ref()),
+        notes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn script(text: Option<&str>) -> Script {
+        Script {
+            path: "a.sh".into(),
+            text: text.map(str::to_string),
+            note: text.is_none().then(|| "no copy".into()),
+            as_now: false,
+            calls: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn variables_show_what_was_added_removed_and_changed() {
+        let old = Spec {
+            env_names: ["A", "GONE", "KEPT", "SAME_TOKEN", "NEW_TOKEN"]
+                .map(String::from)
+                .to_vec(),
+            set_env: map(&[("A", "1"), ("SAME_TOKEN", HIDDEN), ("NEW_TOKEN", HIDDEN)]),
+            ..Spec::default()
+        };
+        let mut new = Spec {
+            env_names: ["A", "ADDED", "KEPT", "SAME_TOKEN", "NEW_TOKEN"]
+                .map(String::from)
+                .to_vec(),
+            set_env: map(&[("A", "2"), ("SAME_TOKEN", HIDDEN), ("NEW_TOKEN", HIDDEN)]),
+            changed_secrets: Some(vec!["NEW_TOKEN".into()]),
+            ..Spec::default()
+        };
+        let differing = |new: &Spec, notes: &mut Vec<String>| {
+            variables(&old, new, notes)
+                .into_iter()
+                .filter(|r| r.differs)
+                .map(|r| (r.name, r.old, r.new))
+                .collect::<Vec<_>>()
+        };
+        let some = |text: &str| Some(text.to_string());
+        let mut notes = Vec::new();
+        assert_eq!(
+            differing(&new, &mut notes),
+            [
+                ("A".to_string(), some("1"), some("2")),
+                ("ADDED".to_string(), None, some("inherited")),
+                ("GONE".to_string(), some("inherited"), None),
+                (
+                    "NEW_TOKEN".to_string(),
+                    some(HIDDEN),
+                    some("**** (changed)")
+                ),
+            ]
+        );
+        assert_eq!(notes.len(), 1, "{notes:?}");
+
+        // Nothing is claimed when the old values were gone.
+        new.changed_secrets = None;
+        notes.clear();
+        assert_eq!(differing(&new, &mut notes).len(), 3);
+        assert!(
+            notes[1].ends_with("changed: NEW_TOKEN, SAME_TOKEN."),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn scripts_are_compared_line_by_line_when_both_have_a_text() {
+        let old = script(Some("one\r\ntwo\r\n"));
+        let new = script(Some("one\nthree\n"));
+        let diff = script_diff(Some(&old), Some(&new));
+        let line = |tag, text: &str| (tag, text.to_string());
+        assert_eq!(
+            diff.lines,
+            [
+                line(Tag::Same, "one"),
+                line(Tag::Old, "two"),
+                line(Tag::New, "three")
+            ]
+        );
+        assert!(diff.comparable && diff.differs);
+        assert!(!script_diff(Some(&old), Some(&old)).differs);
+
+        let diff = script_diff(Some(&script(None)), Some(&new));
+        assert!(!diff.comparable);
+        assert!(diff.lines.is_empty());
+        assert_eq!(diff.old.unwrap().note, "no copy");
+    }
+}

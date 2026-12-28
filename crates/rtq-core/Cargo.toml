@@ -15,6 +15,7 @@ regex-lite = "0.1.9"
 rtq-sys.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+similar = "3.3.0"
 toml = "1.2.3"
 which = "8.0.7"
 

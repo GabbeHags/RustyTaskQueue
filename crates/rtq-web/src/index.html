@@ -77,6 +77,14 @@
   nav { display: flex; gap: 1.2rem; border-bottom: 1px solid var(--line); margin-top: 1rem; }
   nav a { color: var(--muted); text-decoration: none; padding: .35rem 0; border-bottom: 2px solid transparent; }
   nav a[aria-current] { color: inherit; border-bottom-color: currentColor; font-weight: 600; }
+  #page-diff table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+  #page-diff th, #page-diff td { border-bottom: 1px solid var(--line); padding: .3rem .6rem .3rem 0; text-align: left; vertical-align: top; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #page-diff th:first-child { width: 12rem; max-width: 30%; }
+  #page-diff td.old, #page-diff pre .old { background: light-dark(#c6282818, #ff7b7222); }
+  #page-diff td.new, #page-diff pre .new { background: light-dark(#1a7f3718, #4ac26b22); }
+  #page-diff pre div { min-height: 1.45em; }
+  #page-diff pre .gap { color: var(--muted); }
+  #diff-all { font: inherit; padding: .15rem .6rem; }
   .setting { border-bottom: 1px solid var(--line); padding: .7rem 0; }
   .setting label { font-weight: 600; font-family: ui-monospace, monospace; }
   .setting p { margin: .2rem 0 .4rem; }
@@ -140,6 +148,12 @@
 <h2>Log</h2>
 <p><a id="task-log-link" target="_blank">Open the log on its own</a> <span class="meta" id="task-log-note"></span></p>
 <pre id="task-log"></pre>
+</main>
+<main id="page-diff" hidden>
+<p><a id="diff-back">← Back to the task</a></p>
+<div id="diff-head"></div>
+<button id="diff-all" type="button" hidden></button>
+<div id="diff-body"></div>
 </main>
 <main id="page-settings" hidden><div id="setting-list"></div></main>
 <script>
@@ -991,7 +1005,14 @@ async function refreshResubmits() {
       // A removed task has no view to open. Numbers are not used again.
       const line = el('div', '', 'Resubmit of ');
       line.dataset.key = 'of';
-      line.append(links.of_kept ? task(links.of) : '#' + links.of);
+      if (links.of_kept) {
+        const diff = el('a', '', 'show what differs');
+        diff.href = '#diff/' + view.id;
+        diff.dataset.key = 'diff';
+        line.append(task(links.of), ' · ', diff);
+      } else {
+        line.append('#' + links.of + ', which has been removed');
+      }
       parts.push(line);
     }
     if (links.later.length) {
@@ -1004,6 +1025,132 @@ async function refreshResubmits() {
     $('task-resubmit').hidden = parts.length === 0;
   } catch {
     // The status line already says that rtq does not answer.
+  }
+}
+
+// The diff view: a resubmitted task beside the one it came from.
+let openDiff = null;
+
+// Unchanged lines of a script this close to a change are shown with it.
+const AROUND = 3;
+
+function diffTable(view, title, rows) {
+  const shown = view.all ? rows : rows.filter(r => r.differs);
+  if (!shown.length) return [];
+  const table = el('table');
+  table.dataset.key = title;
+  const head = el('tr');
+  head.append(el('th'), el('th', '', '#' + view.of), el('th', '', '#' + view.id));
+  table.append(head, ...shown.map(r => {
+    const line = el('tr');
+    line.dataset.key = r.name;
+    const value = (text, side) => el('td', r.differs && text !== null ? side : '', text ?? '—');
+    line.append(el('th', '', r.name), value(r.old, 'old'), value(r.new, 'new'));
+    return line;
+  }));
+  const heading = el('h2', '', title);
+  heading.dataset.key = 'h ' + title;
+  return [heading, table];
+}
+
+// The changed lines of a script with those around them, or all of its lines.
+function scriptLines(view, lines) {
+  const near = lines.map(() => view.all);
+  lines.forEach(([tag], i) => {
+    if (tag === 'same') return;
+    for (let j = Math.max(0, i - AROUND); j <= Math.min(lines.length - 1, i + AROUND); j++) near[j] = true;
+  });
+  const out = el('pre');
+  let gap = false;
+  lines.forEach(([tag, text], i) => {
+    if (near[i]) {
+      // The sign says it too, so that it does not depend on color alone.
+      out.append(el('div', tag, { old: '- ', new: '+ ', same: '  ' }[tag] + text));
+    } else if (!gap) {
+      out.append(el('div', 'gap', '  …'));
+    }
+    gap = !near[i];
+  });
+  return out;
+}
+
+function scriptDiffs(view, scripts) {
+  return scripts.filter(s => view.all || s.differs || !s.comparable).flatMap((s, i) => {
+    const path = (s.new ?? s.old).path;
+    const box = el('div');
+    box.dataset.key = path;
+    box.append(el('h2', '', 'Script ' + path.split(/[\\/]/).pop()));
+    for (const [side, id] of [[s.old, view.of], [s.new, view.id]]) {
+      box.append(el('div', 'meta', '#' + id + ': ' + (side === null ? 'does not run it.' : side.path + '. ' + side.note)));
+    }
+    if (!s.comparable) box.append(el('p', 'warn', 'The lines cannot be compared.'));
+    else if (!s.differs) box.append(el('p', 'meta', 'Same lines.'), ...(view.all ? [scriptLines(view, s.lines)] : []));
+    else box.append(scriptLines(view, s.lines));
+    return [box];
+  });
+}
+
+function drawDiff() {
+  const view = openDiff;
+  if (view === null || view.data === undefined) return;
+  const data = view.data;
+  $('diff-all').hidden = data === null;
+  $('diff-all').textContent = view.all ? 'Show only what differs' : 'Show all';
+  if (data === null) {
+    update(view, $('diff-body'), [el('p', 'warn', view.of === null
+      ? 'Task #' + view.id + ' is not a resubmit of another task.'
+      : 'Task #' + view.of + ' has been removed, so there is nothing to compare with.')]);
+    return;
+  }
+  const parts = [
+    ...data.notes.map(note => el('p', 'meta', note)),
+    ...diffTable(view, 'What was asked', data.asked),
+    ...diffTable(view, 'Variables', data.variables),
+    ...scriptDiffs(view, data.scripts),
+    ...diffTable(view, 'How it went', data.went),
+  ];
+  const differs = [...data.asked, ...data.variables, ...data.went, ...data.scripts].some(r => r.differs);
+  if (!differs && !view.all) parts.push(el('p', 'empty', 'Nothing that can be compared differs.'));
+  update(view, $('diff-body'), parts);
+}
+
+$('diff-all').addEventListener('click', () => {
+  if (openDiff === null) return;
+  openDiff.all = !openDiff.all;
+  drawDiff();
+});
+
+async function refreshDiff() {
+  const view = openDiff;
+  if (view === null) return;
+  try {
+    const read = async url => {
+      const answer = await fetch(url + view.id, { cache: 'no-store' });
+      if (!answer.ok) throw new Error();
+      return answer.json();
+    };
+    const links = await read('/api/resubmits/');
+    const data = await read('/api/compare/');
+    if (view !== openDiff) return;
+    view.of = links.of;
+    view.data = data;
+    update(view, $('diff-head'), [el('h2', '', links.of === null ? 'Task #' + view.id
+      : 'What differs from #' + links.of + ' to #' + view.id)]);
+    drawDiff();
+  } catch {
+    // The status line already says that rtq does not answer.
+  }
+}
+
+function showDiff(id) {
+  if (openDiff?.id === id) return;
+  openDiff = id === null ? null : { id, of: null, data: undefined, all: false, stale: false };
+  for (const part of ['diff-head', 'diff-body']) $(part).replaceChildren();
+  $('diff-all').hidden = true;
+  if (id !== null) {
+    $('diff-back').href = '#task/' + id;
+    refreshDiff();
+    scrollTo(0, 0);
   }
 }
 
@@ -1127,12 +1274,14 @@ function show(id) {
 // The view is part of the address, so reload, back and bookmarks work.
 function showTab() {
   const task = location.hash.match(/^#task\/(\d+)$/);
-  const open = task ? 'task' : location.hash === '#settings' ? 'settings' : 'queue';
-  for (const name of ['queue', 'task', 'settings']) $('page-' + name).hidden = name !== open;
+  const diff = location.hash.match(/^#diff\/(\d+)$/);
+  const open = task ? 'task' : diff ? 'diff' : location.hash === '#settings' ? 'settings' : 'queue';
+  for (const name of ['queue', 'task', 'diff', 'settings']) $('page-' + name).hidden = name !== open;
   for (const name of ['queue', 'settings']) {
-    $('tab-' + name).toggleAttribute('aria-current', name === (task ? 'queue' : open));
+    $('tab-' + name).toggleAttribute('aria-current', name === (task || diff ? 'queue' : open));
   }
   show(task ? Number(task[1]) : null);
+  showDiff(diff ? Number(diff[1]) : null);
 }
 window.addEventListener('hashchange', showTab);
 showTab();
@@ -1168,6 +1317,7 @@ async function refreshAll() {
     await refresh();
     await refreshTask();
     await refreshResubmits();
+    await refreshDiff();
   } while (readAgain);
   reading = false;
 }
@@ -1205,6 +1355,8 @@ refreshAll();
 setInterval(() => { if (!document.hidden && latest) drawQueue(); }, 1000);
 // The open task's log and processes grow without an event.
 setInterval(() => { if (!document.hidden && !restarting) refreshTask(); }, 2000);
+// So do the times in an open diff.
+setInterval(() => { if (!document.hidden && !restarting) refreshDiff(); }, 2000);
 // A stream the browser has given up on is opened again.
 setInterval(() => { if (!document.hidden) listen(); }, 30000);
 </script>

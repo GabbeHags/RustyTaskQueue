@@ -123,6 +123,11 @@ pub struct Spec {
     /// before this was recorded do not have it.
     #[serde(default)]
     pub resubmit_of: Option<u64>,
+    /// The variables with a hidden value that `resubmit` changed, found while
+    /// the old values were still there. `None` when they were gone, so that it
+    /// cannot be known.
+    #[serde(default)]
+    pub changed_secrets: Option<Vec<String>>,
     /// The task that must succeed before this one starts. Always an earlier
     /// one, so tasks cannot wait for each other in a circle.
     #[serde(default)]
