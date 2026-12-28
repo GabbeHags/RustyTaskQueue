@@ -361,6 +361,7 @@ fn build_spec(
         env_names: Vec::new(),
         rtq_command: options.rtq_command,
         rtq_options: options.rtq_options,
+        resubmit_of: None,
         env_file: env.file,
         refusal,
     })
@@ -481,7 +482,8 @@ pub fn resubmit(store: &Store, old: &Task, given: SubmitOptions) -> Result<(u64,
     // a mistake in the options must leave the old task as it was.
     let options = inherit(given, &old.spec);
     let env = old_env(&old.spec, store.load_env_file(old.id), &options)?;
-    let spec = build_spec(options, &store.config()?.deny_file, |_| Ok(env))?;
+    let mut spec = build_spec(options, &store.config()?.deny_file, |_| Ok(env))?;
+    spec.resubmit_of = Some(old.id);
     let cancelled = match old.state.is_finished() {
         true => None,
         // Before the new one is added: without a background process, adding

@@ -100,6 +100,10 @@ pub struct Spec {
     /// The options given in that command, by name, with their values as typed.
     #[serde(default)]
     pub rtq_options: Option<Vec<(String, String)>>,
+    /// The task this one was made from with `resubmit`. Tasks resubmitted
+    /// before this was recorded do not have it.
+    #[serde(default)]
+    pub resubmit_of: Option<u64>,
     /// The env file as it may be shown. Only carried to the background process,
     /// which keeps it apart, as only the view of one task needs it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1069,6 +1069,8 @@ fn resubmit_cancels_the_task_and_keeps_what_was_not_changed() {
     assert_eq!(new["expected_secs"], 300);
     assert_eq!(new["cwd"], status(&first)["cwd"]);
     assert_eq!(new["set_env"]["API_TOKEN"], "****");
+    assert_eq!(new["resubmit_of"], first.parse::<u64>().unwrap());
+    assert_eq!(status(&first)["resubmit_of"], serde_json::Value::Null);
 
     // A running task.
     let third = rtq.ok(&["resubmit", &blocker, "--shell", "echo short"]);
@@ -1101,6 +1103,39 @@ fn resubmit_cancels_the_task_and_keeps_what_was_not_changed() {
     assert_eq!(written().trim(), "bye from-file");
 
     assert_eq!(rtq.run(&["resubmit", "99"]).status.code(), Some(127));
+}
+
+#[test]
+fn the_page_links_resubmitted_tasks_both_ways() {
+    let rtq = Rtq::new("resubmit-links");
+    rtq.ok(&["run", "--shell", "echo one"]);
+    for _ in 0..2 {
+        let again = rtq.ok(&["resubmit", "1"]);
+        rtq.ok(&["wait", &again]);
+    }
+    let links = |id: u64| -> serde_json::Value {
+        let url = rtq.ok(&["web", "--print"]);
+        let address = url.trim_start_matches("http://").trim_end_matches('/');
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "GET /api/resubmits/{id} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let expected = serde_json::json!({ "of": null, "of_kept": false, "later": [2, 3] });
+    assert_eq!(links(1), expected);
+    let expected = serde_json::json!({ "of": 1, "of_kept": true, "later": [] });
+    assert_eq!(links(3), expected);
+
+    // As when `keep_logs_gb` has removed the old task: the number stays.
+    rtq.ok(&["stop"]);
+    std::fs::remove_dir_all(rtq.home.join("tasks/1")).unwrap();
+    let expected = serde_json::json!({ "of": 1, "of_kept": false, "later": [] });
+    assert_eq!(links(3), expected);
 }
 
 #[test]
