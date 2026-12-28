@@ -105,7 +105,7 @@ are not changed. Install it once:
 cargo install cargo-mutants --locked
 ```
 
-Run it through the script, not as plain `cargo mutants`: the script gives the
+Run it through a script, not as plain `cargo mutants`: the script gives the
 changed program a home folder of its own, so a change to it cannot reach your
 queue or settings.
 
@@ -113,10 +113,15 @@ queue or settings.
 powershell -ExecutionPolicy Bypass -File scripts/mutants.ps1 -j 4
 ```
 
+On Linux and macOS:
+
+```sh
+scripts/mutants.sh -j 4
+```
+
 A whole run takes hours. `-j` sets how many changes are tried at once, and
 `--file crates/rtq-core/src/sched.rs` tries one file only. A run can also be
-split into shards, such as `--shard 0/8`. The results are in `mutants.out/`. The
-script is for Windows.
+split into shards, such as `--shard 0/8`. The results are in `mutants.out/`.
 
 ## Open a pull request
 

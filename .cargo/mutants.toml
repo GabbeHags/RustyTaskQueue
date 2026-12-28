@@ -1,5 +1,5 @@
-# Settings for cargo-mutants. Run it with scripts/mutants.ps1, not by itself:
-# see CONTRIBUTING.md.
+# Settings for cargo-mutants. Run it with scripts/mutants.ps1 or
+# scripts/mutants.sh, not by itself: see CONTRIBUTING.md.
 
 # A change in one crate may be noticed only by the unit tests of a crate that
 # uses it.
@@ -12,10 +12,6 @@ exclude_globs = [
     "crates/rtq-web/**",
     # Only a test of the whole program could catch a change to it.
     "src/main.rs",
-    # Code for other systems is not compiled on Windows, so no test could
-    # catch a change to it.
-    "**/unix.rs",
-    "**/unix/**",
 ]
 
 # Only unit tests are run. The tests in tests/ run the whole program, which is
