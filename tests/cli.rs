@@ -1294,6 +1294,85 @@ fn an_env_file_adds_folders_to_path() {
     assert!(out.contains("own-tool-ran"), "{out}");
 }
 
+#[test]
+fn tasks_that_wait_for_each_other_run_in_that_order() {
+    let rtq = Rtq::new("after");
+    // Shortest first would run the later steps first.
+    std::fs::write(rtq.home.join("config.toml"), "web_port = 0\n").unwrap();
+    let step = |name: &str, estimate: &str, after: Option<&str>| {
+        let line = format!("echo {name}>> out.txt");
+        let mut args = vec!["submit", "--estimate", estimate, "--shell", &line];
+        if let Some(id) = after {
+            args.extend(["--after", id]);
+        }
+        rtq.ok(&args)
+    };
+    let blocker = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
+    rtq.until(&blocker, "running");
+    let configure = step("configure", "10m", None);
+    let build = step("build", "5m", Some(&configure));
+    let test = step("test", "1s", Some(&build));
+    let status = rtq.ok(&["status", &test]);
+    assert!(status.contains(&format!("after task {build}")), "{status}");
+    rtq.ok(&["cancel", &blocker]);
+    rtq.ok(&["wait", &test]);
+    let written = || std::fs::read_to_string(rtq.home.join("out.txt")).unwrap();
+    let steps = || written().split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(steps(), "configure build test");
+
+    // One step brings the whole chain along, and says which became which.
+    std::fs::remove_file(rtq.home.join("out.txt")).unwrap();
+    let out = rtq.run(&["resubmit", &build]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    let new = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(said.contains("task 2 as 5, 3 as 6, 4 as 7"), "{said}");
+    assert_eq!(new, "6");
+    rtq.ok(&["wait", "7"]);
+    assert_eq!(steps(), "configure build test");
+
+    let refused = rtq.run(&["resubmit", &build, "--after", &blocker]);
+    assert_eq!(refused.status.code(), Some(121));
+}
+
+#[test]
+fn a_step_that_does_not_succeed_keeps_the_later_ones_from_running() {
+    let rtq = Rtq::new("after-failed");
+    let blocker = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
+    rtq.until(&blocker, "running");
+    let first = rtq.ok(&["submit", "--shell", "exit 1"]);
+    let second = rtq.ok(&["submit", "--after", &first, "--shell", "echo no"]);
+    let third = rtq.ok(&["submit", "--after", &second, "--shell", "echo no"]);
+    rtq.ok(&["cancel", &blocker]);
+    let out = rtq.run(&["wait", &third]);
+    assert_eq!(out.status.code(), Some(125));
+    let said = String::from_utf8_lossy(&out.stderr);
+    let why = format!("task {second}, which it waited for, did not run");
+    assert!(said.contains(&why), "{said}");
+    let status = rtq.ok(&["status", &second]);
+    assert!(status.contains("which it waited for, failed"), "{status}");
+
+    // Also one that is added when it has failed already.
+    let late = rtq.ok(&["submit", "--after", &first, "--shell", "echo no"]);
+    assert_eq!(rtq.state(&late), "cancelled");
+
+    let none = rtq.run(&["submit", "--after", "99", "--shell", "echo no"]);
+    assert_eq!(none.status.code(), Some(121));
+
+    // Cancelling a step takes the later ones along, and says so.
+    let blocker = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
+    let next = rtq.ok(&["submit", "--after", &blocker, "--shell", "echo no"]);
+    rtq.until(&blocker, "running");
+    rtq.ok(&["cancel", &blocker]);
+    rtq.until(&next, "cancelled");
+
+    // And so does stopping rtq, which interrupts the running one.
+    let blocker = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
+    let next = rtq.ok(&["submit", "--after", &blocker, "--shell", "echo no"]);
+    rtq.until(&blocker, "running");
+    rtq.ok(&["stop", "--yes"]);
+    assert_eq!(rtq.state(&next), "cancelled");
+}
+
 fn write_env(path: &std::path::Path, text: &str) {
     std::fs::write(path, text).unwrap();
 }

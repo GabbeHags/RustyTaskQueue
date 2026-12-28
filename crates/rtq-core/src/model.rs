@@ -116,6 +116,10 @@ pub struct Spec {
     /// before this was recorded do not have it.
     #[serde(default)]
     pub resubmit_of: Option<u64>,
+    /// The task that must succeed before this one starts. Always an earlier
+    /// one, so tasks cannot wait for each other in a circle.
+    #[serde(default)]
+    pub after: Option<u64>,
     /// The env file as it may be shown. Only carried to the background process,
     /// which keeps it apart, as only the view of one task needs it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

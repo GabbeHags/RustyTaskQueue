@@ -1,5 +1,6 @@
 //! Everything rtq keeps on disk, under `~/.rtq` (or `RTQ_HOME`).
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -136,8 +137,8 @@ impl Config {
                 "number",
                 "How many GB (1024 MB) of finished tasks and their logs to keep. Decimals such as \
                  0.5 work. Over the limit, the tasks that finished longest ago are deleted for good, \
-                 also one that is larger than the limit by itself. Running and waiting tasks are \
-                 never removed and do not count. 0 keeps all.",
+                 also one that is larger than the limit by itself. Running and waiting tasks, and \
+                 those they wait for, are never removed and do not count. 0 keeps all.",
             ),
             setting(
                 "keep_history",
@@ -386,10 +387,12 @@ impl Store {
         };
         Ok(match key {
             "keep_logs_gb" => {
-                let tasks = self.load_tasks();
+                let tasks: BTreeMap<u64, Task> =
+                    self.load_tasks().into_iter().map(|t| (t.id, t)).collect();
+                let kept = sched::waited_for(&tasks);
                 let sized: Vec<(&Task, u64)> = tasks
-                    .iter()
-                    .filter(|t| t.state.is_finished())
+                    .values()
+                    .filter(|t| t.state.is_finished() && !kept.contains(&t.id))
                     .map(|t| (t, self.task_bytes(t.id)))
                     .collect();
                 let over = |gb| sched::over_limit(sized.clone(), limit_bytes(gb));

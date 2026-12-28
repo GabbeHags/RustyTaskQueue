@@ -64,6 +64,7 @@ Options for `submit` and `run`:
 | `--cwd <dir>` | Folder to run in |
 | `--shell "<line>"` | Run a command line through `cmd` (or `sh`) instead of a program |
 | `--key <text>` | Tasks with the same key share run time history |
+| `--after <id>` | Start only once that task has succeeded; see [tasks that wait](docs/guide.md#tasks-that-wait-for-another) |
 | `--env-file <path>` | Add the variables of a file of `NAME=VALUE` lines |
 | `--env NAME=VALUE` | Set an environment variable for the command (repeatable) |
 | `--secret-env NAME=VALUE` | The same, and hide the value (repeatable) |

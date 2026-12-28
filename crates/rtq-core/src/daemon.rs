@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::client;
@@ -219,10 +219,11 @@ impl Daemon {
                     .entry(task.id)
                     .or_insert_with(|| self.store.task_bytes(task.id));
             }
+            let kept = sched::waited_for(&core.tasks);
             let sized = core
                 .tasks
                 .values()
-                .filter(|t| t.state.is_finished())
+                .filter(|t| t.state.is_finished() && !kept.contains(&t.id))
                 .map(|t| {
                     let bytes = core.sizes.get(&t.id).copied();
                     (t, bytes.unwrap_or_else(|| self.store.task_bytes(t.id)))
@@ -316,6 +317,11 @@ impl Daemon {
         let env_file = spec.env_file.take();
         let refusal = spec.refusal.take();
         let mut core = self.core();
+        if let Some(after) = spec.after
+            && !core.tasks.contains_key(&after)
+        {
+            bail!("there is no task {after} to wait for");
+        }
         let mut task = Task::new(core.next_id, spec);
         task.own_estimates = Some(OwnEstimates {
             history_secs: core.history.estimate(&task.spec.key),
@@ -341,6 +347,8 @@ impl Daemon {
         core.tasks.insert(id, task);
         self.events
             .send(Event::task(Kind::Added, id, State::Queued));
+        // What it waits for may have failed before it was added.
+        self.end_blocked(&mut core);
         self.changed.notify_all();
         Ok(id)
     }
@@ -358,11 +366,12 @@ impl Daemon {
                 self.save(task);
                 self.events
                     .send(Event::task(Kind::Cancelled, id, State::Cancelled));
+                let ended = self.end_blocked(core);
                 if core.is_empty() {
                     self.events.send(Event::new(Kind::QueueEmpty));
                 }
                 self.changed.notify_all();
-                Ok(format!("task {id} removed from the queue"))
+                Ok(removed(id, &ended))
             }
             State::Running => {
                 if let Some(running) = core.running.get_mut(&id) {
@@ -375,6 +384,17 @@ impl Daemon {
             }
             state => Ok(format!("task {id} had already {}", state.label())),
         }
+    }
+
+    /// Ends the waiting tasks that can no longer start, and returns them.
+    fn end_blocked(&self, core: &mut Core) -> Vec<u64> {
+        let ended = end_blocked(&mut core.tasks);
+        for &id in &ended {
+            self.save(&core.tasks[&id]);
+            self.events
+                .send(Event::task(Kind::Cancelled, id, State::Cancelled));
+        }
+        ended
     }
 
     /// The refusal file a task was checked against, if there was one.
@@ -473,6 +493,7 @@ impl Daemon {
                         .send(Event::task(Kind::Interrupted, *id, State::Interrupted));
                 }
             }
+            self.end_blocked(core);
             if !cut_off.is_empty() && core.is_empty() {
                 self.events.send(Event::new(Kind::QueueEmpty));
             }
@@ -622,6 +643,7 @@ impl Daemon {
             _ => Kind::Finished,
         };
         self.events.send(Event::task(kind, id, state));
+        self.end_blocked(core);
         if core.is_empty() {
             self.events.send(Event::new(Kind::QueueEmpty));
         }
@@ -633,6 +655,37 @@ fn finish(task: &mut Task, state: State, code: Option<i32>) {
     task.exit_code = code;
     task.finished_ms = Some(now_ms());
     task.spec.forget_env();
+}
+
+/// Marks the queued tasks that can never start as cancelled, with the reason,
+/// and returns them. The caller saves them.
+pub(crate) fn end_blocked(tasks: &mut BTreeMap<u64, Task>) -> Vec<u64> {
+    let mut ended = Vec::new();
+    for (id, why) in sched::never_start(tasks) {
+        if let Some(task) = tasks.get_mut(&id) {
+            finish(task, State::Cancelled, None);
+            task.note = Some(why);
+            ended.push(id);
+        }
+    }
+    ended
+}
+
+/// What a cancel of a waiting task says, with the tasks it took along.
+pub(crate) fn removed(id: u64, ended: &[u64]) -> String {
+    let mut message = format!("task {id} removed from the queue");
+    if !ended.is_empty() {
+        let ids: Vec<String> = ended.iter().map(u64::to_string).collect();
+        let (noun, them) = match ids.len() {
+            1 => ("task", "it"),
+            _ => ("tasks", "them"),
+        };
+        message += &format!(
+            "; {noun} {}, waiting for {them} or for each other, will not run",
+            ids.join(", ")
+        );
+    }
+    message
 }
 
 fn start(spec: &Spec, log: &std::path::Path) -> Result<(std::process::Child, ProcessTree)> {
@@ -690,7 +743,7 @@ fn serve(daemon: Arc<Daemon>, listener: TcpListener, token: String) {
             let response = match request {
                 Request::Events { since_ms } => return stream_events(&daemon, &stream, since_ms),
                 Request::Ping => Response::Ok,
-                Request::Submit(spec) => daemon
+                Request::Submit(spec) | Request::SubmitAfter(spec) => daemon
                     .submit(*spec)
                     .map_or_else(|e| Response::Error(format!("{e:#}")), Response::Submitted),
                 Request::Cancel(id) => daemon
@@ -781,6 +834,10 @@ pub fn run(
             startup.push(Event::task(Kind::Interrupted, task.id, task.state));
         }
         tasks.insert(task.id, task);
+    }
+    for id in end_blocked(&mut tasks) {
+        store.save_task(&tasks[&id])?;
+        startup.push(Event::task(Kind::Cancelled, id, State::Cancelled));
     }
     let mut core = Core {
         history: store.history(),

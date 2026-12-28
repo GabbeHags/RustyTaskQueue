@@ -78,6 +78,7 @@ Everything after `--` is the program and its arguments. The `--` is required.
 | --- | --- |
 | `--name <title>` | A short title for the queue. Without it the command is shown |
 | `--estimate <time>` | Your guess of the run time: `45s`, `5m`, `1h30m`, or seconds |
+| `--after <number>` | Start only once [that task has succeeded](#tasks-that-wait-for-another) |
 | `--needs cpu,gpu,disk` | What the task is heavy on. It is only shown, and does not change what runs |
 | `--priority <normal\|low>` | A `low` task [waits for the normal ones](#which-task-runs-next). Default: `normal` |
 | `--cwd <folder>` | The folder to run in. Default: the current one |
@@ -207,6 +208,39 @@ Things to know:
 - A task must not add another task and wait for it. The second one cannot start
   before the first ends, so both wait for ever.
 
+### Tasks that wait for another
+
+```powershell
+rtq submit --after 7 -- cmake --build build
+```
+
+This adds a task that starts only once task 7 has succeeded. So all the steps of
+a chain can be added at once, without waiting for any of them:
+
+```powershell
+$configure = rtq submit -- cmake -S . -B build
+```
+
+```powershell
+$build = rtq submit --after $configure -- cmake --build build
+```
+
+```powershell
+rtq run --after $build -- ctest --test-dir build
+```
+
+A task waits for one task; several may wait for the same one. It is listed behind
+the one it waits for, whatever the order of the queue, and `list`, `status` and
+the web page say which that is. The guessed start times do not yet say more than
+that.
+
+When the task it waits for fails, is cancelled or is interrupted, the waiting task
+ends as `cancelled` without running, and so do those that wait for it. Its note
+says why. This also happens to one added after the other had already failed.
+
+While a task of a chain waits or runs, `keep_logs_gb` does not delete the tasks
+it waits for.
+
 ### Running a task again
 
 ```powershell
@@ -227,6 +261,15 @@ and the rest are kept, as are the command and the folder. A new program after
 `--`, or `--shell`, replaces the old command. A history key that `rtq` made itself
 is made again, so it follows a new command or folder. If an option is wrong,
 such as a folder that does not exist, task 7 is left as it was.
+
+A task that [waits for another](#tasks-that-wait-for-another), or is waited for,
+is not added alone: its whole chain is, with the new tasks waiting for each other
+as the old ones did. Those that have not ended are cancelled, and `resubmit` names
+the old and new number of each. The number it prints is that of the task you
+named, and the options change only that task. The other ended tasks do take the
+hidden values they lack from your `--secret-env`, `--env` or `--env-file`, and
+`--force` and `--deny-file` count for all. `--after` cannot be used on a chain. If
+a task that the chain waited for has been deleted, nothing is added.
 
 The new task is checked against the [refusal file](#refusing-commands) like any
 other, and if it is refused, task 7 is left as it was. `--force` and
@@ -461,8 +504,9 @@ The two limits delete for good:
 
 - Over `keep_logs_gb`, the tasks that finished longest ago are removed with their
   logs until the rest fit, also a single one that is larger than the limit.
-  Waiting and running tasks are not counted or removed, and a task is kept for at
-  least 10 seconds after it ends.
+  Waiting and running tasks are not counted or removed, nor are the tasks that
+  they [wait for](#tasks-that-wait-for-another). A task is kept for at least 10
+  seconds after it ends.
 - Over `keep_history`, the kind of task whose last successful run is oldest is
   forgotten, so it has no estimate next time. Removing logs does not remove run
   times.
@@ -490,7 +534,7 @@ when the event is about one task. An event holds nothing else, so ask
 | `added` | A task joined the waiting list |
 | `started` | A task started running |
 | `finished` | A task succeeded or failed, which `state` says. Also when it could not start |
-| `cancelled` | A waiting or running task was cancelled |
+| `cancelled` | A waiting or running task was cancelled, or a task it waited for did not succeed |
 | `interrupted` | A task was cut off, because `rtq` stopped, restarted or had ended without cleaning up |
 | `late` | A running task passed its expected time |
 | `reordered` | Waiting tasks changed places |

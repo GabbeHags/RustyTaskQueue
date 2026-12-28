@@ -168,6 +168,7 @@ function card(t, position) {
   name.append(title);
   if (t.resubmit_of !== null) name.append(' ', el('span', 'resubmit', 'resubmit of #' + t.resubmit_of));
   if (t.priority === 'low') name.append(' ', el('span', 'priority', 'low priority'));
+  if (t.after !== null) name.append(' ', el('span', 'resubmit', 'after #' + t.after));
   top.append(name);
   // The whole card opens the task, except where it has a link of its own.
   c.addEventListener('click', event => {
@@ -808,6 +809,7 @@ function facts(t) {
   return [
     ['State', stateValue(t)],
     ['Exit code', t.exit_code],
+    ['Waits for', t.after === null ? null : 'task #' + t.after],
     ['Note', t.note],
     ['Command', t.command],
     ['rtq options', optionsValue(t)],

@@ -40,7 +40,10 @@ pub fn describe(view: &View, position: Option<usize>) -> String {
                 secs if view.starts_in_at_least => format!("in at least {}", format_secs(secs)),
                 secs => format!("in ~{}", format_secs(secs)),
             };
-            format!("queued{place}, starts {start}, expected to run {estimate}{priority}")
+            let after = view
+                .after
+                .map_or(String::new(), |id| format!(", after task {id}"));
+            format!("queued{place}{after}, starts {start}, expected to run {estimate}{priority}")
         }
         State::Running => {
             let late = if view.late {

@@ -378,7 +378,8 @@ fn control(
             Action::Stop => client::stop_warning,
             Action::Restart => client::restart_warning,
         };
-        if let Some(warning) = warn(queue.running.len(), queue.waiting.len()) {
+        let lost = queue.lost_by_stopping();
+        if let Some(warning) = warn(queue.running.len(), queue.waiting.len(), lost) {
             return (text(409, warning), None);
         }
     }
