@@ -453,6 +453,121 @@ fn the_env_file_of_a_task_is_kept_without_comments_and_secrets() {
 }
 
 #[test]
+fn the_processes_of_a_task_are_kept_as_a_tree() {
+    let rtq = Rtq::new("processes");
+    // A shell inside the shell, which runs long enough to be seen.
+    let inner = if cfg!(windows) {
+        format!("cmd /d /c \"{}\"", sleep_command(3))
+    } else {
+        format!("sh -c '{}; true'", sleep_command(3))
+    };
+    let id = rtq.ok(&["submit", "--shell", &inner]);
+    let url = rtq.ok(&["web", "--print"]);
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let tree = || -> serde_json::Value {
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "GET /api/processes/{id} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let sleeper = if cfg!(windows) { "ping" } else { "sleep" };
+    // The place of the sleeping program and of the two shells above it.
+    let chain = |tree: &serde_json::Value| -> Option<Vec<serde_json::Value>> {
+        let all = tree["processes"].as_array()?;
+        let mut entry = all.iter().find(|p| {
+            p["name"]
+                .as_str()
+                .is_some_and(|name| name.to_lowercase().starts_with(sleeper))
+        })?;
+        let mut chain = vec![entry.clone()];
+        while let Some(parent) = entry["parent"].as_u64() {
+            entry = &all[parent as usize];
+            chain.push(entry.clone());
+        }
+        Some(chain)
+    };
+
+    // While it runs.
+    let started = Instant::now();
+    while chain(&tree()).is_none() {
+        assert!(started.elapsed() < Duration::from_secs(10), "{}", tree());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    rtq.ok(&["wait", &id]);
+    let kept = tree();
+    let chain = chain(&kept).unwrap();
+    assert!(chain.len() >= 3, "{kept}");
+    for process in &chain {
+        assert!(!process["command"].as_str().unwrap().is_empty(), "{kept}");
+        assert!(process["ended_ms"].is_u64(), "{kept}");
+        assert_eq!(process["left_running"], false, "{kept}");
+    }
+    assert!(chain.last().unwrap()["parent"].is_null(), "{kept}");
+    assert!(
+        rtq.home
+            .join("tasks")
+            .join(&id)
+            .join("processes.json")
+            .is_file()
+    );
+}
+
+/// Processes that are over long before the next look at them all.
+#[cfg(windows)]
+#[test]
+fn short_lived_processes_are_caught_as_they_start() {
+    let rtq = Rtq::new("short");
+    std::fs::write(
+        rtq.home.join("many.cmd"),
+        "@for /l %%i in (1,1,40) do @cmd /d /c exit 0\r\n@ping -n 3 127.0.0.1 >nul\r\n",
+    )
+    .unwrap();
+    rtq.ok(&["run", "--shell", ".\\many.cmd"]);
+    let text = std::fs::read_to_string(rtq.home.join("tasks/1/processes.json")).unwrap();
+    let tree: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let caught = tree["processes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["command"].as_str().unwrap().contains("exit 0"))
+        .count();
+    // Not all 40, as Windows does not promise to report every one.
+    assert!(caught >= 20, "{caught}: {tree}");
+}
+
+#[test]
+fn a_helper_left_behind_is_marked_as_still_running() {
+    let rtq = Rtq::new("helper");
+    // Its output goes elsewhere, so that it does not hold the log open. It
+    // ends by itself after some seconds.
+    let line = if cfg!(windows) {
+        format!(
+            "start /b cmd /d /c \"{}\" >nul 2>&1 & {}",
+            sleep_command(8),
+            sleep_command(2)
+        )
+    } else {
+        "sleep 8 >/dev/null 2>&1 & sleep 2".to_string()
+    };
+    rtq.ok(&["run", "--shell", &line]);
+    let text = std::fs::read_to_string(rtq.home.join("tasks/1/processes.json")).unwrap();
+    let tree: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let left = tree["processes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["left_running"] == true)
+        .count();
+    assert!(left >= 1, "{tree}");
+}
+
+#[test]
 fn cancelling_while_stopped_does_not_start_the_queue() {
     let rtq = Rtq::new("offline");
     let first = rtq.ok(&["submit", "--shell", &sleep_command(30)]);

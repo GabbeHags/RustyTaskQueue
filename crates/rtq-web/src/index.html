@@ -37,6 +37,12 @@
   #task-env dd { overflow-wrap: anywhere; white-space: pre-wrap; }
   #task-script details { margin: .5rem 0 .5rem 1rem; }
   pre { border: 1px solid var(--line); border-radius: 6px; padding: .6rem .8rem; max-height: 65vh; overflow: auto; font-size: .82rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #task-processes ul { list-style: none; margin: 0; padding-left: 1.1rem; }
+  #task-processes > ul { padding-left: 0; max-height: 65vh; overflow: auto; }
+  #task-processes li { margin: .15rem 0; }
+  /* Lines up a process without children with those that can be closed. */
+  #task-processes li > div { padding-left: 1.1em; }
+  #task-processes code { display: block; font-size: .8rem; padding-left: 1.1rem; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
   nav { display: flex; gap: 1.2rem; border-bottom: 1px solid var(--line); margin-top: 1rem; }
   nav a { color: var(--muted); text-decoration: none; padding: .35rem 0; border-bottom: 2px solid transparent; }
   nav a[aria-current] { color: inherit; border-bottom-color: currentColor; font-weight: 600; }
@@ -85,6 +91,11 @@
 <details id="task-script" hidden>
   <summary></summary>
   <div></div>
+</details>
+<details id="task-processes" hidden>
+  <summary></summary>
+  <p class="meta"></p>
+  <ul></ul>
 </details>
 <h2>Log</h2>
 <p><a id="task-log-link" target="_blank">Open the log on its own</a> <span class="meta" id="task-log-note"></span></p>
@@ -513,6 +524,51 @@ function fillRefusal(refusal) {
   }));
 }
 
+// The tree of processes. A branch keeps being open or closed, as `update`
+// leaves the attributes of the nodes it keeps alone.
+function fillProcesses(view, tree) {
+  const box = $('task-processes');
+  box.hidden = tree === null;
+  if (tree === null) return;
+  const all = tree.processes;
+  box.querySelector('summary').textContent = 'Processes (' + all.length + (tree.limit_reached ? '+' : '') + ')';
+  box.querySelector('p').textContent = (all.length ? '' : 'None was seen. ') +
+    'A process that lives very briefly can be missing.' +
+    (tree.unread ? ' ' + tree.unread + ' ended before anything could be read about them.' : '') +
+    (tree.limit_reached ? ' Only the first ' + all.length + ' are kept.' : '');
+  const children = all.map(() => []);
+  const roots = [];
+  all.forEach((p, i) => (p.parent === null ? roots : children[p.parent]).push(i));
+  const ran = ms => span(Math.max(0, Math.floor(ms / 1000)));
+  const item = i => {
+    const p = all[i];
+    const head = el('span', '', p.name || 'unknown');
+    const time = p.ended_ms !== null ? 'ran ' + ran(p.ended_ms - p.started_ms)
+      : p.left_running ? null : 'running for ' + ran(Date.now() - p.started_ms);
+    head.append(el('span', 'meta', '  ' + p.pid + (time ? ', ' + time : '')));
+    if (p.left_running) head.append(el('span', 'badge', ', still running when the task finished'));
+    const command = el('code', '', p.command || 'command line not read');
+    const li = el('li');
+    li.dataset.key = i;
+    if (!children[i].length) {
+      const leaf = el('div');
+      leaf.append(head, command);
+      li.append(leaf);
+      return li;
+    }
+    const branch = el('details');
+    branch.open = true;
+    const summary = el('summary');
+    summary.append(head);
+    const list = el('ul');
+    list.append(...children[i].map(item));
+    branch.append(summary, command, list);
+    li.append(branch);
+    return li;
+  };
+  update(view, box.querySelector('ul'), roots.map(item));
+}
+
 // A fact's value is text, or an element such as the list of options.
 function factValue(value) {
   if (!(value instanceof Node)) return el('dd', '', value);
@@ -585,6 +641,11 @@ async function refreshTask() {
       const answer = await fetch('/api/refusal/' + view.id, { cache: 'no-store' });
       if (answer.ok) refusal = await answer.json();
     }
+    let processes;
+    if (t.started_ms !== null) {
+      const answer = await fetch('/api/processes/' + view.id, { cache: 'no-store' });
+      if (answer.ok) processes = await answer.json();
+    }
     if (view !== openTask) return;
     if (envFile !== undefined) {
       fillEnvFile(envFile);
@@ -594,6 +655,7 @@ async function refreshTask() {
       fillRefusal(refusal);
       view.refusalRead = true;
     }
+    if (processes !== undefined) fillProcesses(view, processes);
     if (script !== undefined) {
       fillScript(view, script);
       view.scriptKept = t.state !== 'queued' && !script?.as_now && view.script === JSON.stringify(script);
@@ -630,12 +692,13 @@ function show(id) {
   openTask = id === null ? null : { id, read: 0, done: false, busy: false, stale: false, follow: false, decoder: new TextDecoder() };
   for (const part of ['task-head', 'task-facts', 'task-log', 'task-log-note']) $(part).replaceChildren();
   $('task-log').hidden = $('task-log-link').hidden = true;
-  for (const part of ['task-env', 'task-env-file', 'task-refusal', 'task-script']) {
+  for (const part of ['task-env', 'task-env-file', 'task-refusal', 'task-script', 'task-processes']) {
     $(part).hidden = true;
     $(part).open = false;
   }
   // Or a script of the last task could stay open in this one.
   $('task-script').querySelector('div').replaceChildren();
+  $('task-processes').querySelector('ul').replaceChildren();
   if (id !== null) {
     $('task-log-link').href = '/log/' + id;
     refreshTask();

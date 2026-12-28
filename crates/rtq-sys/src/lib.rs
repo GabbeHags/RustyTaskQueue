@@ -4,6 +4,32 @@
 //! All unsafe code of the project is in this crate. Nothing it offers is unsafe
 //! to call.
 
+/// A process of a task, as it was at one look.
+#[derive(Debug)]
+pub struct Process {
+    pub pid: u32,
+    /// The id of the process that started it.
+    pub parent: u32,
+    /// Tells it apart from a later process that is given the same id, and
+    /// orders processes by when they started.
+    pub stamp: u64,
+    pub started_ms: u64,
+    /// Set if it had already ended when it was looked at.
+    pub ended_ms: Option<u64>,
+    pub name: String,
+}
+
+/// What `ProcessTree::next_change` saw happen.
+#[derive(Debug)]
+pub enum Change {
+    /// A process was started, with this id.
+    Started(u32),
+    /// The process with this id ended.
+    Ended(u32),
+    /// `ProcessTree::wake` was called.
+    Woken,
+}
+
 #[cfg(windows)]
 pub use windows::*;
 
@@ -16,27 +42,50 @@ mod windows {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::os::windows::process::CommandExt;
     use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use super::{Change, Process};
+
+    use windows_sys::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
+    };
+    use windows_sys::Win32::Foundation::{
+        FILETIME, HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING, WAIT_TIMEOUT,
+    };
     use windows_sys::Win32::System::Console::{
         STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
+    use windows_sys::Win32::System::IO::{
+        CreateIoCompletionPort, GetQueuedCompletionStatus, PostQueuedCompletionStatus,
+    };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
+        JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectAssociateCompletionPortInformation, JobObjectBasicProcessIdList,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        TerminateJobObject,
+    };
+    use windows_sys::Win32::System::SystemServices::{
+        JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS, JOB_OBJECT_MSG_EXIT_PROCESS,
+        JOB_OBJECT_MSG_NEW_PROCESS,
     };
     use windows_sys::Win32::System::Threading::{
         CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-        OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+        GetProcessTimes, OpenProcess, OpenThread, PROCESS_BASIC_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+        ResumeThread, THREAD_SUSPEND_RESUME, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, GetMessageW, IDYES, KillTimer, MB_DEFBUTTON2, MB_ICONWARNING,
         MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MSG, MessageBoxW, SetTimer, TranslateMessage,
     };
+
+    /// A message of our own, unlike any that a job sends.
+    const WAKE: u32 = u32::MAX;
 
     fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
@@ -50,13 +99,21 @@ mod windows {
     /// Windows closes the job and ends the whole tree.
     pub struct ProcessTree {
         job: OwnedHandle,
+        /// Where the job reports the processes that start and end in it.
+        port: OwnedHandle,
     }
 
     impl ProcessTree {
         pub fn spawn(command: &mut Command) -> io::Result<(Child, ProcessTree)> {
             // SAFETY: no security attributes and no name.
             let job = owned(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) })?;
-            let tree = ProcessTree { job };
+            // SAFETY: a new port that is tied to no file.
+            let port = owned(unsafe {
+                CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1)
+            })?;
+            let tree = ProcessTree { job, port };
+            // Before the first process, so that none is left unreported.
+            tree.report_to_port()?;
             tree.set_limits(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
             // Suspended, so it cannot start children before it is in the job.
             command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
@@ -97,9 +154,150 @@ mod windows {
             Ok(())
         }
 
+        fn report_to_port(&self) -> io::Result<()> {
+            let info = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+                CompletionKey: std::ptr::null_mut(),
+                CompletionPort: self.port.as_raw_handle(),
+            };
+            // SAFETY: the pointer and size describe `info`.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    self.job.as_raw_handle(),
+                    JobObjectAssociateCompletionPortInformation,
+                    (&raw const info).cast(),
+                    size_of_val(&info) as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        /// Waits for a process of the tree to start or end. `None` when nothing
+        /// happened in that time. Windows does not promise to report every one.
+        pub fn next_change(&self, wait: Duration) -> Option<Change> {
+            let millis = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX - 1);
+            let (mut message, mut key, mut value) = (0, 0, std::ptr::null_mut());
+            // SAFETY: the port is open, and all three are valid for writes.
+            let ok = unsafe {
+                GetQueuedCompletionStatus(
+                    self.port.as_raw_handle(),
+                    &mut message,
+                    &mut key,
+                    &mut value,
+                    millis,
+                )
+            };
+            if ok == 0 {
+                return None;
+            }
+            // For a job, the pointer holds a process id and points at nothing.
+            let pid = value as usize as u32;
+            match message {
+                WAKE => Some(Change::Woken),
+                JOB_OBJECT_MSG_NEW_PROCESS => Some(Change::Started(pid)),
+                JOB_OBJECT_MSG_EXIT_PROCESS | JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS => {
+                    Some(Change::Ended(pid))
+                }
+                // Other news about the job, which is not asked for.
+                _ => None,
+            }
+        }
+
+        /// Makes `next_change` return `Woken`, after what was reported before.
+        pub fn wake(&self) {
+            // SAFETY: the port is open, and no structure is passed along.
+            unsafe {
+                PostQueuedCompletionStatus(self.port.as_raw_handle(), WAKE, 0, std::ptr::null())
+            };
+        }
+
         pub fn kill(&self) {
             // SAFETY: the job handle is open.
             unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
+        }
+
+        /// The processes in the job that have not ended. `_known` is for
+        /// systems that cannot say which processes belong to a task.
+        pub fn processes(&self, _known: &[(u32, u64)]) -> Vec<Process> {
+            self.ids()
+                .into_iter()
+                .filter_map(|pid| self.process(pid))
+                .filter(|p| p.ended_ms.is_none())
+                .collect()
+        }
+
+        /// One process of the tree, which may have just ended. `None` if it can
+        /// no longer be opened.
+        pub fn process(&self, pid: u32) -> Option<Process> {
+            let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+            let process = open(pid, access).ok()?;
+            let mut inside = 0;
+            // SAFETY: both handles are open, and `inside` is valid for writes.
+            let ok = unsafe {
+                IsProcessInJob(
+                    process.as_raw_handle(),
+                    self.job.as_raw_handle(),
+                    &mut inside,
+                )
+            };
+            // Its id may by now be that of another process.
+            if ok == 0 || inside == 0 {
+                return None;
+            }
+            // SAFETY: the handle is open. A wait of no time only asks.
+            let running =
+                unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_TIMEOUT;
+            let (stamp, exited) = times(&process)?;
+            Some(Process {
+                pid,
+                parent: parent(&process)?,
+                stamp,
+                started_ms: unix_ms(stamp),
+                ended_ms: (!running).then(|| unix_ms(exited)),
+                name: name(&process).unwrap_or_default(),
+            })
+        }
+
+        /// The ids of the processes in the job.
+        fn ids(&self) -> Vec<u32> {
+            let mut room = 256;
+            loop {
+                // One id is part of the struct. `usize` keeps it aligned.
+                let header = size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() / size_of::<usize>();
+                let mut buffer = vec![0usize; header + room];
+                let bytes = size_of_val(buffer.as_slice()) as u32;
+                // SAFETY: the pointer and size describe `buffer`.
+                let ok = unsafe {
+                    QueryInformationJobObject(
+                        self.job.as_raw_handle(),
+                        JobObjectBasicProcessIdList,
+                        buffer.as_mut_ptr().cast(),
+                        bytes,
+                        std::ptr::null_mut(),
+                    )
+                };
+                let list = buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+                // SAFETY: the buffer is aligned, and large enough for the struct.
+                let list_header = unsafe { list.read() };
+                let assigned = list_header.NumberOfAssignedProcesses as usize;
+                // It fails when not all of them fit.
+                if assigned > room {
+                    room = assigned * 2;
+                    continue;
+                }
+                if ok == 0 {
+                    return Vec::new();
+                }
+                let first = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList)
+                    / size_of::<usize>();
+                return buffer[first..]
+                    .iter()
+                    .take(list_header.NumberOfProcessIdsInList as usize)
+                    .map(|&id| id as u32)
+                    .collect();
+            }
         }
 
         /// Lets go of a task that ended by itself. Helpers it left behind, such
@@ -107,6 +305,95 @@ mod windows {
         pub fn release(self) {
             let _ = self.set_limits(0);
         }
+    }
+
+    fn open(pid: u32, access: u32) -> io::Result<OwnedHandle> {
+        // SAFETY: opening a process by id.
+        owned(unsafe { OpenProcess(access, 0, pid) })
+    }
+
+    /// When a process started and ended, in the units of `FILETIME`. The end
+    /// means nothing while it runs.
+    fn times(process: &OwnedHandle) -> Option<(u64, u64)> {
+        let mut times = [FILETIME::default(); 4];
+        let [created, exited, kernel, user] = &mut times;
+        // SAFETY: the handle is open and all four are valid for writes.
+        let ok = unsafe { GetProcessTimes(process.as_raw_handle(), created, exited, kernel, user) };
+        let whole = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+        (ok != 0).then(|| (whole(times[0]), whole(times[1])))
+    }
+
+    /// The id of the process that started this one.
+    fn parent(process: &OwnedHandle) -> Option<u32> {
+        // SAFETY: plain data, and zero is a valid value.
+        let mut info: PROCESS_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let size = size_of_val(&info) as u32;
+        // SAFETY: the handle is open, and the pointer and size describe `info`.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                process.as_raw_handle(),
+                ProcessBasicInformation,
+                (&raw mut info).cast(),
+                size,
+                std::ptr::null_mut(),
+            )
+        };
+        (status >= 0).then_some(info.InheritedFromUniqueProcessId as u32)
+    }
+
+    /// The file name of the program.
+    fn name(process: &OwnedHandle) -> Option<String> {
+        let mut path = [0u16; 1024];
+        let mut length = path.len() as u32;
+        // SAFETY: the handle is open, and `length` is the size of `path`.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut length)
+        };
+        if ok == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(path.get(..length as usize)?);
+        path.rsplit('\\').next().map(str::to_string)
+    }
+
+    /// `FILETIME` counts 100 ns steps from 1601.
+    fn unix_ms(filetime: u64) -> u64 {
+        (filetime / 10_000).saturating_sub(11_644_473_600_000)
+    }
+
+    /// The command line of a running process, if it can be read.
+    pub fn command_line(pid: u32) -> Option<String> {
+        let process = open(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+        // A command line has at most 32767 characters. `u64` keeps the struct
+        // at the start aligned.
+        let mut buffer = vec![0u64; 8200];
+        let bytes = size_of_val(buffer.as_slice()) as u32;
+        // SAFETY: the handle is open, and the pointer and size describe `buffer`.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                process.as_raw_handle(),
+                ProcessCommandLineInformation,
+                buffer.as_mut_ptr().cast(),
+                bytes,
+                std::ptr::null_mut(),
+            )
+        };
+        if status < 0 {
+            return None;
+        }
+        // SAFETY: the buffer now starts with this struct, and is aligned for it.
+        let text = unsafe { buffer.as_ptr().cast::<UNICODE_STRING>().read() };
+        // The text is further on in the same buffer.
+        let offset = (text.Buffer as usize).checked_sub(buffer.as_ptr() as usize)?;
+        let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_ne_bytes()).collect();
+        let text = bytes.get(offset..offset + usize::from(text.Length))?;
+        let units: Vec<u16> = text
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&pair| u16::from_ne_bytes(pair))
+            .collect();
+        Some(String::from_utf16_lossy(&units))
     }
 
     fn resume(pid: u32) -> io::Result<()> {
@@ -202,20 +489,29 @@ mod windows {
 }
 #[cfg(unix)]
 mod unix {
+    use std::collections::{HashMap, HashSet};
+    use std::fs;
     use std::io;
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+
+    use super::{Change, Process};
 
     /// A process group. Unlike a Windows job, it survives if rtq dies.
     pub struct ProcessTree {
         group: i32,
+        /// Set by `wake`.
+        woken: (Mutex<bool>, Condvar),
     }
 
     impl ProcessTree {
         pub fn spawn(command: &mut Command) -> io::Result<(Child, ProcessTree)> {
             let child = command.process_group(0).spawn()?;
             let group = child.id() as i32;
-            Ok((child, ProcessTree { group }))
+            let woken = Default::default();
+            Ok((child, ProcessTree { group, woken }))
         }
 
         pub fn kill(&self) {
@@ -224,6 +520,129 @@ mod unix {
         }
 
         pub fn release(self) {}
+
+        /// Nothing here reports processes as they start, so this only waits,
+        /// until `wake` or for the time given.
+        pub fn next_change(&self, wait: Duration) -> Option<Change> {
+            let (woken, changed) = &self.woken;
+            let woken = woken.lock().unwrap_or_else(|e| e.into_inner());
+            let (woken, _) = changed
+                .wait_timeout_while(woken, wait, |woken| !*woken)
+                .unwrap_or_else(|e| e.into_inner());
+            woken.then_some(Change::Woken)
+        }
+
+        pub fn wake(&self) {
+            let (woken, changed) = &self.woken;
+            *woken.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            changed.notify_all();
+        }
+
+        /// Only asked about processes that `next_change` reports.
+        pub fn process(&self, _pid: u32) -> Option<Process> {
+            None
+        }
+
+        /// The processes of the task that have not ended: those in the group,
+        /// those in `known` (id and stamp) and what any of these started. A
+        /// process that leaves the group is found through its parent, so it is
+        /// missed if that ends before the first look. Empty without `/proc`.
+        pub fn processes(&self, known: &[(u32, u64)]) -> Vec<Process> {
+            let all = all_processes();
+            let known: HashSet<(u32, u64)> = known.iter().copied().collect();
+            let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+            for (process, _) in all.values() {
+                children
+                    .entry(process.parent)
+                    .or_default()
+                    .push(process.pid);
+            }
+            let mut next: Vec<u32> = all
+                .values()
+                .filter(|(p, group)| *group == self.group || known.contains(&(p.pid, p.stamp)))
+                .map(|(p, _)| p.pid)
+                .collect();
+            let mut members = HashSet::new();
+            while let Some(pid) = next.pop() {
+                if members.insert(pid) {
+                    next.extend(children.get(&pid).into_iter().flatten());
+                }
+            }
+            all.into_values()
+                .filter(|(p, _)| members.contains(&p.pid))
+                .map(|(p, _)| p)
+                .collect()
+        }
+    }
+
+    /// Every process that has not ended, with its group, by id.
+    fn all_processes() -> HashMap<u32, (Process, i32)> {
+        // SAFETY: only reads a system value.
+        let per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        let per_sec = u64::try_from(per_sec)
+            .ok()
+            .filter(|&n| n > 0)
+            .unwrap_or(100);
+        let boot_secs: u64 = fs::read_to_string("/proc/stat")
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix("btime "))?
+                    .trim()
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or(0);
+        fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let pid: u32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
+                let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+                let stat = String::from_utf8_lossy(&stat);
+                // The name is in parentheses and may itself hold any character.
+                let (head, tail) = stat.rsplit_once(')')?;
+                let name = head.split_once('(')?.1.to_string();
+                let fields: Vec<&str> = tail.split_whitespace().collect();
+                // Ended, and only waiting to be collected.
+                if matches!(*fields.first()?, "Z" | "X") {
+                    return None;
+                }
+                let parent = fields.get(1)?.parse().ok()?;
+                let group = fields.get(2)?.parse().ok()?;
+                let stamp: u64 = fields.get(19)?.parse().ok()?;
+                let process = Process {
+                    pid,
+                    parent,
+                    stamp,
+                    started_ms: boot_secs * 1000 + stamp * 1000 / per_sec,
+                    ended_ms: None,
+                    name,
+                };
+                Some((pid, (process, group)))
+            })
+            .collect()
+    }
+
+    /// The command line of a running process, if it can be read. The
+    /// arguments are joined, with quotes around those that hold a space.
+    pub fn command_line(pid: u32) -> Option<String> {
+        let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let line = bytes
+            .strip_suffix(&[0])
+            .unwrap_or(&bytes)
+            .split(|&b| b == 0)
+            .map(|arg| {
+                let arg = String::from_utf8_lossy(arg);
+                if arg.contains(' ') {
+                    format!("\"{arg}\"")
+                } else {
+                    arg.into_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        (!line.is_empty()).then_some(line)
     }
 
     /// Nothing to do here: the handles given by `spawn_detached` are real ones.

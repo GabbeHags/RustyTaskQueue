@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::deny::Refusal;
 use crate::lookup::FileCopy;
 use crate::model::Task;
+use crate::processes::Tree;
 use crate::sched;
 use crate::script::Script;
 
@@ -267,6 +268,20 @@ impl Store {
 
     pub fn load_refusal(&self, id: u64) -> Option<Refusal> {
         let bytes = fs::read(self.refusal_path(id)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn processes_path(&self, id: u64) -> PathBuf {
+        self.task_dir(id).join("processes.json")
+    }
+
+    /// Keeps the processes a task started, in its folder like the script.
+    pub fn save_processes(&self, id: u64, tree: &Tree) -> Result<()> {
+        write_replace(&self.processes_path(id), &serde_json::to_vec(tree)?)
+    }
+
+    pub fn load_processes(&self, id: u64) -> Option<Tree> {
+        let bytes = fs::read(self.processes_path(id)).ok()?;
         serde_json::from_slice(&bytes).ok()
     }
 
