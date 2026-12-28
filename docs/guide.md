@@ -924,7 +924,7 @@ own background process, and separate queues do not wait for each other.
 | `--shell` runs in | `cmd` | `sh` |
 | Tasks end if `rtq` crashes | Yes | No |
 
-macOS is untested.
+Windows and Linux are supported. macOS is not tested.
 
 ## Tell your agents
 
