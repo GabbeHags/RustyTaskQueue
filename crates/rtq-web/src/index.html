@@ -1085,7 +1085,9 @@ function fillUsage(view, usage, state) {
 }
 
 // The tree of processes. A branch keeps being open or closed, as `update`
-// leaves the attributes of the nodes it keeps alone.
+// leaves the attributes of the nodes it keeps alone. So `open` below is only how
+// a branch starts: open if its process is alone on its level, as a click would
+// else be needed for each step down to where there is a choice.
 function fillProcesses(view, tree) {
   const box = $('task-processes');
   box.hidden = tree === null;
@@ -1100,7 +1102,8 @@ function fillProcesses(view, tree) {
   const roots = [];
   all.forEach((p, i) => (p.parent === null ? roots : children[p.parent]).push(i));
   const ran = ms => span(Math.max(0, Math.floor(ms / 1000)));
-  const item = i => {
+  const level = list => list.map(i => item(i, list.length === 1));
+  const item = (i, alone) => {
     const p = all[i];
     const head = el('span', '', p.name || 'unknown');
     const time = p.ended_ms !== null ? 'ran ' + ran(p.ended_ms - p.started_ms)
@@ -1117,16 +1120,16 @@ function fillProcesses(view, tree) {
       return li;
     }
     const branch = el('details');
-    branch.open = true;
+    branch.open = alone;
     const summary = el('summary');
     summary.append(head);
     const list = el('ul');
-    list.append(...children[i].map(item));
+    list.append(...level(children[i]));
     branch.append(summary, command, list);
     li.append(branch);
     return li;
   };
-  update(view, box.querySelector('ul'), roots.map(item));
+  update(view, box.querySelector('ul'), level(roots));
 }
 
 // A fact's value is text, or an element such as the list of options.
