@@ -2620,6 +2620,23 @@ fn the_web_page_follows_rtqs_own_log_over_rotations() {
     assert_eq!(seen.matches("task 1 added").count(), 1, "{seen}");
     assert_eq!(seen.matches("task 6 added").count(), 1, "{seen}");
     assert!(rtq.home.join("logs/rtq.3.log").exists());
+    // What `Show older` asks for reaches back over all of them.
+    let end = get("", address);
+    let body = end.split_once("\r\n\r\n").unwrap().1;
+    let end: serde_json::Value = serde_json::from_str(body).unwrap();
+    let query = format!(
+        "?before_file={}&before_offset={}",
+        end["file"], end["offset"]
+    );
+    let older = get(&query, address);
+    let body = older.split_once("\r\n\r\n").unwrap().1;
+    let older: serde_json::Value = serde_json::from_str(body).unwrap();
+    let text = older["text"].as_str().unwrap();
+    assert!(
+        text.contains("task 1 added") && text.contains("task 6 added"),
+        "{older}"
+    );
+    assert_eq!(older["older"], false, "{older}");
 
     // Keeping fewer needs a yes, as it deletes.
     let refused = rtq.run(&["config", "set", "rtq_log_keep", "1"]);

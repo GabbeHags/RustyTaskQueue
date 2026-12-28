@@ -217,6 +217,11 @@ impl Daemon {
         self.journal.read(from, most)
     }
 
+    /// Older lines of it; see `Journal::read_before`.
+    pub fn read_log_before(&self, before: Cursor, most: u64) -> std::io::Result<Chunk> {
+        self.journal.read_before(before, most)
+    }
+
     /// Sends an event, and notes in the log what it says rtq did.
     fn tell(&self, event: Event) {
         if let Some(said) = described(&event) {
