@@ -112,12 +112,17 @@ impl Tracker {
             // A process seen before it ran its program, as can happen on Linux,
             // changes its name when it does.
             let entry = &self.tree.processes[place];
-            if self.live.contains_key(&key)
-                && (entry.name != process.name || entry.command.is_empty())
-            {
+            // Windows no longer gives the name of a process that is exiting,
+            // while it still counts as running. The one read before stands.
+            let name = if process.name.is_empty() {
+                entry.name.clone()
+            } else {
+                process.name
+            };
+            if self.live.contains_key(&key) && (entry.name != name || entry.command.is_empty()) {
                 let command = self.hide(command_of(process.pid));
                 let entry = &mut self.tree.processes[place];
-                entry.name = process.name;
+                entry.name = name;
                 if !command.is_empty() {
                     entry.command = command;
                 }
@@ -295,6 +300,20 @@ mod tests {
         });
         assert_eq!(tracker.tree.processes.len(), 1);
         assert_eq!(tracker.tree.processes[0].command, "sleep 1");
+    }
+
+    #[test]
+    fn a_name_that_can_no_longer_be_read_is_kept() {
+        let mut tracker = Tracker::new(&Spec::default());
+        tracker.update(1, vec![process(1, 9, 1, "cmd.exe")], |_| {
+            Some("cmd /c x".into())
+        });
+        tracker.update(2, vec![process(1, 9, 1, "")], |_| None);
+        let entry = &tracker.tree.processes[0];
+        assert_eq!(
+            (entry.name.as_str(), entry.command.as_str()),
+            ("cmd.exe", "cmd /c x")
+        );
     }
 
     #[test]

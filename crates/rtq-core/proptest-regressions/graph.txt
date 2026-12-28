@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc e8b40c68dc9a140de555e72d205edbcc1018f97f796e7530984766542bc4e4d6 # shrinks to given = ["\\"], gap = " "
+cc 3ed10493c79b8dd22628ec4a900427ca58c8c2b5cbffe2f6632a8a7024c6a409 # shrinks to looks = [[true, false, false, false]]

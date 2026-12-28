@@ -639,7 +639,7 @@ mod tests {
         }
     }
 
-    fn task(state: State) -> Task {
+    pub(super) fn task(state: State) -> Task {
         let mut task = Task::new(
             1,
             Spec {
@@ -660,7 +660,7 @@ mod tests {
 
     /// A batch file that calls two more, the second of which starts a script of
     /// its own, and a fourth that only echoes.
-    fn job() -> Script {
+    pub(super) fn job() -> Script {
         let tool = script("w/tool.ps1", "cargo doc", Vec::new());
         script(
             "w/job.cmd",
@@ -697,7 +697,7 @@ mod tests {
         }
     }
 
-    fn shown(graph: &Graph) -> Vec<String> {
+    pub(super) fn shown(graph: &Graph) -> Vec<String> {
         graph
             .nodes
             .iter()
@@ -1211,8 +1211,12 @@ mod tests {
 #[cfg(test)]
 mod properties {
     use proptest::prelude::*;
+    use rtq_sys::Process;
 
-    use super::arguments;
+    use super::tests::{job, shown, task};
+    use super::{arguments, build};
+    use crate::model::{Spec, State};
+    use crate::processes::Tracker;
 
     const PIECES: &[&str] = &["a", "C:", "\\", "\"", " ", "\t", "\n", "'"];
 
@@ -1233,7 +1237,54 @@ mod properties {
         out
     }
 
+    /// The processes of a run of `job`: id, parent, name and command line.
+    const RUN: &[(u32, u32, &str, &str)] = &[
+        (1, 0, "cmd.exe", "cmd /c job.cmd"),
+        (2, 1, "cargo.exe", "cargo test"),
+        (3, 1, "powershell.exe", "powershell -File tool.ps1"),
+        (4, 3, "cargo.exe", "cargo doc"),
+    ];
+
+    /// The graph of `job`, when in each look after the first the processes marked
+    /// in it can no longer be read.
+    fn graph_after(looks: &[[bool; 4]]) -> Vec<String> {
+        let mut tracker = Tracker::new(&Spec::default());
+        let all_read = [[false; 4]];
+        for (at, unread) in all_read.iter().chain(looks).enumerate() {
+            let found = RUN
+                .iter()
+                .zip(unread)
+                .map(|(&(pid, parent, name, _), &unread)| Process {
+                    pid,
+                    parent,
+                    stamp: u64::from(pid),
+                    started_ms: u64::from(pid) * 10,
+                    ended_ms: None,
+                    name: if unread { String::new() } else { name.into() },
+                })
+                .collect();
+            tracker.update(100 + at as u64, found, |pid| {
+                let place = pid as usize - 1;
+                (!unread[place]).then(|| RUN[place].3.into())
+            });
+        }
+        tracker.update(200, Vec::new(), |_| None);
+        let graph = build(&job(), Some(&tracker.tree), &task(State::Failed), 500);
+        shown(&graph)
+    }
+
     proptest! {
+        /// An exiting process gives no name, and that must not change which
+        /// scripts are shown to have run.
+        #[test]
+        fn what_can_no_longer_be_read_does_not_change_the_graph(
+            looks in proptest::collection::vec(any::<[bool; 4]>(), 1..6),
+        ) {
+            // The same number of looks, so that the times are the same.
+            let all_read = vec![[false; 4]; looks.len()];
+            prop_assert_eq!(graph_after(&looks), graph_after(&all_read));
+        }
+
         #[test]
         fn any_command_line_is_split(line in crate::testing::text(PIECES)) {
             let _ = arguments(&line);
