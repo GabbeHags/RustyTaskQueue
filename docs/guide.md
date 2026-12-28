@@ -621,6 +621,28 @@ when an agent runs it, `rtq config set` changes nothing unless given `--yes`.
 
 The settings are kept in `config.toml` in the [`rtq` folder](#logs-history-and-files).
 
+### The version of the config file
+
+The file starts with `version = 1`, the version of its format. It is not a
+setting, so `rtq config set` cannot change it. A file without the line is version
+1, and gets it the next time `rtq` writes the file.
+
+- A version that this `rtq` does not support is not read. Commands that need the
+  settings stop with a message that says so: update `rtq`, or restore a backup.
+  `stop`, `cancel`, `logs`, `--help` and `--version` still work.
+- A file of an older version is migrated when `rtq` starts, and before `rtq
+  config set` saves. The old file is kept beside it as `config.toml.v1.bak`,
+  named after its version; a later backup is `config.toml.v1.2.bak` and so on,
+  so none is overwritten. Comments are not carried over to the new file. To go
+  back to an older `rtq`, restore the backup by hand.
+- `rtq config set` is refused while an older `rtq` is running, as it could not
+  read the result. Run `rtq stop` and then `rtq start` first.
+
+If the file turns unreadable while `rtq` runs, no task is touched: it goes on
+with the settings it read last, and the web page shows why.
+
+`rtq` versions from before the line reject it as an unknown setting.
+
 ## Events
 
 `rtq events` prints one line of JSON for each thing that happens to the queue,

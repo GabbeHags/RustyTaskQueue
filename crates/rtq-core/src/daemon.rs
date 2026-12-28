@@ -146,6 +146,8 @@ pub struct Daemon {
     pub store: Store,
     /// The settings that are only read at start, as they were then.
     in_use: BTreeMap<String, String>,
+    /// The settings as last read, for while the file cannot be.
+    last_config: Mutex<Config>,
     core: Mutex<Core>,
     changed: Condvar,
     events: Events,
@@ -163,6 +165,19 @@ impl Daemon {
         }
     }
 
+    /// The settings, and why the file cannot be read now. Then they are the
+    /// last ones that could be: the defaults would change the queue.
+    pub fn settings(&self) -> (Config, Option<String>) {
+        let mut last = self.last_config.lock().unwrap_or_else(|e| e.into_inner());
+        match self.store.config() {
+            Ok(config) => {
+                last.clone_from(&config);
+                (config, None)
+            }
+            Err(e) => (last.clone(), Some(format!("{e:#}"))),
+        }
+    }
+
     /// The settings of `config` that wait for a restart.
     pub fn restart_pending(&self, config: &Config) -> Vec<&'static str> {
         config.restart_pending(&self.in_use)
@@ -177,12 +192,10 @@ impl Daemon {
     /// Sends the events for what no code runs at: called now and then, and
     /// after a change of the settings so that it is told at once.
     pub fn notice(&self) {
-        // Settings that cannot be read change nothing until they can.
-        let Ok(config) = self.store.config() else {
-            return;
-        };
+        let (config, error) = self.settings();
         let mut core = self.core();
-        let settings = settings_text(&config);
+        // With the error, so that listeners hear when it comes and goes.
+        let settings = error.unwrap_or_default() + &settings_text(&config);
         if settings != core.seen.settings {
             core.seen.settings = settings;
             self.events.send(Event::new(Kind::SettingsChanged));
@@ -273,7 +286,7 @@ impl Daemon {
     }
 
     pub fn snapshot(&self, id: Option<u64>, finished: usize) -> Snapshot {
-        let config = self.store.config().unwrap_or_default();
+        let (config, _) = self.settings();
         let core = self.core();
         let log_of = |id| self.store.log_path(id).display().to_string();
         let now = now_ms();
@@ -609,7 +622,7 @@ impl Daemon {
 
     /// Picks the next queued task and marks it running.
     fn take_next(&self) -> Option<(u64, Spec)> {
-        let config = self.store.config().unwrap_or_default();
+        let (config, _) = self.settings();
         let mut core = self.core();
         if core.stopping {
             return None;
@@ -910,6 +923,9 @@ pub fn run(
         std::thread::sleep(Duration::from_millis(50));
     }
     let config = store.config()?;
+    // Only here, so that a newer command cannot rewrite the file under an older
+    // rtq that is running.
+    store.migrate_config()?;
 
     let mut tasks = BTreeMap::new();
     let mut startup = vec![Event::new(Kind::RtqStarted)];
@@ -952,6 +968,7 @@ pub fn run(
     let daemon = Arc::new(Daemon {
         store,
         in_use: config.read_at_start(),
+        last_config: Mutex::new(config.clone()),
         core: Mutex::new(core),
         changed: Condvar::new(),
         events,
@@ -966,6 +983,7 @@ pub fn run(
         port: listener.local_addr()?.port(),
         web_port,
         in_use: daemon.in_use.clone(),
+        config_version: store::CONFIG_VERSION,
         token: secret.iter().map(|b| format!("{b:02x}")).collect(),
     };
     write_replace(&daemon.store.daemon_file(), &serde_json::to_vec(&info)?)?;
@@ -1000,6 +1018,7 @@ mod tests {
         let daemon = Daemon {
             store: Store { home: home.clone() },
             in_use: BTreeMap::new(),
+            last_config: Mutex::default(),
             core: Mutex::new(Core {
                 tasks: BTreeMap::new(),
                 history: History::default(),

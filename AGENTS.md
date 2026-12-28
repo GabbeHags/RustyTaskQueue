@@ -57,6 +57,7 @@ run the real program are in `tests/cli.rs`.
 | `events.rs` | What happens to the queue, sent to whoever listens |
 | `sched.rs` | Which task goes next, and the queue as shown. No side effects |
 | `store.rs` | Files under `~/.rtq`, settings and run time history |
+| `config_version.rs` | The version of the config file's format, migration and backup |
 | `lookup.rs` | Which env file or other such file a task takes |
 | `estimator.rs` | Asking the program given with `--estimator` |
 | `envfile.rs` | The format of an env file |

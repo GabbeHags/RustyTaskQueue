@@ -287,24 +287,20 @@ fn queue(daemon: &Daemon) -> ResponseBox {
         version: &'static str,
         refresh_secs: u64,
         restart_pending: Vec<&'static str>,
+        config_error: Option<String>,
     }
-    // Settings that cannot be read say nothing about a restart.
-    let config = daemon.store.config().ok();
+    let (config, config_error) = daemon.settings();
     json(&Page {
         queue: daemon.snapshot(None, 30),
         version: rtq_core::VERSION,
-        restart_pending: config
-            .as_ref()
-            .map_or_else(Vec::new, |config| daemon.restart_pending(config)),
-        refresh_secs: config.unwrap_or_default().page_refresh_secs(),
+        restart_pending: daemon.restart_pending(&config),
+        refresh_secs: config.page_refresh_secs(),
+        config_error,
     })
 }
 
 fn settings(daemon: &Daemon) -> ResponseBox {
-    match daemon.store.config() {
-        Ok(config) => json(&config.settings()),
-        Err(e) => text(500, format!("{e:#}")),
-    }
+    json(&daemon.settings().0.settings())
 }
 
 fn answer(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> ResponseBox {
@@ -393,6 +389,11 @@ fn control(
     let Some(control) = read_body::<Control>(request) else {
         return (text(400, "expected an action"), None);
     };
+    let (config, error) = daemon.settings();
+    // The rtq that would take over could not start.
+    if let (Action::Restart, Some(error)) = (&control.action, error) {
+        return (text(400, error), None);
+    }
     if !control.confirmed {
         let queue = daemon.snapshot(None, 0);
         let warn = match control.action {
@@ -405,7 +406,7 @@ fn control(
         }
     }
     // Where the page will be after a restart; 0 when any free port is taken.
-    let port = daemon.store.config().map_or(0, |config| config.web_port);
+    let port = config.web_port;
     let answer = json(&serde_json::json!({ "pid": std::process::id(), "port": port }));
     (answer, Some(control.action))
 }
