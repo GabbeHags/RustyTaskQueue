@@ -107,7 +107,9 @@ cargo install cargo-mutants --locked
 
 Run it through a script, not as plain `cargo mutants`: the script gives the
 changed program a home folder of its own, so a change to it cannot reach your
-queue or settings.
+queue or settings. Before it changes anything it runs the whole test suite, and
+stops if a test fails. It does that once for each state of the code, so the
+shards of one run do not repeat it.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/mutants.ps1 -j 4

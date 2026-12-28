@@ -6,6 +6,9 @@
 #
 # The tests run code that is wrong on purpose, so they get a home folder and a
 # temporary folder of their own, out of reach of your queue and settings.
+#
+# cargo-mutants does not run the tests on the unchanged code here. The script
+# runs the whole test suite instead, once for each state of the code.
 
 set -euo pipefail
 
@@ -39,5 +42,30 @@ case $(uname) in
 esac
 
 cd "$(dirname "$0")/.."
+
+extra=()
+case " $* " in
+    *" --list "* | *" --list-files "* | *" --baseline"[\ =]*) ;;
+    *)
+        # Names what is in the folder now, also what is not committed.
+        state=$(export GIT_INDEX_FILE="$box/index" && git add --all && git write-tree) || state=
+        passed=target/mutants-passed
+        if [ -z "$state" ] || [ "$(cat "$passed" 2>/dev/null)" != "$state" ]; then
+            if ! cargo test --workspace --quiet; then
+                echo 'The tests fail without any mutation, so no mutant was tried.' >&2
+                exit 1
+            fi
+            mkdir -p target
+            echo "$state" >"$passed"
+        fi
+        extra=(--baseline skip)
+        # Without that run cargo-mutants cannot tell how long the tests take.
+        case " $* " in
+            *" -t "* | *" --timeout"[\ =]*) ;;
+            *) extra+=(--timeout 60) ;;
+        esac
+        ;;
+esac
+
 cargo mutants --workspace --exclude '**/windows.rs' --exclude '**/windows/**' \
-    --exclude "**/$other" "$@"
+    --exclude "**/$other" ${extra[@]+"${extra[@]}"} "$@"
