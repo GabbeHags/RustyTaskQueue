@@ -373,3 +373,51 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::parse_duration;
+
+    const PIECES: &[&str] = &[
+        "0",
+        "1",
+        "9",
+        "99999999999999999999",
+        "s",
+        "m",
+        "h",
+        " ",
+        "+",
+    ];
+
+    proptest! {
+        #[test]
+        fn any_text_is_read_or_refused(text in crate::testing::text(PIECES)) {
+            let _ = parse_duration(&text);
+        }
+
+        #[test]
+        fn a_number_with_a_unit_is_that_many_seconds(
+            number in prop_oneof![0..100_000u64, any::<u64>()],
+            (unit, secs) in prop_oneof![Just(("s", 1)), Just(("m", 60)), Just(("h", 3600))],
+        ) {
+            let read = parse_duration(&format!("{number}{unit}"));
+            match number.checked_mul(secs) {
+                Some(total) => prop_assert_eq!(read, Ok(total)),
+                None => prop_assert!(read.is_err()),
+            }
+        }
+
+        /// Also one that only the number itself is too large for.
+        #[test]
+        fn a_number_past_the_largest_is_an_error(
+            number in u128::from(u64::MAX) + 1..,
+            unit in "[smh]?",
+        ) {
+            let text = format!("{number}{unit}");
+            prop_assert!(parse_duration(&text).is_err());
+        }
+    }
+}

@@ -751,3 +751,174 @@ mod tests {
         assert_eq!(later.running[0].overdue_secs, 30);
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::model::Spec;
+
+    /// Queued tasks with numbers of their own, in any order. One may wait for
+    /// any number, also one that is not there or that waits for it in turn.
+    fn queued(waits: bool) -> impl Strategy<Value = Vec<Task>> {
+        let rest = (
+            proptest::option::of(prop_oneof![0..1000u64, any::<u64>()]),
+            prop_oneof![Just(Priority::Normal), Just(Priority::Low)],
+            any::<u64>(),
+            proptest::option::of(0..20u64),
+            "[a-c]",
+        );
+        proptest::collection::btree_map(0..20u64, rest, 0..12)
+            .prop_map(move |tasks| {
+                tasks
+                    .into_iter()
+                    .map(
+                        |(id, (estimate_secs, priority, submitted_ms, after, key))| {
+                            let spec = Spec {
+                                estimate_secs,
+                                priority,
+                                key,
+                                after: after.filter(|_| waits),
+                                ..Spec::default()
+                            };
+                            let mut task = Task::new(id, spec);
+                            task.submitted_ms = submitted_ms;
+                            task
+                        },
+                    )
+                    .collect::<Vec<_>>()
+            })
+            .prop_shuffle()
+    }
+
+    fn history() -> impl Strategy<Value = History> {
+        proptest::collection::vec(("[a-c]", any::<u64>()), 0..12).prop_map(History::from_runs)
+    }
+
+    fn sorted(tasks: &[Task], history: &History, config: &Config, now: u64) -> Vec<u64> {
+        order(tasks.iter().collect(), history, config, now)
+            .iter()
+            .map(|task| task.id)
+            .collect()
+    }
+
+    /// Any state, ended at one of few times so that some end together, and with
+    /// its size.
+    fn sized() -> impl Strategy<Value = Vec<(Task, u64)>> {
+        let state = proptest::sample::select(vec![
+            State::Queued,
+            State::Running,
+            State::Succeeded,
+            State::Failed,
+            State::Cancelled,
+            State::Interrupted,
+        ]);
+        let rest = (state, proptest::option::of(0..5u64), 0..1000u64);
+        proptest::collection::btree_map(any::<u64>(), rest, 0..12)
+            .prop_map(|tasks| {
+                tasks
+                    .into_iter()
+                    .map(|(id, (state, finished_ms, bytes))| {
+                        let mut task = Task::new(id, Spec::default());
+                        task.state = state;
+                        task.finished_ms = finished_ms;
+                        (task, bytes)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .prop_shuffle()
+    }
+
+    /// The numbers of tasks before and after some left and others came.
+    fn came_and_went() -> impl Strategy<Value = (Vec<u64>, Vec<u64>)> {
+        let before = proptest::collection::btree_set(0..100u64, 0..12)
+            .prop_map(|ids| ids.into_iter().collect::<Vec<_>>())
+            .prop_shuffle();
+        let came = proptest::collection::btree_set(100..200u64, 0..6);
+        let stays = proptest::collection::vec(any::<bool>(), 12);
+        let places = proptest::collection::vec(any::<proptest::sample::Index>(), 6);
+        (before, came, stays, places).prop_map(|(before, came, stays, places)| {
+            let mut after: Vec<u64> = before
+                .iter()
+                .zip(&stays)
+                .filter(|(_, stays)| **stays)
+                .map(|(id, _)| *id)
+                .collect();
+            for (id, place) in came.into_iter().zip(places) {
+                after.insert(place.index(after.len() + 1), id);
+            }
+            (before, after)
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn each_waiting_task_is_ordered_once(
+            tasks in queued(true),
+            history in history(),
+            shortest in any::<bool>(),
+            aging in any::<f64>(),
+            now in any::<u64>(),
+        ) {
+            let config = Config {
+                order: if shortest { Order::Shortest } else { Order::Fifo },
+                aging,
+                ..Config::default()
+            };
+            let mut got = sorted(&tasks, &history, &config, now);
+            got.sort_unstable();
+            let mut given: Vec<u64> = tasks.iter().map(|task| task.id).collect();
+            given.sort_unstable();
+            prop_assert_eq!(got, given);
+        }
+
+        /// Numbers are given out as tasks arrive. Low priority ones still come
+        /// last.
+        #[test]
+        fn fifo_keeps_arrival_order(
+            tasks in queued(false),
+            history in history(),
+            now in any::<u64>(),
+        ) {
+            let config = Config {
+                order: Order::Fifo,
+                ..Config::default()
+            };
+            let mut arrived: Vec<&Task> = tasks.iter().collect();
+            arrived.sort_by_key(|task| (task.spec.priority, task.id));
+            let arrived: Vec<u64> = arrived.iter().map(|task| task.id).collect();
+            prop_assert_eq!(sorted(&tasks, &history, &config, now), arrived);
+        }
+
+        #[test]
+        fn tasks_that_come_or_go_are_not_a_new_order((before, after) in came_and_went()) {
+            prop_assert!(!reordered(&before, &after));
+        }
+
+        #[test]
+        fn only_the_oldest_finished_tasks_are_over_a_limit(
+            tasks in sized(),
+            limit in proptest::option::of(0..5000u64),
+        ) {
+            let over = over_limit(tasks.iter().map(|(task, bytes)| (task, *bytes)), limit);
+            let Some(limit) = limit else {
+                prop_assert!(over.is_empty());
+                return Ok(());
+            };
+            let mut finished: Vec<&(Task, u64)> = tasks
+                .iter()
+                .filter(|(task, _)| task.state.is_finished())
+                .collect();
+            finished.sort_by_key(|(task, _)| (task.finished_ms, task.id));
+            let oldest: Vec<u64> = finished.iter().map(|(task, _)| task.id).collect();
+            prop_assert!(oldest.starts_with(&over), "{:?} of {:?}", over, oldest);
+            let kept: u64 = finished[over.len()..].iter().map(|(_, bytes)| bytes).sum();
+            prop_assert!(kept <= limit, "{} kept", kept);
+            // With one task fewer the rest would not have fitted.
+            if let Some(last) = over.len().checked_sub(1) {
+                prop_assert!(kept + finished[last].1 > limit, "{} too many", over.len());
+            }
+        }
+    }
+}

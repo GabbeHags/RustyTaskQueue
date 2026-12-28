@@ -390,3 +390,57 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::{Syntax, names_in};
+
+    /// Letters of more than one byte, so that a wrong byte position shows.
+    const PIECES: &[&str] = &[
+        "NAME",
+        "å",
+        "€",
+        "𝕏",
+        "İ",
+        "%",
+        "!",
+        "$",
+        "{",
+        "}",
+        "#",
+        ":",
+        "=",
+        "\"",
+        "'",
+        "\n",
+        " ",
+        ".",
+        "env:",
+        "ENV:",
+        "$env:",
+        "${env:",
+        "environ[",
+        "environ.get(",
+        "getenv(",
+        "process.env[",
+        "process.env.",
+    ];
+
+    proptest! {
+        #[test]
+        fn any_text_is_searched_in_every_syntax(text in crate::testing::text(PIECES)) {
+            for syntax in [
+                Syntax::Cmd,
+                Syntax::Sh,
+                Syntax::PowerShell,
+                Syntax::Python,
+                Syntax::JavaScript,
+            ] {
+                let names = names_in(&text, syntax);
+                prop_assert!(names.iter().all(|name| !name.is_empty()), "{names:?}");
+            }
+        }
+    }
+}

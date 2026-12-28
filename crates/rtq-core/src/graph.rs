@@ -109,17 +109,30 @@ fn program(word: &str) -> String {
     name.strip_suffix(".exe").unwrap_or(name).to_string()
 }
 
-/// A command line as its arguments, with the quotes taken off.
+/// A command line as its arguments, with the quotes taken off. Backslashes
+/// stand for themselves, except before a quote: each two there are one, and an
+/// odd one left over makes the quote part of the argument. That is how Windows
+/// programs read them, so that `"C:\dir\\"` is a folder ending in one.
 fn arguments(line: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let (mut quoted, mut started) = (false, false);
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' && chars.peek() == Some(&'"') {
-            word.extend(chars.next());
+    let mut backslashes = 0;
+    for c in line.chars() {
+        if c == '\\' {
+            backslashes += 1;
             started = true;
-        } else if c == '"' {
+            continue;
+        }
+        let kept = if c == '"' {
+            backslashes / 2
+        } else {
+            backslashes
+        };
+        word.extend(std::iter::repeat_n('\\', kept));
+        let escaped = backslashes % 2 == 1;
+        backslashes = 0;
+        if c == '"' && !escaped {
             quoted = !quoted;
             started = true;
         } else if c.is_whitespace() && !quoted {
@@ -132,6 +145,7 @@ fn arguments(line: &str) -> Vec<String> {
             started = true;
         }
     }
+    word.extend(std::iter::repeat_n('\\', backslashes));
     if started {
         words.push(word);
     }
@@ -829,6 +843,10 @@ mod tests {
             arguments(r#""C:\a b\x.exe"  -m "say \"hi\"" """#),
             [r"C:\a b\x.exe", "-m", r#"say "hi""#, ""]
         );
+        assert_eq!(
+            arguments(r#""C:\a b\\" a\\"b c" \\host\share\"#),
+            [r"C:\a b\", r"a\b c", r"\\host\share\"]
+        );
     }
 
     /// Scripts on disk, read as the task would read them.
@@ -1194,6 +1212,48 @@ mod tests {
             );
             let graph = folder.graph(&["cmd", "/c", "job.cmd"], &[process]);
             assert_eq!(graph.nodes[1].state, Progress::Unknown, "{line}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::arguments;
+
+    const PIECES: &[&str] = &["a", "C:", "\\", "\"", " ", "\t", "\n", "'"];
+
+    /// As Windows programs, the standard library of Rust included, quote an
+    /// argument: backslashes are only doubled where a quote follows them.
+    fn quoted(argument: &str) -> String {
+        let mut out = String::from('"');
+        let mut backslashes = 0;
+        for c in argument.chars() {
+            if c == '"' {
+                out.push_str(&"\\".repeat(backslashes + 1));
+            }
+            backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+            out.push(c);
+        }
+        out.push_str(&"\\".repeat(backslashes));
+        out.push('"');
+        out
+    }
+
+    proptest! {
+        #[test]
+        fn any_command_line_is_split(line in crate::testing::text(PIECES)) {
+            let _ = arguments(&line);
+        }
+
+        #[test]
+        fn quoted_arguments_read_back(
+            given in proptest::collection::vec(crate::testing::text(PIECES), 0..5),
+            gap in "[ \t]{1,3}",
+        ) {
+            let line: Vec<String> = given.iter().map(|argument| quoted(argument)).collect();
+            prop_assert_eq!(arguments(&line.join(&gap)), given);
         }
     }
 }

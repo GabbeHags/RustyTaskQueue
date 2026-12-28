@@ -24,5 +24,7 @@ mod project;
 pub mod sched;
 pub mod script;
 pub mod store;
+#[cfg(test)]
+mod testing;
 pub mod touched;
 mod wrappers;

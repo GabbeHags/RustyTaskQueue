@@ -693,3 +693,70 @@ mod tests {
         assert!(last.contains("at most 1024 KB"), "{last}");
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::{Dialect, lines, statements};
+
+    const PIECES: &[&str] = &[
+        "a",
+        "call ",
+        "rem ",
+        "::",
+        "if ",
+        "not ",
+        "exist ",
+        "eval ",
+        "iex ",
+        "$x",
+        " = ",
+        " ",
+        "\n",
+        "\r\n",
+        "\"",
+        "'",
+        "\\",
+        "^",
+        "`",
+        "<<",
+        "<<-",
+        "<<<",
+        "EOF",
+        "<#",
+        "#>",
+        "@'",
+        "'@",
+        "@\"",
+        "\"@",
+        "%~dp0",
+        "$PSScriptRoot",
+        "${PSScriptRoot}",
+        "$0",
+        "${0%/*}",
+        "$BASH_SOURCE",
+        "$(dirname \"$0\")",
+        "(",
+        ")",
+        "{",
+        "}",
+        "&",
+        "|",
+        ";",
+        "==",
+        "/i ",
+    ];
+
+    proptest! {
+        /// With what reads the lines next, as that is given the same free text.
+        #[test]
+        fn any_script_is_read_in_every_dialect(text in crate::testing::text(PIECES)) {
+            for dialect in [Dialect::Direct, Dialect::Cmd, Dialect::PowerShell, Dialect::Sh] {
+                for line in lines(&text, dialect) {
+                    let _ = statements(&line, dialect);
+                }
+            }
+        }
+    }
+}
