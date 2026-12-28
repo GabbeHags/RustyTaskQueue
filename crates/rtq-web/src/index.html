@@ -76,6 +76,11 @@
   <p class="meta"></p>
   <pre></pre>
 </details>
+<details id="task-refusal" hidden>
+  <summary></summary>
+  <p class="meta"></p>
+  <pre></pre>
+</details>
 <details id="task-script" hidden>
   <summary></summary>
   <p class="meta"></p>
@@ -455,6 +460,29 @@ function fillScript(view, script) {
   code.textContent = script.text ?? '';
 }
 
+// The copy never changes, so this is done once for each view of a task.
+function fillRefusal(refusal) {
+  const box = $('task-refusal');
+  box.hidden = refusal === null;
+  if (refusal === null) return;
+  box.querySelector('summary').textContent = 'Refusal file ' + refusal.path.split(/[\\/]/).pop();
+  let about = refusal.path + (refusal.text === null
+    ? ': The file is larger than 256 KB, so no copy was kept.'
+    : ', as it was when the task was added');
+  if (refusal.forced) {
+    about += '. Added with --force: ' + (refusal.matched === null
+      ? 'no pattern matched.'
+      : 'the pattern on line ' + refusal.matched + ' matched.');
+  }
+  box.querySelector('p').textContent = about;
+  const code = box.querySelector('pre');
+  code.hidden = refusal.text === null;
+  code.replaceChildren(...(refusal.text ?? '').split('\n').flatMap((line, i) => {
+    const shown = i + 1 === refusal.matched ? el('mark', '', line) : line;
+    return i ? ['\n', shown] : [shown];
+  }));
+}
+
 // A fact's value is text, or an element such as the list of options.
 function factValue(value) {
   if (!(value instanceof Node)) return el('dd', '', value);
@@ -522,10 +550,19 @@ async function refreshTask() {
       const answer = await fetch('/api/script/' + view.id, { cache: 'no-store' });
       if (answer.ok) script = await answer.json();
     }
+    let refusal;
+    if (!view.refusalRead) {
+      const answer = await fetch('/api/refusal/' + view.id, { cache: 'no-store' });
+      if (answer.ok) refusal = await answer.json();
+    }
     if (view !== openTask) return;
     if (envFile !== undefined) {
       fillEnvFile(envFile);
       view.envFileKept = true;
+    }
+    if (refusal !== undefined) {
+      fillRefusal(refusal);
+      view.refusalRead = true;
     }
     if (script !== undefined) {
       fillScript(view, script);
@@ -563,7 +600,7 @@ function show(id) {
   openTask = id === null ? null : { id, read: 0, done: false, busy: false, stale: false, follow: false, decoder: new TextDecoder() };
   for (const part of ['task-head', 'task-facts', 'task-log', 'task-log-note']) $(part).replaceChildren();
   $('task-log').hidden = $('task-log-link').hidden = true;
-  for (const part of ['task-env', 'task-env-file', 'task-script']) {
+  for (const part of ['task-env', 'task-env-file', 'task-refusal', 'task-script']) {
     $(part).hidden = true;
     $(part).open = false;
   }

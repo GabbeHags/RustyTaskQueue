@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use crate::client;
+use crate::deny::Refusal;
 use crate::ipc::{self, Request, Response};
 use crate::lookup::FileCopy;
 use crate::model::{Spec, State, Task, now_ms};
@@ -145,6 +146,7 @@ impl Daemon {
 
     fn submit(&self, mut spec: Spec) -> Result<u64> {
         let env_file = spec.env_file.take();
+        let refusal = spec.refusal.take();
         let mut core = self.core();
         let task = Task::new(core.next_id, spec);
         self.store.save_task(&task)?;
@@ -153,6 +155,15 @@ impl Daemon {
             && let Err(e) = self.store.save_env_file(task.id, &file)
         {
             eprintln!("rtq: cannot keep the env file of task {}: {e:#}", task.id);
+        }
+        // Only for reading later, so a task is not turned away over it.
+        if let Some(refusal) = refusal
+            && let Err(e) = self.store.save_refusal(task.id, &refusal)
+        {
+            eprintln!(
+                "rtq: cannot keep the refusal file of task {}: {e:#}",
+                task.id
+            );
         }
         core.next_id += 1;
         let id = task.id;
@@ -186,6 +197,11 @@ impl Daemon {
             }
             state => Ok(format!("task {id} had already {}", state.label())),
         }
+    }
+
+    /// The refusal file a task was checked against, if there was one.
+    pub fn refusal(&self, id: u64) -> Option<Refusal> {
+        self.store.load_refusal(id)
     }
 
     /// The script a task runs, if its command names one.

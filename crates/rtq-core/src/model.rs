@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::deny::Refusal;
 use crate::lookup::FileCopy;
 
 /// Milliseconds since the Unix epoch.
@@ -98,6 +99,10 @@ pub struct Spec {
     /// which keeps it apart, as only the view of one task needs it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_file: Option<FileCopy>,
+    /// Only on the way to the background process, which puts it in a file of
+    /// its own: it can be large, and only the view of one task shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<Refusal>,
 }
 
 impl Spec {
