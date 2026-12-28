@@ -581,6 +581,25 @@ fn only_the_page_itself_can_change_settings() {
 }
 
 #[test]
+fn a_relative_rtq_home_is_one_queue_for_every_process() {
+    let rtq = Rtq::new("relative-home");
+    let name = rtq.home.file_name().unwrap();
+    let out = rtq
+        .command(&["run", "--shell", "echo done"])
+        .current_dir(rtq.home.parent().unwrap())
+        .env("RTQ_HOME", name)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Found by its full path too.
+    assert_eq!(rtq.state("1"), "succeeded");
+}
+
+#[test]
 fn the_web_page_keeps_every_finished_task_and_its_log() {
     let rtq = Rtq::new("logs");
     for n in 1..=32 {
