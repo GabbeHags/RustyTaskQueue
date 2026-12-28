@@ -766,8 +766,12 @@ expected to take, as `est. 2m 10s`.
 
 Once a task has started, its view has a `Processes` drop-down with the tree of
 processes: the one `rtq` started, what that one started, and so on. Each has its
-name, process id, command line and how long it has run or ran. A branch can be
-closed. The tree is kept with the task.
+name, process id, command line and how long it has run or ran. The tree is kept
+with the task.
+
+The tree starts closed where it splits. Opening a process shows the processes it
+started, closed. Where there is only one, that one is open as well, and so on down
+to where there are more. A branch stays as it is while the tree grows.
 
 On Windows, the system tells `rtq` of each process as it starts, so short-lived
 ones are caught too. On Linux, `rtq` looks at the processes often in the first
