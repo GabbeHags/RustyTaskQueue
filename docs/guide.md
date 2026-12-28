@@ -283,6 +283,18 @@ The environment depends on whether the task has ended:
   old one. Hidden values were not saved: give them again with `--secret-env`, or
   `resubmit` names them and adds nothing.
 
+So an ended task does not keep the `PATH` it inherited. If a later `resubmit` may
+come from a shell that lacks your tools, give `PATH` with `--env` when you add the
+task, here in PowerShell:
+
+```powershell
+rtq run --env "PATH=$env:PATH" -- cargo test
+```
+
+This is then the task's whole `PATH`: folders that an env file
+[adds](#adding-folders-to-path) are left out, unless your shell has them too. For
+folders that every build in a project needs, add them in its env file instead.
+
 An [env file](#env-files) is not looked for again, as its variables are already
 among the old ones. With `--env-file <path>`, that file is read and its variables
 are added over the old ones, also over those the old task got from `--env`. The new
