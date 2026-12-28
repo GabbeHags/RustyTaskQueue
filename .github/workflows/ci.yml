@@ -1,6 +1,7 @@
 # The checks in CONTRIBUTING.md, on every system rtq is built for. Merging into
-# main requires the job `checks`, so it runs on every pull request. After a
-# merge, the tests run on main only if what landed there was not already tested.
+# main requires the job `checks`, so it runs on every pull request. The tests are
+# left out when only documentation changed, and after a merge when what landed on
+# main was already tested.
 # Also the text of the badge in the README.
 name: checks
 on:
@@ -18,20 +19,50 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # A rebase merge of a branch that already contained main puts the same files on
-  # main as its pull request tested. Anything less certain than that is tested.
+  # Says when the tests can be left out: only documentation changed, or a push to
+  # main holds files that its pull request already tested. A rebase merge of a
+  # branch that already contained main does that. Anything less certain than
+  # either is tested.
   tested:
-    name: already tested?
-    if: github.event_name == 'push'
+    name: needs testing?
     runs-on: ubuntu-latest
     permissions:
       actions: read
       contents: read
       pull-requests: read
     outputs:
-      skip: ${{ steps.find.outputs.skip }}
+      skip: ${{ steps.code.outputs.skip || steps.find.outputs.skip }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: code
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          # On a pull request HEAD is it merged into its base, so its first
+          # parent is what to compare with. A push can bring several commits.
+          base=HEAD^1
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            git fetch --quiet --depth=1 origin "$BEFORE"
+            base=$BEFORE
+          fi
+
+          # --no-renames also names the old path, so that code renamed to a
+          # document still counts.
+          files=$(git diff --name-only --no-renames "$base" HEAD)
+          while IFS= read -r file; do
+            case $file in
+              '' | *.md | LICENSE | .gitignore | .github/CODEOWNERS) ;;
+              *) echo "$file is not documentation."; exit 0 ;;
+            esac
+          done <<< "$files"
+
+          echo "Only documentation changed."
+          echo "skip=true" >> "$GITHUB_OUTPUT"
+
       - id: find
+        if: github.event_name == 'push' && steps.code.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -69,8 +100,7 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     needs: tested
-    # Runs unless the job above said to skip: also on pull requests, where that
-    # job does not run, and when it fails.
+    # Runs unless the job above said to skip, so also when it fails.
     if: ${{ !cancelled() && needs.tested.outputs.skip != 'true' }}
     strategy:
       # A failure on one system should not hide what happens on the other.
