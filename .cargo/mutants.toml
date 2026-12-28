@@ -5,6 +5,16 @@
 # to be tried against every test.
 test_workspace = true
 
+exclude_globs = [
+    # The tray icon and the web page are left out as a whole.
+    "crates/rtq-tray/**",
+    "crates/rtq-web/**",
+    # Code for other systems is not compiled on Windows, so no test could
+    # catch a change to it.
+    "**/unix.rs",
+    "**/unix/**",
+]
+
 # The property tests are left out, so a change counts as caught only when
 # another test notices it. They are all in modules called `properties`.
 additional_cargo_test_args = ["--", "--skip", "properties::"]

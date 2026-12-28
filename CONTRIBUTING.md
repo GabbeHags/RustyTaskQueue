@@ -96,7 +96,7 @@ otherwise end that task.
 This is optional and no pull request has to pass it.
 [cargo-mutants](https://mutants.rs/) changes the code on purpose, one place at a
 time, and reports the changes that no test notices. The property tests are not
-run for this. Install it once:
+run for this, and the tray icon and web crates are not changed. Install it once:
 
 ```powershell
 cargo install cargo-mutants --locked
