@@ -1,7 +1,7 @@
 //! The tree of processes a task has started, built from repeated looks at
 //! which processes it has.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rtq_sys::Process;
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,21 @@ const MAX_PROCESSES: usize = 2000;
 const MAX_COMMAND: usize = 2000;
 /// A shorter value would match by chance all over a command line.
 const MIN_SECRET: usize = 4;
+/// A process given a whole other environment must not fill the disk.
+const MAX_CHANGED: usize = 500;
+/// Shells keep their own books in these, which says nothing about the task.
+const SHELL_OWN: [&str; 4] = ["_", "SHLVL", "PWD", "OLDPWD"];
+
+type Variables = Vec<(String, String)>;
+
+/// A name as variables are told apart: Windows ignores case.
+pub(crate) fn name_key(name: &str) -> String {
+    if cfg!(windows) {
+        name.to_uppercase()
+    } else {
+        name.to_string()
+    }
+}
 
 /// One process a task started.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +58,11 @@ pub struct Tree {
     /// read about them.
     #[serde(default)]
     pub unread: u32,
+    /// The variables that a process had added to the task's environment, or
+    /// had another value of, each with the name of the first such process. No
+    /// values, as they may be secret.
+    #[serde(default)]
+    pub changed: BTreeMap<String, String>,
 }
 
 /// Builds the tree of one running task.
@@ -55,6 +75,11 @@ pub(crate) struct Tracker {
     /// The latest process with each id, to find parents by.
     by_pid: HashMap<u32, usize>,
     secrets: Vec<String>,
+    /// What the task was started with, by key: the name and the value.
+    given: HashMap<String, (String, String)>,
+    env_of: fn(u32) -> Option<Variables>,
+    /// The places of the processes whose environment has been read.
+    env_read: HashSet<usize>,
 }
 
 impl Tracker {
@@ -69,7 +94,16 @@ impl Tracker {
             .filter(|(name, value)| secret(name) && value.len() >= MIN_SECRET)
             .map(|(_, value)| value.clone())
             .collect();
+        let given = spec
+            .env
+            .iter()
+            .flatten()
+            .map(|(name, value)| (name_key(name), (name.clone(), value.clone())))
+            .collect();
         Tracker {
+            given,
+            env_of: rtq_sys::environment,
+            env_read: HashSet::new(),
             tree: Tree::default(),
             places: HashMap::new(),
             live: HashMap::new(),
@@ -117,10 +151,17 @@ impl Tracker {
             {
                 let command = self.hide(command_of(process.pid));
                 let entry = &mut self.tree.processes[place];
+                // It now runs another program, with that one's environment.
+                if entry.name != process.name {
+                    self.env_read.remove(&place);
+                }
                 entry.name = process.name;
                 if !command.is_empty() {
                     entry.command = command;
                 }
+            }
+            if self.live.contains_key(&key) {
+                self.compare_environment(place, process.pid);
             }
             return;
         }
@@ -153,6 +194,38 @@ impl Tracker {
         self.by_pid.insert(process.pid, place);
         if process.ended_ms.is_none() {
             self.live.insert(key, place);
+            self.compare_environment(place, process.pid);
+        }
+    }
+
+    /// Notes what a process has that the task was not started with.
+    fn compare_environment(&mut self, place: usize, pid: u32) {
+        // Nothing to compare with.
+        if self.given.is_empty() || self.env_read.contains(&place) {
+            return;
+        }
+        let Some(variables) = (self.env_of)(pid) else {
+            return;
+        };
+        self.env_read.insert(place);
+        let program = &self.tree.processes[place].name;
+        for (name, value) in variables {
+            let given = self.given.get(&name_key(&name));
+            if given.is_some_and(|(_, old)| *old == value) {
+                continue;
+            }
+            // `cmd` gives its children this when they have none.
+            let prompt = cfg!(windows) && given.is_none() && name == "PROMPT" && value == "$P$G";
+            if prompt || SHELL_OWN.contains(&name.as_str()) {
+                continue;
+            }
+            let name = given.map_or(name, |(known, _)| known.clone());
+            if self.tree.changed.len() < MAX_CHANGED || self.tree.changed.contains_key(&name) {
+                self.tree
+                    .changed
+                    .entry(name)
+                    .or_insert_with(|| program.clone());
+            }
         }
     }
 
@@ -318,6 +391,36 @@ mod tests {
         let padding = "é".repeat(MAX_COMMAND - 3);
         let cut = tracker.hide(Some(format!("{padding}s3cr3t-value and more")));
         assert_eq!(cut, format!("{padding}***…"));
+    }
+
+    #[test]
+    fn variables_that_differ_from_the_tasks_are_noted_without_values() {
+        let env = [("KEPT", "same"), ("Changed", "old")].map(|(n, v)| (n.into(), v.into()));
+        let mut tracker = Tracker::new(&Spec {
+            env: Some(env.into()),
+            ..Spec::default()
+        });
+        tracker.env_of = |pid| {
+            let changed = if pid == 1 { "old" } else { "new" };
+            let all = [
+                ("KEPT", "same"),
+                ("Changed", changed),
+                ("ADDED", "x"),
+                ("SHLVL", "2"),
+            ];
+            Some(all.map(|(n, v)| (n.into(), v.into())).into())
+        };
+        look(
+            &mut tracker,
+            20,
+            vec![process(1, 9, 10, "a"), process(2, 1, 15, "b")],
+        );
+        let changed: Vec<_> = tracker.tree.changed.iter().collect();
+        let [a, b] = ["a", "b"].map(String::from);
+        assert_eq!(
+            changed,
+            [(&"ADDED".to_string(), &a), (&"Changed".to_string(), &b)]
+        );
     }
 
     #[test]

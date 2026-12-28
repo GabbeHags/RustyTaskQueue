@@ -129,7 +129,9 @@ This also hides some harmless ones, such as `GIT_AUTHOR_NAME`.
 - Names are matched without regard to case on Windows, and with it on Linux.
 
 On the web page, a task's view lists the variables set with these two options or
-by an env file. A drop-down below holds every variable of the task. An inherited one is shown as
+by an env file. Below that are two drop-downs: the variables
+[the task touched](#the-variables-a-task-touched), and every variable of the
+task. An inherited one is shown as
 `****` if its name marks it as secret, **but any other secret you have in your
 environment is shown as it is**. Once the task has finished, only the names of
 inherited variables are kept.
@@ -583,6 +585,29 @@ A helper that a task leaves running, such as a compiler server, is marked
 A command line can hold passwords or tokens. It is kept on disk and shown on the
 web page. `rtq` hides the values of the task's secret environment variables, if
 they are four characters or longer, and cannot recognise any other secret.
+
+### The variables a task touched
+
+A task often has more than a hundred variables, and few of them matter to it. The
+`Environment variables it touched` drop-down of its view lists those that seem
+to, each with why:
+
+- **Given:** set with `--env`, `--secret-env` or an env file.
+- **Mentioned:** its name is in the command, in a command line of one of its
+  processes, or in one of [its scripts](#the-script-of-a-task), such as `%NAME%`,
+  `$NAME`, `$env:NAME`, `os.environ["NAME"]` or `process.env.NAME`.
+- **Set or changed:** a process of the task had it, and the task was not started
+  with it or had another value of it. Only its name is kept.
+- **Known to be used:** `PATH`, and what programs such as `cargo`, `git`, `node`
+  or `python` read by themselves.
+
+**This is a guess.** Nothing tells `rtq` what a program reads from its
+environment. A variable that a program reads by itself, and that `rtq` does not
+know of, is missing: the other drop-down has them all. A name in a comment counts
+too. A process that is over before its environment can be read adds nothing.
+
+On Windows, `rtq` reads the environment of a task's processes out of their
+memory, as process viewers do. A variable that was removed is not listed.
 
 ## The tray icon
 

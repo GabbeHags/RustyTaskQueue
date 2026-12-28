@@ -55,6 +55,7 @@ mod windows {
     use windows_sys::Win32::System::Console::{
         STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
     };
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
@@ -76,8 +77,8 @@ mod windows {
     use windows_sys::Win32::System::Threading::{
         CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
         GetProcessTimes, OpenProcess, OpenThread, PROCESS_BASIC_INFORMATION,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
-        ResumeThread, THREAD_SUSPEND_RESUME, WaitForSingleObject,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ,
+        QueryFullProcessImageNameW, ResumeThread, THREAD_SUSPEND_RESUME, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, GetMessageW, IDYES, KillTimer, MB_DEFBUTTON2, MB_ICONWARNING,
@@ -325,6 +326,10 @@ mod windows {
 
     /// The id of the process that started this one.
     fn parent(process: &OwnedHandle) -> Option<u32> {
+        basic_information(process).map(|info| info.InheritedFromUniqueProcessId as u32)
+    }
+
+    fn basic_information(process: &OwnedHandle) -> Option<PROCESS_BASIC_INFORMATION> {
         // SAFETY: plain data, and zero is a valid value.
         let mut info: PROCESS_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         let size = size_of_val(&info) as u32;
@@ -338,7 +343,7 @@ mod windows {
                 std::ptr::null_mut(),
             )
         };
-        (status >= 0).then_some(info.InheritedFromUniqueProcessId as u32)
+        (status >= 0).then_some(info)
     }
 
     /// The file name of the program.
@@ -394,6 +399,77 @@ mod windows {
             .map(|&pair| u16::from_ne_bytes(pair))
             .collect();
         Some(String::from_utf16_lossy(&units))
+    }
+
+    /// Fills `buffer` from the memory of another process, all of it or nothing.
+    fn read_memory(process: &OwnedHandle, address: usize, buffer: &mut [u8]) -> Option<()> {
+        let mut read = 0;
+        // SAFETY: the handle is open, and the pointer and length describe
+        // `buffer`. A bad address in the other process makes the call fail.
+        let ok = unsafe {
+            ReadProcessMemory(
+                process.as_raw_handle(),
+                address as *const _,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut read,
+            )
+        };
+        (ok != 0 && read == buffer.len()).then_some(())
+    }
+
+    fn read_address(process: &OwnedHandle, address: usize) -> Option<usize> {
+        let mut bytes = [0; size_of::<usize>()];
+        read_memory(process, address, &mut bytes)?;
+        Some(usize::from_ne_bytes(bytes))
+    }
+
+    /// The environment of a running process, if it can be read.
+    ///
+    /// Windows has no call for this. The places below in the process's own
+    /// memory are not documented, but have not moved in any 64-bit Windows, and
+    /// debuggers and process viewers rely on them.
+    #[cfg(target_pointer_width = "64")]
+    pub fn environment(pid: u32) -> Option<Vec<(String, String)>> {
+        const PARAMETERS_IN_PEB: usize = 0x20;
+        const ENVIRONMENT: usize = 0x80;
+        const ENVIRONMENT_SIZE: usize = 0x3f0;
+        // Far above what Windows programs use, and a bound on a wrong read.
+        const LIMIT: usize = 1024 * 1024;
+
+        let process = open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ).ok()?;
+        let peb = basic_information(&process)?.PebBaseAddress as usize;
+        let parameters = read_address(&process, peb.checked_add(PARAMETERS_IN_PEB)?)?;
+        let block = read_address(&process, parameters.checked_add(ENVIRONMENT)?)?;
+        let size = read_address(&process, parameters.checked_add(ENVIRONMENT_SIZE)?)?;
+        if size > LIMIT {
+            return None;
+        }
+        let mut bytes = vec![0; size];
+        read_memory(&process, block, &mut bytes)?;
+        let units: Vec<u16> = bytes
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&pair| u16::from_ne_bytes(pair))
+            .collect();
+        Some(
+            units
+                .split(|&unit| unit == 0)
+                .take_while(|entry| !entry.is_empty())
+                .filter_map(|entry| {
+                    let entry = String::from_utf16_lossy(entry);
+                    // Names that start with `=` hold the folder of each drive.
+                    let (name, value) = entry.split_once('=')?;
+                    (!name.is_empty()).then(|| (name.to_string(), value.to_string()))
+                })
+                .collect(),
+        )
+    }
+
+    #[cfg(not(target_pointer_width = "64"))]
+    pub fn environment(_pid: u32) -> Option<Vec<(String, String)>> {
+        None
     }
 
     fn resume(pid: u32) -> io::Result<()> {
@@ -643,6 +719,17 @@ mod unix {
             .collect::<Vec<_>>()
             .join(" ");
         (!line.is_empty()).then_some(line)
+    }
+
+    /// The environment a running process was started with, if it can be read.
+    pub fn environment(pid: u32) -> Option<Vec<(String, String)>> {
+        let bytes = fs::read(format!("/proc/{pid}/environ")).ok()?;
+        let entries = bytes.split(|&b| b == 0).filter_map(|entry| {
+            let entry = String::from_utf8_lossy(entry);
+            let (name, value) = entry.split_once('=')?;
+            (!name.is_empty()).then(|| (name.to_string(), value.to_string()))
+        });
+        Some(entries.collect())
     }
 
     /// Nothing to do here: the handles given by `spawn_detached` are real ones.
