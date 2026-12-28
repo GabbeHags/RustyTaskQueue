@@ -33,7 +33,7 @@ fn icon(busy: bool) -> Option<Icon> {
 
 /// Whether to exit: asks first when tasks are running or waiting.
 fn may_exit(daemon: &Daemon) -> bool {
-    let queue = daemon.snapshot(None, 0);
+    let queue = daemon.snapshot(&[], 0);
     let lost = queue.lost_by_stopping();
     rtq_core::client::stop_warning(queue.running.len(), queue.waiting.len(), lost).is_none_or(
         |warning| {
@@ -103,7 +103,7 @@ pub fn run(daemon: &Daemon, web_port: u16) {
         let Some(tray) = &tray else {
             return;
         };
-        let queue = daemon.snapshot(None, 0);
+        let queue = daemon.snapshot(&[], 0);
         let busy = !queue.running.is_empty();
         let text = format!(
             "{} running, {} waiting",

@@ -370,8 +370,8 @@ fn tie<'a>(tasks: &[&Task], views: impl IntoIterator<Item = &'a mut View>) {
     }
 }
 
-/// The queue as shown. The task `asked` for is among the finished ones even
-/// when the limit would leave it out.
+/// The queue as shown. The tasks `asked` for are among the finished ones even
+/// when the limit would leave them out.
 pub fn snapshot<'a>(
     tasks: impl IntoIterator<Item = &'a Task>,
     history: &History,
@@ -379,7 +379,7 @@ pub fn snapshot<'a>(
     log_of: impl Fn(u64) -> String,
     now: u64,
     finished_limit: usize,
-    asked: Option<u64>,
+    asked: &[u64],
 ) -> Snapshot {
     let tasks: Vec<&Task> = tasks.into_iter().collect();
     let (mut running, mut queued, mut finished) = (Vec::new(), Vec::new(), Vec::new());
@@ -393,7 +393,8 @@ pub fn snapshot<'a>(
     finished.sort_by_key(|t| std::cmp::Reverse((t.finished_ms, t.id)));
     let finished_total = finished.len();
     let left_out = finished.split_off(finished_limit.min(finished.len()));
-    finished.extend(left_out.into_iter().find(|t| Some(t.id) == asked));
+    let asked: BTreeSet<u64> = asked.iter().copied().collect();
+    finished.extend(left_out.into_iter().filter(|t| asked.contains(&t.id)));
 
     let make = |t: &Task| view(t, history, log_of(t.id), now);
     let running: Vec<View> = running.into_iter().map(make).collect();
@@ -660,7 +661,7 @@ mod tests {
                 |_| String::new(),
                 0,
                 10,
-                None,
+                &[],
             );
             let start = |id| snap.find(id).unwrap().starts_in_secs.unwrap();
             assert!(start(3) >= start(1) + 600, "{order:?}");
@@ -691,7 +692,7 @@ mod tests {
             |_| String::new(),
             0,
             1,
-            Some(1),
+            &[1],
         );
         let tied = |id| {
             let view = snap.find(id).unwrap();
@@ -729,7 +730,7 @@ mod tests {
             |_| String::new(),
             40_000,
             10,
-            None,
+            &[],
         );
         let starts: Vec<_> = snap
             .waiting
@@ -745,7 +746,7 @@ mod tests {
             |_| String::new(),
             130_000,
             10,
-            None,
+            &[],
         );
         assert!(later.running[0].late);
         assert_eq!(later.running[0].overdue_secs, 30);

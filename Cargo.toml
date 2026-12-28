@@ -14,6 +14,7 @@ publish = false
 rtq-cli.workspace = true
 
 [dev-dependencies]
+proptest = { workspace = true, features = ["std"] }
 serde_json.workspace = true
 
 [lints]

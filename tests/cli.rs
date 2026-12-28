@@ -3,10 +3,16 @@
 #![forbid(unsafe_code)]
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+use proptest::prelude::*;
+use proptest::sample::select;
+use proptest::test_runner::TestRunner;
 
 struct Rtq {
     home: PathBuf,
@@ -231,6 +237,126 @@ fn wait_for_several_tasks_returns_when_all_have_finished() {
     let unknown = rtq.run(&["wait", &long, "99"]);
     assert_eq!(unknown.status.code(), Some(127));
     assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+/// Stands between the commands and the background process of one queue, and
+/// counts the connections made to it.
+struct Between {
+    connections: Arc<AtomicUsize>,
+    /// Passes requests on as an older background process would read them, which
+    /// knows nothing of the other tasks that a snapshot is asked for.
+    older: Arc<AtomicBool>,
+    /// Puts the real port back, so that the queue can be stopped even after
+    /// this has failed.
+    file: PathBuf,
+    real: String,
+}
+
+impl Drop for Between {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.file, &self.real);
+    }
+}
+
+impl Between {
+    fn new(rtq: &Rtq) -> Between {
+        let file = rtq.home.join("daemon.json");
+        let real = std::fs::read_to_string(&file).unwrap();
+        let mut info: serde_json::Value = serde_json::from_str(&real).unwrap();
+        let daemon = u16::try_from(info["port"].as_u64().unwrap()).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        info["port"] = listener.local_addr().unwrap().port().into();
+        std::fs::write(&file, info.to_string()).unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let older = Arc::new(AtomicBool::new(false));
+        let (count, strip) = (connections.clone(), older.clone());
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut line = String::new();
+                BufReader::new(&client).read_line(&mut line).unwrap();
+                let mut request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if strip.load(Ordering::SeqCst)
+                    && let Some(asked) = request
+                        .pointer_mut("/request/Snapshot")
+                        .and_then(serde_json::Value::as_object_mut)
+                {
+                    asked.remove("more");
+                }
+                let mut daemon = TcpStream::connect((Ipv4Addr::LOCALHOST, daemon)).unwrap();
+                writeln!(daemon, "{request}").unwrap();
+                std::io::copy(&mut daemon, &mut &client).unwrap();
+            }
+        });
+        Between {
+            connections,
+            older,
+            file,
+            real,
+        }
+    }
+}
+
+/// Every pass of a wait opens new connections, and each port stays taken for a
+/// while after, so their number must not grow with the number of tasks.
+#[test]
+fn a_wait_asks_for_all_its_tasks_at_once() {
+    let rtq = Rtq::new("wait-connections");
+    let good = rtq.ok(&["submit", "--shell", "echo one"]);
+    let bad = rtq.ok(&["submit", "--shell", "exit 3"]);
+    rtq.run(&["wait", &good, &bad]);
+    let running = rtq.ok(&["submit", "--shell", &sleep_command(600)]);
+    rtq.until(&running, "running");
+    let mut ids = vec![good.clone(), bad.clone(), running];
+    for _ in 0..3 {
+        ids.push(rtq.ok(&["submit", "--shell", "echo later"]));
+    }
+    let between = Between::new(&rtq);
+
+    let waited = (proptest::collection::vec(select(ids), 1..10), any::<bool>());
+    // Each case starts a program, so fewer are tried than usual.
+    // Nowhere to keep a failing case: this file is not in the folder of a crate
+    // that proptest looks for.
+    let config = ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(48)
+    };
+    TestRunner::new(config)
+        .run(&waited, |(waited, older)| {
+            between.older.store(older, Ordering::SeqCst);
+            between.connections.store(0, Ordering::SeqCst);
+            let mut args = vec!["wait", "--timeout", "0"];
+            args.extend(waited.iter().map(String::as_str));
+            // A timeout of nothing makes it one pass.
+            let out = rtq.run(&args);
+            let opened = between.connections.load(Ordering::SeqCst);
+            let said = String::from_utf8_lossy(&out.stderr);
+
+            let mut once: Vec<&String> = Vec::new();
+            for id in &waited {
+                if !once.contains(&id) {
+                    once.push(id);
+                }
+            }
+            for id in &once {
+                prop_assert!(said.contains(&format!("rtq: task {id} ")), "{}", said);
+            }
+            let ended = |id: &String| *id == good || *id == bad;
+            let code = if !once.iter().all(|id| ended(id)) {
+                124
+            } else if once.contains(&&bad) {
+                3
+            } else {
+                0
+            };
+            prop_assert_eq!(out.status.code(), Some(code), "{}", said);
+            // One to see that rtq is there and one to ask. An older one is also
+            // asked for each ended task that it left out, once.
+            let alone = once.iter().skip(1).filter(|id| ended(id)).count();
+            prop_assert_eq!(opened, 2 + if older { alone } else { 0 });
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]

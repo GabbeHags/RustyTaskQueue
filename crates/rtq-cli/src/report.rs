@@ -241,12 +241,15 @@ pub fn wait(store: &Store, ids: &[u64], options: WaitOptions) -> Result<i32> {
         let timed_out = options
             .timeout_secs
             .is_some_and(|t| started.elapsed().as_secs() >= t);
-        let mut daemon_running = true;
+        // One request for all of them: each takes new connections, and a wait on
+        // many tasks must not use up the ports of the machine.
+        let pending: Vec<u64> = (tasks.iter())
+            .filter(|t| t.code.is_none())
+            .map(|t| t.id)
+            .collect();
+        let snapshot = snapshot(store, &pending, 0)?;
         for task in tasks.iter_mut().filter(|t| t.code.is_none()) {
             let id = task.id;
-            // One at a time: a snapshot has the details of only one finished task.
-            let snapshot = snapshot(store, Some(id), 0)?;
-            daemon_running = snapshot.daemon_running;
             let Some(view) = snapshot.find(id) else {
                 tell!("rtq: there is no task {id}");
                 return Ok(exit::NO_SUCH_TASK);
@@ -290,7 +293,11 @@ pub fn wait(store: &Store, ids: &[u64], options: WaitOptions) -> Result<i32> {
             let mut codes = tasks.iter().filter_map(|t| t.code);
             return Ok(codes.find(|code| *code != 0).unwrap_or(0));
         };
-        unreachable = if daemon_running { 0 } else { unreachable + 1 };
+        unreachable = if snapshot.daemon_running {
+            0
+        } else {
+            unreachable + 1
+        };
         if unreachable >= 5 {
             tell!(
                 "rtq: rtq is not running, so task {} cannot progress; `rtq start` starts it",

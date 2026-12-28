@@ -284,7 +284,7 @@ impl Daemon {
         }
     }
 
-    pub fn snapshot(&self, id: Option<u64>, finished: usize) -> Snapshot {
+    pub fn snapshot(&self, ids: &[u64], finished: usize) -> Snapshot {
         let (config, _) = self.settings();
         let core = self.core();
         let log_of = |id| self.store.log_path(id).display().to_string();
@@ -296,7 +296,7 @@ impl Daemon {
             log_of,
             now,
             finished,
-            id,
+            ids,
         );
         snapshot.daemon_running = true;
         snapshot
@@ -832,8 +832,9 @@ fn serve(daemon: Arc<Daemon>, listener: TcpListener, token: String) {
                 Request::Cancel(id) => daemon
                     .cancel(id)
                     .map_or_else(|e| Response::Error(format!("{e:#}")), Response::Cancelled),
-                Request::Snapshot { id, finished } => {
-                    Response::Snapshot(Box::new(daemon.snapshot(id, finished)))
+                Request::Snapshot { id, more, finished } => {
+                    let ids: Vec<u64> = id.into_iter().chain(more).collect();
+                    Response::Snapshot(Box::new(daemon.snapshot(&ids, finished)))
                 }
                 Request::Shutdown => {
                     shutdown = true;

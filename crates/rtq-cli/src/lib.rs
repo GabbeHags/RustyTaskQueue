@@ -385,7 +385,7 @@ fn confirm_stop(store: &Store) -> Result<Option<i32>> {
     if !client::is_running(store) {
         return Ok(None);
     }
-    let snapshot = client::snapshot(store, None, 0)?;
+    let snapshot = client::snapshot(store, &[], 0)?;
     let lost = snapshot.lost_by_stopping();
     let warning = client::stop_warning(snapshot.running.len(), snapshot.waiting.len(), lost);
     let Some(warning) = warning else {
@@ -439,7 +439,7 @@ fn execute(command: Commands) -> Result<i32> {
             return report::wait(&store, &ids, options);
         }
         Commands::Status { id, json } => {
-            let snapshot = client::snapshot(&store, Some(id), 0)?;
+            let snapshot = client::snapshot(&store, &[id], 0)?;
             let Some(view) = snapshot.find(id) else {
                 tell!("rtq: there is no task {id}");
                 return Ok(exit::NO_SUCH_TASK);
@@ -467,7 +467,7 @@ fn execute(command: Commands) -> Result<i32> {
             }
         }
         Commands::List { finished, json } => {
-            let snapshot = client::snapshot(&store, None, finished)?;
+            let snapshot = client::snapshot(&store, &[], finished)?;
             if json {
                 say!("{}", serde_json::to_string_pretty(&snapshot)?);
                 return Ok(0);

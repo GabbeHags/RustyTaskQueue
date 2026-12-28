@@ -24,9 +24,12 @@ pub enum Request {
     /// background process turns it down instead of starting it too soon.
     SubmitAfter(Box<Spec>),
     Cancel(u64),
-    /// `id` adds that task to the answer even when it is old.
+    /// `id` and `more` add those tasks to the answer even when they are old.
     Snapshot {
         id: Option<u64>,
+        /// Apart from `id`, which is all that an older background process knows.
+        #[serde(default)]
+        more: Vec<u64>,
         finished: usize,
     },
     Shutdown,
