@@ -144,78 +144,127 @@ pub struct WaitOptions {
     pub timeout_secs: Option<u64>,
     pub follow: bool,
     pub tail: usize,
+    /// Return when one of the tasks has finished, not when all of them have.
+    pub any: bool,
 }
 
-/// Waits for a task to finish and returns the exit code for this process.
-/// Stopping the wait never stops the task. A reader that closes the output ends
-/// the wait, with the same exit code as a timeout while the task is not finished.
-pub fn wait(store: &Store, id: u64, options: WaitOptions) -> Result<i32> {
+/// What the wait knows about one of its tasks.
+struct Waited {
+    id: u64,
+    /// How much of the log `--follow` has printed.
+    offset: u64,
+    last_report: Option<(State, Option<usize>, bool)>,
+    /// What this process would exit with for it, once it has finished.
+    code: Option<i32>,
+}
+
+/// Says how a task ended and returns the exit code that stands for it.
+fn finished(view: &View, options: &WaitOptions) -> i32 {
+    tell!("rtq: task {} {}", view.id, describe(view, None));
+    if !options.follow && options.tail > 0 {
+        let text = tail(&view.log, options.tail);
+        if !text.is_empty() {
+            say!("{text}");
+        }
+    }
+    tell!("rtq: full log: {}", view.log);
+    match view.state {
+        State::Succeeded => 0,
+        State::Failed => view.exit_code.filter(|c| *c != 0).unwrap_or(1),
+        _ => exit::STOPPED,
+    }
+}
+
+/// Waits for tasks to finish and returns the exit code for this process.
+/// Stopping the wait never stops a task. A reader that closes the output ends
+/// the wait, with the same exit code as a timeout while it is not over.
+pub fn wait(store: &Store, ids: &[u64], options: WaitOptions) -> Result<i32> {
     let started = Instant::now();
-    let mut offset = 0;
-    let mut last_report: Option<(State, Option<usize>, bool)> = None;
+    let mut tasks: Vec<Waited> = Vec::new();
+    for &id in ids {
+        // Checked before waiting, so a mistyped number is not found only after
+        // the tasks ahead of it.
+        if store.load_task(id).is_none() {
+            tell!("rtq: there is no task {id}");
+            return Ok(exit::NO_SUCH_TASK);
+        }
+        if tasks.iter().all(|t| t.id != id) {
+            tasks.push(Waited {
+                id,
+                offset: 0,
+                last_report: None,
+                code: None,
+            });
+        }
+    }
+    let numbers: Vec<String> = tasks.iter().map(|t| t.id.to_string()).collect();
+    let any = if options.any { " --any" } else { "" };
+    let again = format!("rtq wait {}{any}", numbers.join(" "));
     let mut unreachable = 0;
     let interactive = std::io::stderr().is_terminal();
     loop {
-        let snapshot = snapshot(store, Some(id), 0)?;
-        let Some(view) = snapshot.find(id) else {
-            tell!("rtq: there is no task {id}");
-            return Ok(exit::NO_SUCH_TASK);
-        };
-        if options.follow && view.state != State::Queued {
-            copy_new(&view.log, &mut offset);
-        }
-        if view.state.is_finished() {
-            tell!("rtq: task {id} {}", describe(view, None));
-            if !options.follow && options.tail > 0 {
-                let text = tail(&view.log, options.tail);
-                if !text.is_empty() {
-                    say!("{text}");
-                }
-            }
-            tell!("rtq: full log: {}", view.log);
-            return Ok(match view.state {
-                State::Succeeded => 0,
-                State::Failed => view.exit_code.filter(|c| *c != 0).unwrap_or(1),
-                _ => exit::STOPPED,
-            });
-        }
         let timed_out = options
             .timeout_secs
             .is_some_and(|t| started.elapsed().as_secs() >= t);
-        // Report changes only, so an agent's output stays short. A timeout says
-        // where the task stands again, as the last report may be from long ago.
-        let place = position(&snapshot, id);
-        let report = (view.state, place, view.late);
-        if timed_out
-            || last_report != Some(report)
-            || (interactive && started.elapsed().as_secs() % 30 == 0)
-        {
-            let waited = if timed_out && view.state == State::Queued {
-                format!(", waiting for {}", format_secs(view.waited_secs))
-            } else {
-                String::new()
+        let mut daemon_running = true;
+        for task in tasks.iter_mut().filter(|t| t.code.is_none()) {
+            let id = task.id;
+            // One at a time: a snapshot has the details of only one finished task.
+            let snapshot = snapshot(store, Some(id), 0)?;
+            daemon_running = snapshot.daemon_running;
+            let Some(view) = snapshot.find(id) else {
+                tell!("rtq: there is no task {id}");
+                return Ok(exit::NO_SUCH_TASK);
             };
-            tell!("rtq: task {id} {}{waited}", describe(view, place));
-            last_report = Some(report);
-        }
-        unreachable = if snapshot.daemon_running {
-            0
-        } else {
-            unreachable + 1
-        };
-        if unreachable >= 5 {
-            tell!("rtq: rtq is not running, so task {id} cannot progress; `rtq start` starts it");
-            return Ok(exit::RTQ);
-        }
-        if timed_out {
+            if options.follow && view.state != State::Queued {
+                copy_new(&view.log, &mut task.offset);
+            }
+            if view.state.is_finished() {
+                let code = finished(view, &options);
+                if options.any {
+                    return Ok(code);
+                }
+                task.code = Some(code);
+                continue;
+            }
+            // Report changes only, so an agent's output stays short. A timeout says
+            // where the task stands again, as the last report may be from long ago.
+            let place = position(&snapshot, id);
+            let report = (view.state, place, view.late);
+            if timed_out
+                || task.last_report != Some(report)
+                || (interactive && started.elapsed().as_secs() % 30 == 0)
+            {
+                let waited = if timed_out && view.state == State::Queued {
+                    format!(", waiting for {}", format_secs(view.waited_secs))
+                } else {
+                    String::new()
+                };
+                tell!("rtq: task {id} {}{waited}", describe(view, place));
+                task.last_report = Some(report);
+            }
             // With --follow the output is on the screen already.
-            if view.state == State::Running && !options.follow {
+            if timed_out && view.state == State::Running && !options.follow {
                 let text = latest(&view.log, options.tail);
                 if !text.is_empty() {
                     say!("{text}");
                 }
             }
-            tell!("rtq: still not finished; continue with `rtq wait {id}`");
+        }
+        let Some(pending) = tasks.iter().find(|t| t.code.is_none()) else {
+            let mut codes = tasks.iter().filter_map(|t| t.code);
+            return Ok(codes.find(|code| *code != 0).unwrap_or(0));
+        };
+        unreachable = if daemon_running { 0 } else { unreachable + 1 };
+        if unreachable >= 5 {
+            tell!(
+                "rtq: rtq is not running, so task {} cannot progress; `rtq start` starts it",
+                pending.id
+            );
+            return Ok(exit::RTQ);
+        }
+        if timed_out {
+            tell!("rtq: still not finished; continue with `{again}`");
             return Ok(exit::WAIT_TIMEOUT);
         }
         if out::closed() {

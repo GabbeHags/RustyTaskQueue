@@ -125,9 +125,17 @@ enum Commands {
         #[command(flatten)]
         task: TaskArgs,
     },
-    /// Wait for a task that was added earlier
+    /// Wait for tasks that were added earlier
+    #[command(
+        after_help = "With several tasks and without --any, the exit code is 0 only if all \
+                      succeeded, and else that of the first one given that did not."
+    )]
     Wait {
-        id: u64,
+        #[arg(required = true)]
+        ids: Vec<u64>,
+        /// Stop waiting when one of the tasks has finished, and exit as for that one
+        #[arg(long)]
+        any: bool,
         #[command(flatten)]
         wait: WaitArgs,
     },
@@ -311,6 +319,7 @@ fn wait_options(wait: WaitArgs) -> WaitOptions {
         timeout_secs: wait.timeout,
         follow: wait.follow,
         tail: wait.tail,
+        any: false,
     }
 }
 
@@ -363,7 +372,7 @@ fn execute(command: Commands) -> Result<i32> {
             let id = client::submit(&store, options(task))?;
             // Said first, so the id is known even if the wait is cut off.
             tell!("rtq: added task {id} (`rtq wait {id}` resumes the wait)");
-            return report::wait(&store, id, wait_options(wait));
+            return report::wait(&store, &[id], wait_options(wait));
         }
         Commands::Resubmit { id, task } => {
             let Some(old) = store.load_task(id) else {
@@ -377,7 +386,13 @@ fn execute(command: Commands) -> Result<i32> {
             }
             say!("{new}");
         }
-        Commands::Wait { id, wait } => return report::wait(&store, id, wait_options(wait)),
+        Commands::Wait { ids, any, wait } => {
+            let options = WaitOptions {
+                any,
+                ..wait_options(wait)
+            };
+            return report::wait(&store, &ids, options);
+        }
         Commands::Status { id, json } => {
             let snapshot = client::snapshot(&store, Some(id), 0)?;
             let Some(view) = snapshot.find(id) else {

@@ -325,6 +325,23 @@ rtq: still not finished; continue with `rtq wait 7`
 An agent whose commands are cut off after some minutes should use `--timeout` a
 little below that limit, and call `rtq wait` again after exit code 124.
 
+### Several tasks at once
+
+```powershell
+rtq wait 7 8 9 --any
+```
+
+With `--any`, `wait` ends as soon as one of the tasks has finished. The line
+`rtq: task 8 failed (exit 1) ...` says which, the end of its output follows, and
+the exit code is the one `rtq wait 8` would give. If several have finished
+already, it takes the first one given. Leave that number out to wait for the
+next one.
+
+Without `--any`, `wait` ends when all of them have finished, and prints each as
+it does. It exits 0 only if all succeeded, and else with the code of the first
+one given that did not. After exit code 124, run the command that `rtq` prints,
+which has all the numbers.
+
 ## All commands
 
 | Command | What it does |
@@ -332,7 +349,7 @@ little below that limit, and call `rtq wait` again after exit code 124.
 | `rtq submit [options] -- <program> [args]` | Add a task and print its number |
 | `rtq run [options] -- <program> [args]` | Add a task and wait for it |
 | `rtq resubmit <number> [options]` | [Add a task again](#running-a-task-again) with some options changed |
-| `rtq wait <number> [--timeout 9m] [--follow] [--tail 20]` | Wait for a task |
+| `rtq wait <number>... [--any] [--timeout 9m] [--follow] [--tail 20]` | [Wait for tasks](#several-tasks-at-once): all of them, or with `--any` the first to finish |
 | `rtq list [--finished 5] [--json]` | Running, waiting and recently finished tasks. `rtq queue` is the same |
 | `rtq status <number> [--json]` | One task |
 | `rtq logs <number> [--tail 50]` | A task's output, all of it unless `--tail` is given |

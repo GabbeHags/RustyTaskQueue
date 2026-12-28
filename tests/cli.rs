@@ -170,6 +170,70 @@ fn tasks_take_turns_and_can_be_cancelled() {
 }
 
 #[test]
+fn wait_any_returns_when_the_first_of_the_tasks_finishes() {
+    let rtq = Rtq::new("wait-any");
+    let short = format!("{} && echo short done && exit 3", sleep_command(2));
+    let first = rtq.ok(&["submit", "--shell", &short]);
+    let second = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
+
+    // Given last, and not finished yet when the wait starts.
+    let out = rtq.run(&["wait", &second, &first, "--any"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{said}");
+    assert!(
+        said.contains(&format!("task {first} failed (exit 3)")),
+        "{said}"
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("short done"));
+    assert_ne!(rtq.state(&second), "succeeded");
+
+    let timed_out = rtq.run(&["wait", &second, "--any", "--timeout", "0"]);
+    assert_eq!(timed_out.status.code(), Some(124));
+    let said = String::from_utf8_lossy(&timed_out.stderr);
+    assert!(
+        said.contains(&format!("`rtq wait {second} --any`")),
+        "{said}"
+    );
+}
+
+#[test]
+fn wait_for_several_tasks_returns_when_all_have_finished() {
+    let rtq = Rtq::new("wait-all");
+    let failing = format!("{} && echo one done && exit 3", sleep_command(1));
+    let first = rtq.ok(&["submit", "--shell", &failing]);
+    let second = rtq.ok(&["submit", "--shell", "echo two done"]);
+
+    let out = rtq.run(&["wait", &second, &first]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(3), "{said}");
+    assert!(shown.contains("one done") && shown.contains("two done"));
+    assert_eq!(rtq.state(&second), "succeeded");
+
+    // The first one given that did not succeed decides the exit code.
+    let third = rtq.ok(&["submit", "--shell", "exit 4"]);
+    let out = rtq.run(&["wait", &second, &third, &first]);
+    assert_eq!(out.status.code(), Some(4));
+    rtq.ok(&["wait", &second, &second]);
+
+    // A failure that is known already is not forgotten by a wait that goes on.
+    let long = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
+    let timed_out = rtq.run(&["wait", &first, &long, "--timeout", "1s"]);
+    assert_eq!(timed_out.status.code(), Some(124));
+    let said = String::from_utf8_lossy(&timed_out.stderr);
+    assert!(
+        said.contains(&format!("`rtq wait {first} {long}`")),
+        "{said}"
+    );
+
+    // A number that does not exist is said at once, not after the others.
+    let started = Instant::now();
+    let unknown = rtq.run(&["wait", &long, "99"]);
+    assert_eq!(unknown.status.code(), Some(127));
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
 fn a_timed_out_wait_shows_how_far_a_running_task_has_got() {
     let rtq = Rtq::new("progress");
     // Ends on a blank line, which says nothing about how far it has got.
