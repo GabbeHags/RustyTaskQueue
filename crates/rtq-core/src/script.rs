@@ -36,6 +36,13 @@ pub struct Script {
     /// The scripts that this one calls, in the order they are first named.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<Script>,
+    /// The line of the caller that first calls this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    /// Whether the caller runs it as a process of its own, which cannot change
+    /// the caller's variables.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_process: bool,
 }
 
 impl Script {
@@ -51,6 +58,8 @@ impl Script {
             note,
             as_now: true,
             calls: Vec::new(),
+            line: None,
+            own_process: false,
         }
     }
 }
@@ -76,6 +85,8 @@ pub(crate) fn shown(task: &Task, kept: Option<Script>) -> Option<Script> {
         note: Some(note.into()),
         as_now: false,
         calls: Vec::new(),
+        line: None,
+        own_process: false,
     })
 }
 

@@ -713,35 +713,38 @@ fn what_a_task_used_is_measured_and_kept() {
 }
 
 #[test]
-fn the_view_of_one_task_lists_the_variables_it_touched() {
-    let rtq = Rtq::new("touched");
-    // A script that names one variable and gives the shell inside it another.
-    let (name, script) = if cfg!(windows) {
-        let inner = sleep_command(3);
+fn the_view_of_one_task_lists_the_variables_that_rtq_and_its_scripts_change_or_use() {
+    let rtq = Rtq::new("variables");
+    let (name, script, other, called) = if cfg!(windows) {
         (
-            "used.cmd",
-            format!("@echo %NAMED%\r\n@set ADDED=new-value\r\n@cmd /d /c \"{inner}\"\r\n"),
+            "a.cmd",
+            "@echo %NAMED%\r\n@set TWICE=first\r\n@call b.cmd\r\n@set TWICE=last\r\n",
+            "b.cmd",
+            "@set TWICE=called\r\n",
         )
     } else {
-        let inner = sleep_command(3);
         (
-            "used.sh",
-            format!("echo \"$NAMED\"\nADDED=new-value sh -c '{inner}; true'\n"),
+            "a.sh",
+            "echo \"$NAMED\"\nexport TWICE=first\n. ./b.sh\nexport TWICE=last\n",
+            "b.sh",
+            "export TWICE=called\n",
         )
     };
     std::fs::write(rtq.home.join(name), script).unwrap();
+    std::fs::write(rtq.home.join(other), called).unwrap();
     let runner: &[&str] = if cfg!(windows) {
         &["cmd", "/c"]
     } else {
         &["sh"]
     };
-    let mut args = vec!["submit", "--env", "GIVEN=a", "--"];
+    let mut args = vec!["submit", "--env", "GIVEN=a", "--secret-env", "HUSH=b", "--"];
     args.extend(runner);
     // By its path: `cmd` may be set not to look in the current folder.
     let path = rtq.home.join(name).display().to_string();
     args.push(&path);
     let out = rtq
         .command(&args)
+        .current_dir(&rtq.home)
         .env("NAMED", "seen-value")
         .env("UNUSED", "other")
         .output()
@@ -766,23 +769,23 @@ fn the_view_of_one_task_lists_the_variables_it_touched() {
     stream.read_to_string(&mut answer).unwrap();
     let task: serde_json::Value =
         serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap();
-    let touched = &task["touched"];
-    let reasons = |name: &str| {
-        let all = touched.as_array().unwrap();
-        all.iter()
-            .find(|t| t["name"] == name)
-            .map(|t| t["reasons"].to_string())
-            .unwrap_or_default()
+    let variables = task["variables"].as_array().unwrap();
+    let names: Vec<&str> = variables
+        .iter()
+        .map(|v| v["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["GIVEN", "HUSH", "NAMED", "TWICE"]);
+    let values = |at: usize| -> Vec<&str> {
+        let changes = variables[at]["changes"].as_array().unwrap();
+        changes
+            .iter()
+            .map(|c| c["value"].as_str().unwrap())
+            .collect()
     };
-    assert!(reasons("GIVEN").contains("given to the task"), "{touched}");
-    assert!(reasons("NAMED").contains("mentioned in used."), "{touched}");
-    assert!(reasons("ADDED").contains("set or changed for"), "{touched}");
-    assert_eq!(reasons("UNUSED"), "", "{touched}");
-    // What a process added is named, and its value is not kept.
-    let kept = rtq.home.join("tasks").join(&id).join("processes.json");
-    let kept = std::fs::read_to_string(kept).unwrap();
-    assert!(kept.contains(r#""ADDED""#), "{kept}");
-    assert!(!answer.contains(r#"["ADDED""#), "{answer}");
+    assert_eq!(values(0), ["a"]);
+    assert_eq!(values(1), ["****"]);
+    assert_eq!(values(3), ["first", "called", "last"]);
+    assert_eq!(variables[2]["used"].as_array().unwrap().len(), 1);
 }
 
 /// Runs real shells, as what they start and how the system writes its command

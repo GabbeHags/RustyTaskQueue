@@ -644,6 +644,8 @@ mod tests {
             note: None,
             as_now: false,
             calls,
+            line: None,
+            own_process: false,
         }
     }
 

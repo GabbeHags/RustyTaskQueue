@@ -131,12 +131,11 @@ This also hides some harmless ones, such as `GIT_AUTHOR_NAME`.
   terminal instead; the task inherits it.
 - Names are matched without regard to case on Windows, and with it on Linux.
 
-On the web page, a task's view lists the variables set with these two options or
-by an env file. Below that is a drop-down with the variables
-[the task touched](#the-variables-a-task-touched) and their values. An inherited
-one is shown as `****` if its name marks it as secret, **but any other secret you
-have in your environment is shown as it is**. Once the task has finished, only the
-names of inherited variables are kept.
+On the web page, a task's view has one list of
+[the variables that `rtq` and its scripts change or use](#the-variables-in-the-task-view).
+An inherited value is shown as `****` if its name marks it as secret, **but any
+other secret you have in your environment is shown as it is**. Once the task has
+finished, only the names of inherited variables are kept.
 
 ### Env files
 
@@ -821,29 +820,35 @@ used, numbered in the order it began to use them.
   **NVIDIA's own driver does not, so its GPUs are not measured on Linux.** What
   cannot be measured says `Not available`.
 
-### The variables a task touched
+### The variables in the task view
 
-A task often has more than a hundred variables, and few of them matter to it. The
-`Environment variables it touched` drop-down of its view lists those that seem
-to, each with why:
+The `Environment variables` drop-down of a task's view lists the variables that
+`rtq` itself, the line given with `--shell`, or a [script](#the-script-of-a-task)
+that `rtq` reads, changes or uses. A variable with several changes can be opened to see them in order, each
+with where it is made and the value as written there.
 
-- **Given:** set with `--env`, `--secret-env` or an env file.
-- **Mentioned:** its name is in the command, in a command line of one of its
-  processes, or in one of [its scripts](#the-script-of-a-task), such as `%NAME%`,
-  `$NAME`, `$env:NAME`, `os.environ["NAME"]` or `process.env.NAME`.
-- **Set or changed:** a process of the task had it, and the task was not started
-  with it or had another value of it. Only its name is kept.
-- **Known to be used:** `PATH`, and what programs such as `cargo`, `git`, `node`
-  or `python` read by themselves.
+- **`rtq`:** the env file, the folders it adds to lists such as `PATH`, `--env`
+  and `--secret-env`. These come first.
+- **The `--shell` line:** read like a script, with what the script it runs
+  changes placed where the line runs it.
+- **Changes in scripts:** assignments such as `set NAME=`, `export NAME=`,
+  `$env:NAME =`, `os.environ["NAME"] =` or `process.env.NAME =`, and removals
+  such as `unset NAME`. A plain `NAME=value` of `sh` counts when the name is an
+  environment variable.
+- **Uses in scripts:** mentions such as `%NAME%`, `$NAME` or `$env:NAME`. In
+  batch and `sh` scripts only names that the task was given or that are changed
+  are listed, as other names are often the script's own.
 
-**This is a guess.** Nothing tells `rtq` what a program reads from its
-environment. A variable that a program reads by itself, and that `rtq` does not
-know of, is missing, and the web page shows it nowhere else. A name in a comment
-counts too. A process that is over before its environment can be read adds
-nothing.
+The order is that of the text, with the changes of a called script placed where
+it is first called. **It does not prove what ran:** a line in a branch that was
+not taken, or in a comment, may count, a loop shows once, and a name that a
+script builds while running is missed. A change in a script run as its own
+process, such as with `cmd /c`, is marked: it does not reach the caller.
+`setlocal` and subshells are not followed.
 
-On Windows, `rtq` reads the environment of a task's processes out of their
-memory, as process viewers do. A variable that was removed is not listed.
+What processes do by themselves is left out, as are the variables that programs
+such as `cargo` or `git` read without being told to. So is a command given after
+`--`, unless it runs a script.
 
 ## The tray icon
 

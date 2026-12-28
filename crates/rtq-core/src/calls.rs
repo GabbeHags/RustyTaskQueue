@@ -59,7 +59,7 @@ impl Walk {
         // The folder as it was before each `pushd` and `setlocal`.
         let mut pushed = Vec::new();
         let mut local = Vec::new();
-        for line in lines(&text, dialect) {
+        for (number, line) in numbered_lines(&text, dialect) {
             for words in statements(&line, dialect) {
                 let first = words[0].trim_start_matches('@').to_ascii_lowercase();
                 let before = (ctx.moved, changed);
@@ -89,6 +89,7 @@ impl Walk {
                     continue;
                 };
                 let carries = carries(&words, dialect, &target);
+                let own_process = !shares_variables(&words, dialect, &target);
                 let name = match &target.file {
                     Ok(file) => file.display().to_string(),
                     Err(_) => target.word.clone(),
@@ -110,7 +111,9 @@ impl Walk {
                         full = true;
                     } else {
                         self.count += 1;
-                        script.calls.push(self.child(target, name, &ctx, depth + 1));
+                        let mut child = self.child(target, name, &ctx, depth + 1);
+                        (child.line, child.own_process) = (Some(number), own_process);
+                        script.calls.push(child);
                     }
                 }
                 let moves = identity.and_then(|identity| self.seen.get(&identity));
@@ -130,6 +133,8 @@ impl Walk {
             note: Some(note),
             as_now: self.as_now,
             calls: Vec::new(),
+            line: None,
+            own_process: false,
         }
     }
 
@@ -212,6 +217,20 @@ fn carries(words: &[String], dialect: Dialect, target: &Target) -> bool {
     }
 }
 
+/// Whether the called script changes the variables of whoever calls it.
+fn shares_variables(words: &[String], dialect: Dialect, target: &Target) -> bool {
+    if carries(words, dialect, target) {
+        return true;
+    }
+    // Without `call` the batch file goes on in the same `cmd`.
+    let first = words[0].trim_start_matches('@').to_ascii_lowercase();
+    let file = first.rsplit(['/', '\\']).next().unwrap_or_default();
+    dialect == Dialect::Cmd
+        && target.file.as_ref().ok().and_then(|file| dialect_of(file)) == Some(Dialect::Cmd)
+        && !matches!(file, "cmd" | "cmd.exe")
+        && wrappers::inner(words, dialect).words == words
+}
+
 /// The commands of one line of a script, each without its conditions, and with
 /// what `eval` and `Invoke-Expression` are given read as commands too.
 pub(crate) fn statements(line: &str, dialect: Dialect) -> Vec<Vec<String>> {
@@ -248,6 +267,12 @@ pub(crate) fn statements(line: &str, dialect: Dialect) -> Vec<Vec<String>> {
 /// The lines of a script that may run something, with the ways to name its own
 /// folder replaced by `OWN`.
 pub(crate) fn lines(text: &str, dialect: Dialect) -> Vec<String> {
+    let lines = numbered_lines(text, dialect).into_iter();
+    lines.map(|(_, line)| line).collect()
+}
+
+/// `lines`, each with the number of the line that ends it.
+fn numbered_lines(text: &str, dialect: Dialect) -> Vec<(usize, String)> {
     let continuation = match dialect {
         Dialect::Cmd => '^',
         Dialect::PowerShell => '`',
@@ -257,7 +282,7 @@ pub(crate) fn lines(text: &str, dialect: Dialect) -> Vec<String> {
     let mut line = String::new();
     // The line that ends a block of text, which is not code.
     let mut until: Option<String> = None;
-    for raw in text.lines() {
+    for (at, raw) in text.lines().enumerate() {
         if let Some(end) = &until {
             let trimmed = raw.trim_start();
             let ended = match end.as_str() {
@@ -301,7 +326,7 @@ pub(crate) fn lines(text: &str, dialect: Dialect) -> Vec<String> {
             }
             _ => until = here_document(&done),
         }
-        lines.push(own_folder(&done, dialect));
+        lines.push((at + 1, own_folder(&done, dialect)));
     }
     lines
 }
