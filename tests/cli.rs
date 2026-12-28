@@ -381,6 +381,71 @@ fn the_script_of_a_task_is_kept_as_it_was_when_it_started() {
 }
 
 #[test]
+fn the_env_file_of_a_task_is_kept_without_comments_and_secrets() {
+    let rtq = Rtq::new("env-file-view");
+    let file = rtq.home.join("build.env");
+    write_env(
+        &file,
+        "# MY_TOKEN=in-comment\nPLAIN=first\nMY_TOKEN=file-hidden\nOVERRIDDEN=from-file\n",
+    );
+    let blocker = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
+    let id = rtq.ok(&[
+        "submit",
+        "--env-file",
+        "build.env",
+        "--secret-env",
+        "OVERRIDDEN=typed-hidden",
+        "--shell",
+        "echo",
+    ]);
+    // Later changes do not reach the task.
+    write_env(&file, "PLAIN=second\n");
+
+    let url = rtq.ok(&["web", "--print"]);
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let shown = |id: &str| -> serde_json::Value {
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "GET /api/env-file/{id} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str(body).unwrap()
+    };
+    let text = "PLAIN=first\nMY_TOKEN=****\nOVERRIDDEN=****\n";
+    assert_eq!(shown(&id)["text"], text);
+    assert!(shown(&id)["path"].as_str().unwrap().ends_with("build.env"));
+    assert!(shown(&blocker).is_null());
+
+    // Run again, it keeps the copy rather than reading the file.
+    let again = rtq.ok(&["resubmit", &id, "--secret-env", "PLAIN=now-hidden"]);
+    assert_eq!(
+        shown(&again)["text"],
+        "PLAIN=****\nMY_TOKEN=****\nOVERRIDDEN=****\n"
+    );
+    assert_eq!(shown(&id)["text"], text);
+
+    // A named file is shown in its place.
+    let named = rtq.ok(&["resubmit", &again, "--env-file", "build.env"]);
+    assert_eq!(shown(&named)["text"], "PLAIN=second\n");
+
+    let tasks = rtq.home.join("tasks").join(&id);
+    let kept = std::fs::read_to_string(tasks.join("env_file.json")).unwrap();
+    let saved = std::fs::read_to_string(tasks.join("task.json")).unwrap();
+    for hidden in ["in-comment", "file-hidden"] {
+        assert!(
+            !kept.contains(hidden) && !saved.contains(hidden),
+            "{hidden}"
+        );
+    }
+    assert!(!saved.contains("\"env_file\""), "{saved}");
+    rtq.ok(&["cancel", &blocker]);
+}
+
+#[test]
 fn cancelling_while_stopped_does_not_start_the_queue() {
     let rtq = Rtq::new("offline");
     let first = rtq.ok(&["submit", "--shell", &sleep_command(30)]);

@@ -71,6 +71,11 @@
   <summary></summary>
   <dl></dl>
 </details>
+<details id="task-env-file" hidden>
+  <summary></summary>
+  <p class="meta"></p>
+  <pre></pre>
+</details>
 <details id="task-script" hidden>
   <summary></summary>
   <p class="meta"></p>
@@ -418,6 +423,19 @@ function update(view, parent, fresh) {
   dropUpTo(null);
 }
 
+// Also apart from the facts, so that it stays open.
+function fillEnvFile(file) {
+  const box = $('task-env-file');
+  box.hidden = file === null;
+  if (file === null) return;
+  box.querySelector('summary').textContent = 'Env file ' + file.path.split(/[\\/]/).pop();
+  box.querySelector('p').textContent = file.path + ', as it was when the task was added. ' +
+    (file.text ? 'Only its variables are kept.' : 'It sets no variables.');
+  const text = box.querySelector('pre');
+  text.hidden = file.text === '';
+  text.textContent = file.text;
+}
+
 // Kept apart from the facts, which are redrawn while the task runs: that would
 // close it again.
 function fillScript(view, script) {
@@ -492,6 +510,12 @@ async function refreshTask() {
     // The state is read before the log, so a finished task's log is complete.
     const log = t.started_ms === null ? null : await fetch('/log/' + view.id + '?from=' + view.read, { cache: 'no-store' });
     const bytes = log?.ok ? await log.arrayBuffer() : new ArrayBuffer(0);
+    // The env file was copied when the task was added, so it is asked for once.
+    let envFile;
+    if (!view.envFileKept) {
+      const answer = await fetch('/api/env-file/' + view.id, { cache: 'no-store' });
+      if (answer.ok) envFile = await answer.json();
+    }
     // A waiting task's script may still change; after that it is the copy.
     let script;
     if (!view.scriptKept) {
@@ -499,6 +523,10 @@ async function refreshTask() {
       if (answer.ok) script = await answer.json();
     }
     if (view !== openTask) return;
+    if (envFile !== undefined) {
+      fillEnvFile(envFile);
+      view.envFileKept = true;
+    }
     if (script !== undefined) {
       fillScript(view, script);
       view.scriptKept = t.state !== 'queued' && !script?.as_now;
@@ -535,8 +563,10 @@ function show(id) {
   openTask = id === null ? null : { id, read: 0, done: false, busy: false, stale: false, follow: false, decoder: new TextDecoder() };
   for (const part of ['task-head', 'task-facts', 'task-log', 'task-log-note']) $(part).replaceChildren();
   $('task-log').hidden = $('task-log-link').hidden = true;
-  $('task-env').hidden = $('task-script').hidden = true;
-  $('task-env').open = $('task-script').open = false;
+  for (const part of ['task-env', 'task-env-file', 'task-script']) {
+    $(part).hidden = true;
+    $(part).open = false;
+  }
   if (id !== null) {
     $('task-log-link').href = '/log/' + id;
     refreshTask();

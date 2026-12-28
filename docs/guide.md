@@ -167,6 +167,10 @@ something else. Name it with `--env-file .env` if you want it.
   reach that task.
 - If the chosen file cannot be read, or has a line of another form, the task is
   not added.
+- On the web page, a task's view has an `Env file` drop-down with the file's full
+  path. It shows the variables as they were read when the task was added, one
+  `NAME=VALUE` line each, without comments. A hidden value is `****` there and is
+  not written into that copy.
 - A `.rtq.env` that came with a folder can set any variable, `PATH` included.
   Look at it before you run tasks in a folder that you do not trust.
 
@@ -208,7 +212,8 @@ The environment depends on whether the task has ended:
 
 An [env file](#env-files) is not looked for again, as its variables are already
 among the old ones. With `--env-file <path>`, that file is read and its variables
-are added over the old ones, also over those the old task got from `--env`. It can
+are added over the old ones, also over those the old task got from `--env`. The new
+task's view then shows that file, and otherwise the old task's. It can
 give hidden values of an ended task again. Variables of the earlier file that are
 not in the new one stay.
 
@@ -484,6 +489,7 @@ Everything is in the folder `.rtq` in your home folder:
 | `history.jsonl` | Run times of successful tasks |
 | `tasks/<number>/output.log` | A task's output, normal and error output together |
 | `tasks/<number>/task.json` | What was asked and how it went |
+| `tasks/<number>/env_file.json` | The variables of [its env file](#env-files), if it had one, hidden values left out |
 | `tasks/<number>/script.json` | A copy of [the script it ran](#the-script-of-a-task), if it named one |
 
 Nothing is deleted unless you set a [limit](#settings).

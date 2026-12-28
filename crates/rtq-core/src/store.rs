@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::lookup::FileCopy;
 use crate::model::Task;
 use crate::sched;
 use crate::script::Script;
@@ -236,6 +237,20 @@ impl Store {
 
     pub fn load_script(&self, id: u64) -> Option<Script> {
         let bytes = fs::read(self.script_path(id)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn env_file_path(&self, id: u64) -> PathBuf {
+        self.task_dir(id).join("env_file.json")
+    }
+
+    /// Keeps the env file of a task. Like the script, it is in the task's folder.
+    pub fn save_env_file(&self, id: u64, file: &FileCopy) -> Result<()> {
+        write_replace(&self.env_file_path(id), &serde_json::to_vec(file)?)
+    }
+
+    pub fn load_env_file(&self, id: u64) -> Option<FileCopy> {
+        let bytes = fs::read(self.env_file_path(id)).ok()?;
         serde_json::from_slice(&bytes).ok()
     }
 
