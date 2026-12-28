@@ -3,17 +3,49 @@
 
 use anyhow::{Context, Result};
 use regex_lite::Regex;
+use serde::{Deserialize, Serialize};
 
 use crate::lookup::Found;
 
-/// The first pattern in the file that matches the command line. The file has one
-/// regular expression on each line; empty lines and lines starting with `#` are
-/// skipped.
-pub(crate) fn matching(file: &Found, command: &str) -> Result<Option<String>> {
+/// A larger file is not kept, so that a task cannot fill the disk or the page.
+const LIMIT: usize = 256 * 1024;
+
+/// The refusal file that a command was checked against, as it was then.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refusal {
+    pub path: String,
+    /// `None` when the file is too large to keep.
+    pub text: Option<String>,
+    /// The task was added with `--force`.
+    pub forced: bool,
+    /// The line, counted from 1, of the pattern that matched.
+    pub matched: Option<usize>,
+}
+
+impl Refusal {
+    pub(crate) fn new(file: &Found, forced: bool, matched: Option<usize>) -> Refusal {
+        let text = without_mark(&file.text);
+        Refusal {
+            path: file.path.display().to_string(),
+            text: (text.len() <= LIMIT).then(|| text.to_string()),
+            forced,
+            matched,
+        }
+    }
+}
+
+/// Editors and Windows PowerShell like to start a file with a byte order mark,
+/// which would become part of the first pattern.
+fn without_mark(text: &str) -> &str {
+    text.trim_start_matches('\u{feff}')
+}
+
+/// The first pattern in the file that matches the command line, with its line
+/// number. The file has one regular expression on each line; empty lines and
+/// lines starting with `#` are skipped.
+pub(crate) fn matching(file: &Found, command: &str) -> Result<Option<(usize, String)>> {
     let mut found = None;
-    // Editors and Windows PowerShell like to start a file with a byte order
-    // mark, which would become part of the first pattern.
-    let lines = file.text.trim_start_matches('\u{feff}').lines().enumerate();
+    let lines = without_mark(&file.text).lines().enumerate();
     for (number, line) in lines {
         let pattern = line.trim();
         if pattern.is_empty() || pattern.starts_with('#') {
@@ -29,7 +61,7 @@ pub(crate) fn matching(file: &Found, command: &str) -> Result<Option<String>> {
             )
         })?;
         if found.is_none() && regex.is_match(command) {
-            found = Some(pattern.to_string());
+            found = Some((number + 1, pattern.to_string()));
         }
     }
     Ok(found)
@@ -39,7 +71,7 @@ pub(crate) fn matching(file: &Found, command: &str) -> Result<Option<String>> {
 mod tests {
     use super::*;
 
-    fn check(text: &str, command: &str) -> Result<Option<String>> {
+    fn check(text: &str, command: &str) -> Result<Option<(usize, String)>> {
         let file = Found {
             path: "refused".into(),
             text: text.into(),
@@ -51,10 +83,10 @@ mod tests {
     fn a_pattern_matches_anywhere_unless_it_is_anchored() {
         let text = "\u{feff}--all-targets\r\n# cargo\r\n\r\n  ^cargo build$  \r\n";
         let found = |command| check(text, command).unwrap();
-        assert_eq!(found("cargo build").as_deref(), Some("^cargo build$"));
+        assert_eq!(found("cargo build"), Some((4, "^cargo build$".into())));
         assert_eq!(
-            found("cargo test --all-targets").as_deref(),
-            Some("--all-targets")
+            found("cargo test --all-targets"),
+            Some((1, "--all-targets".into()))
         );
         assert_eq!(found("cargo build -p rtq-core"), None);
     }

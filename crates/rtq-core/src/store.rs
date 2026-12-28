@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::deny::Refusal;
 use crate::lookup::FileCopy;
 use crate::model::Task;
 use crate::sched;
@@ -251,6 +252,21 @@ impl Store {
 
     pub fn load_env_file(&self, id: u64) -> Option<FileCopy> {
         let bytes = fs::read(self.env_file_path(id)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn refusal_path(&self, id: u64) -> PathBuf {
+        self.task_dir(id).join("refusal.json")
+    }
+
+    /// Keeps the refusal file that a task was checked against. Like the script,
+    /// it counts toward `keep_logs_gb` and is removed with the task.
+    pub fn save_refusal(&self, id: u64, refusal: &Refusal) -> Result<()> {
+        write_replace(&self.refusal_path(id), &serde_json::to_vec(refusal)?)
+    }
+
+    pub fn load_refusal(&self, id: u64) -> Option<Refusal> {
+        let bytes = fs::read(self.refusal_path(id)).ok()?;
         serde_json::from_slice(&bytes).ok()
     }
 

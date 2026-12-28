@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::deny;
+use crate::deny::{self, Refusal};
 use crate::envfile;
 use crate::ipc::{self, Request, Response};
 use crate::lookup::{self, FileCopy};
@@ -244,15 +244,22 @@ fn build_spec(
     }
     // The file is read even with `force`: one that was chosen but cannot be
     // read is an error either way.
-    if let Some(file) = lookup::find(options.deny_file.as_deref(), &cwd, DENY_FILE, deny_setting)?
-        && let Some(pattern) = deny::matching(&file, &command.join(" "))?
-        && !options.force
-    {
-        bail!(
-            "refused: the command matches `{pattern}` in {}; --force adds it anyway",
-            file.path.display()
-        );
-    }
+    let refusal = match lookup::find(options.deny_file.as_deref(), &cwd, DENY_FILE, deny_setting)? {
+        Some(file) => {
+            let matched = deny::matching(&file, &command.join(" "))?;
+            if let Some((_, pattern)) = &matched
+                && !options.force
+            {
+                bail!(
+                    "refused: the command matches `{pattern}` in {}; --force adds it anyway",
+                    file.path.display()
+                );
+            }
+            let line = matched.map(|(line, _)| line);
+            Some(Refusal::new(&file, options.force, line))
+        }
+        None => None,
+    };
     let project = project::detect(&cwd);
     let key = options
         .key
@@ -291,6 +298,7 @@ fn build_spec(
         rtq_command: options.rtq_command,
         rtq_options: options.rtq_options,
         env_file,
+        refusal,
     })
 }
 

@@ -962,6 +962,52 @@ fn the_refusal_file_comes_from_the_folder_and_else_from_the_settings() {
 }
 
 #[test]
+fn the_refusal_file_of_a_task_is_kept_as_it_was_when_it_was_added() {
+    let rtq = Rtq::new("deny-view");
+    let file = rtq.home.join(".rtq-deny");
+    let plain = rtq.ok(&["submit", "--shell", "echo before"]);
+    std::fs::write(&file, "# why it is refused\nslow\n").unwrap();
+    let allowed = rtq.ok(&["submit", "--shell", "echo quick"]);
+    let forced = rtq.ok(&["submit", "--force", "--shell", "echo slow"]);
+    let url = rtq.ok(&["web", "--print"]);
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let get = |path: String| {
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer.split_once("\r\n\r\n").unwrap().1.to_string()
+    };
+    std::fs::remove_file(&file).unwrap();
+    let refusal = |id: &str| -> serde_json::Value {
+        serde_json::from_str(&get(format!("/api/refusal/{id}"))).unwrap()
+    };
+
+    assert!(refusal(&plain).is_null());
+    let kept = refusal(&allowed);
+    assert_eq!(kept["text"], "# why it is refused\nslow\n");
+    assert!(kept["path"].as_str().unwrap().ends_with(".rtq-deny"));
+    assert_eq!(kept["forced"], false);
+    assert!(kept["matched"].is_null());
+    assert_eq!(refusal(&forced)["forced"], true);
+    assert_eq!(refusal(&forced)["matched"], 2);
+    // Only the route for the copy has it.
+    for path in [format!("/api/task/{allowed}"), "/api/queue".into()] {
+        assert!(!get(path).contains("why it is refused"));
+    }
+    let task = rtq.home.join("tasks").join(&allowed).join("task.json");
+    assert!(
+        !std::fs::read_to_string(task)
+            .unwrap()
+            .contains("why it is refused")
+    );
+}
+
+#[test]
 fn a_task_that_is_added_again_is_checked_again() {
     let rtq = Rtq::new("deny-resubmit");
     let blocker = rtq.ok(&["submit", "--shell", &sleep_command(30)]);

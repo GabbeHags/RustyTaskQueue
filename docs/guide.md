@@ -254,6 +254,10 @@ A task takes one file, the first of these. Files are never merged.
 - If the chosen file cannot be read, or has a bad pattern, the task is not added,
   also with `--force`.
 
+The web page shows the file in the view of the task, as it was when the task was
+added. For a task added with `--force`, it says so and marks the first pattern
+that matched. A copy larger than 256 KB is not kept.
+
 This guards against mistakes. It is not a security boundary: what a script does is
 not seen, and anyone who adds tasks can use `--force` or another file.
 
@@ -490,6 +494,7 @@ Everything is in the folder `.rtq` in your home folder:
 | `tasks/<number>/output.log` | A task's output, normal and error output together |
 | `tasks/<number>/task.json` | What was asked and how it went |
 | `tasks/<number>/env_file.json` | The variables of [its env file](#env-files), if it had one, hidden values left out |
+| `tasks/<number>/refusal.json` | A copy of the [refusal file](#refusing-commands) it was checked against, if there was one |
 | `tasks/<number>/script.json` | A copy of [the script it ran](#the-script-of-a-task), if it named one |
 
 Nothing is deleted unless you set a [limit](#settings).

@@ -160,6 +160,14 @@ fn env_file(daemon: &Daemon, id: &str) -> ResponseBox {
     }
 }
 
+/// The refusal file a task was checked against; `null` if there was none.
+fn refusal(daemon: &Daemon, id: &str) -> ResponseBox {
+    match id.parse::<u64>() {
+        Ok(id) => json(&daemon.refusal(id)),
+        Err(_) => text(404, "not found"),
+    }
+}
+
 /// The output of a task, read from disk as it is sent. `12?from=300` leaves out
 /// the first 300 bytes, so a growing log need not be sent again.
 fn log(daemon: &Daemon, path: &str) -> ResponseBox {
@@ -229,6 +237,9 @@ fn answer(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> Respon
         }
         (Method::Get, url) if url.starts_with("/api/script/") => {
             script(daemon, &url["/api/script/".len()..])
+        }
+        (Method::Get, url) if url.starts_with("/api/refusal/") => {
+            refusal(daemon, &url["/api/refusal/".len()..])
         }
         (Method::Get, url) if url.starts_with("/log/") => log(daemon, &url["/log/".len()..]),
         (Method::Get, "/api/instance") => json(&serde_json::json!({ "pid": std::process::id() })),
