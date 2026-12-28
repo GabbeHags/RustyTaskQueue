@@ -25,7 +25,7 @@
   .meta { font-size: .85rem; overflow-wrap: anywhere; }
   h1 .meta { font-weight: normal; }
   .badge { color: var(--late); font-weight: 600; }
-  .resubmit { border: 1px solid var(--line); border-radius: 4px; padding: 0 .35rem; font-size: .8rem; font-weight: normal; color: var(--muted); white-space: nowrap; }
+  .resubmit, .priority { border: 1px solid var(--line); border-radius: 4px; padding: 0 .35rem; font-size: .8rem; font-weight: normal; color: var(--muted); white-space: nowrap; }
   progress { width: 100%; height: .4rem; margin-top: .4rem; }
   .warn { color: var(--late); }
   .card { cursor: pointer; }
@@ -167,6 +167,7 @@ function card(t, position) {
   const name = el('div');
   name.append(title);
   if (t.resubmit_of !== null) name.append(' ', el('span', 'resubmit', 'resubmit of #' + t.resubmit_of));
+  if (t.priority === 'low') name.append(' ', el('span', 'priority', 'low priority'));
   top.append(name);
   // The whole card opens the task, except where it has a link of its own.
   c.addEventListener('click', event => {
@@ -816,6 +817,7 @@ function facts(t) {
     ['Worktree', t.worktree],
     ['Branch', t.branch],
     ['Needs', t.needs.join(', ')],
+    ['Priority', t.priority === 'low' ? 'low' : null],
     ['Added', when(t.submitted_ms)],
     ['Started', when(t.started_ms)],
     ['Finished', when(t.finished_ms)],

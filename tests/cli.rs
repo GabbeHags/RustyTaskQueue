@@ -238,6 +238,36 @@ fn history_gives_the_next_estimate_and_survives_a_restart() {
 }
 
 #[test]
+fn a_low_priority_task_starts_after_a_normal_one_added_later() {
+    let rtq = Rtq::new("low-priority");
+    let blocker = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
+    rtq.until(&blocker, "running");
+    let command = sleep_command(1);
+    let low = rtq.ok(&["submit", "--priority", "low", "--shell", &command]);
+    let normal = rtq.ok(&["submit", "--shell", &command]);
+
+    let said = rtq.ok(&["status", &low]);
+    assert!(said.contains("queued at position 2,"), "{said}");
+    assert!(said.contains(", low priority"), "{said}");
+    assert!(said.contains("priority: low"), "{said}");
+
+    // Resubmitting keeps it, unless it is said otherwise.
+    let again = rtq.ok(&["resubmit", &low]);
+    let view: serde_json::Value =
+        serde_json::from_str(&rtq.ok(&["status", &again, "--json"])).unwrap();
+    assert_eq!(view["priority"], "low");
+
+    rtq.ok(&["cancel", &blocker]);
+    rtq.ok(&["wait", &again]);
+    let started = |id: &str| -> u64 {
+        let view: serde_json::Value =
+            serde_json::from_str(&rtq.ok(&["status", id, "--json"])).unwrap();
+        view["started_ms"].as_u64().unwrap()
+    };
+    assert!(started(&normal) < started(&again));
+}
+
+#[test]
 fn rtqs_own_estimate_is_kept_from_when_the_task_was_added() {
     let rtq = Rtq::new("own-estimate");
     let command = sleep_command(1);

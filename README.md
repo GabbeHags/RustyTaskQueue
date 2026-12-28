@@ -60,6 +60,7 @@ Options for `submit` and `run`:
 | `--name` | A short title for the queue |
 | `--estimate 5m` | Your guess of the run time |
 | `--needs cpu,gpu,disk` | What the task is heavy on. Shown now; separate locks may use it later |
+| `--priority low` | Start it only when no normal task is waiting |
 | `--cwd <dir>` | Folder to run in |
 | `--shell "<line>"` | Run a command line through `cmd` (or `sh`) instead of a program |
 | `--key <text>` | Tasks with the same key share run time history |
@@ -124,6 +125,10 @@ Only one task runs at a time. The setting `order` decides which is next:
   counts against its expected time (`aging`), so long tasks do get their turn.
 - `fifo`: first in, first out.
 
+A task added with `--priority low` starts only when no normal task is waiting,
+in either order. Waiting does not raise it, so it can wait for as long as normal
+tasks keep arriving.
+
 The expected time is `--estimate` if given, else the median of the last five
 successful runs with the same key, else unknown. Unknown tasks rank in the middle.
 By default the key is the repository, the folder inside it and the command, so
@@ -169,8 +174,8 @@ the same events with `rtq events`, one line of JSON for each. See
 `aging` stops long tasks from waiting forever when the order is `shortest`.
 Each minute a task waits counts as this many minutes off its expected time, which
 moves it forward in the queue. Higher favours tasks that have waited long, lower
-favours short tasks, and `0` turns it off. It has no effect when the order is
-`fifo`.
+favours short tasks, and `0` turns it off. It has no effect on low priority
+tasks, or when the order is `fifo`.
 
 Over `keep_logs_gb`, the tasks that finished longest ago are deleted with their
 logs until the rest fit, within seconds of going over, though never sooner than

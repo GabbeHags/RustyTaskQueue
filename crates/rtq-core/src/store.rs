@@ -77,11 +77,12 @@ pub struct Setting {
 const ORDERS: &[(&str, &str)] = &[
     (
         "shortest",
-        "The task with the shortest expected time starts first. Waiting raises a task's priority.",
+        "The task with the shortest expected time starts first. Waiting moves a task forward. Low priority tasks come after all others.",
     ),
     (
         "fifo",
-        "First in, first out: tasks start in the order they were added.",
+        "First in, first out: tasks start in the order they were added, low priority ones after \
+         all others.",
     ),
 ];
 
@@ -122,8 +123,8 @@ impl Config {
                 "Stops long tasks from waiting forever when the order is shortest first. Each minute \
                  a task waits counts as this many minutes off its expected time, which moves it \
                  forward in the queue. 1 is the default. Higher favours tasks that have waited long, \
-                 lower favours short tasks, and 0 turns it off. Has no effect when the order is \
-                 first in, first out.",
+                 lower favours short tasks, and 0 turns it off. Has no effect on low priority tasks, \
+                 or when the order is first in, first out.",
             ),
             setting(
                 "web_port",

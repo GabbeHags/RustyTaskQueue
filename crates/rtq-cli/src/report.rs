@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rtq_core::client::{position, snapshot};
-use rtq_core::model::{State, format_secs};
+use rtq_core::model::{Priority, State, format_secs};
 use rtq_core::sched::{Source, View};
 use rtq_core::store::Store;
 
@@ -27,6 +27,11 @@ pub fn describe(view: &View, position: Option<usize>) -> String {
         Some(secs) => format!("{} ({:?})", format_secs(secs), view.source).to_lowercase(),
         None => "unknown time".into(),
     };
+    // Said while it is not over, as it explains the place in the queue.
+    let priority = match view.priority {
+        Priority::Low => ", low priority",
+        Priority::Normal => "",
+    };
     match view.state {
         State::Queued => {
             let place = position.map_or(String::new(), |p| format!(" at position {p}"));
@@ -35,7 +40,7 @@ pub fn describe(view: &View, position: Option<usize>) -> String {
                 secs if view.starts_in_at_least => format!("in at least {}", format_secs(secs)),
                 secs => format!("in ~{}", format_secs(secs)),
             };
-            format!("queued{place}, starts {start}, expected to run {estimate}")
+            format!("queued{place}, starts {start}, expected to run {estimate}{priority}")
         }
         State::Running => {
             let late = if view.late {
@@ -44,7 +49,7 @@ pub fn describe(view: &View, position: Option<usize>) -> String {
                 String::new()
             };
             format!(
-                "running for {} of {estimate}{late}",
+                "running for {} of {estimate}{late}{priority}",
                 format_secs(view.run_secs.unwrap_or(0))
             )
         }

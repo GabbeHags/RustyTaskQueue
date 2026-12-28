@@ -14,7 +14,7 @@ use crate::deny::{self, Refusal};
 use crate::envfile::{self, Change};
 use crate::ipc::{self, Request, Response};
 use crate::lookup::{self, FileCopy};
-use crate::model::{HIDDEN, Resource, Spec, State, Task, is_secret_name, now_ms};
+use crate::model::{HIDDEN, Priority, Resource, Spec, State, Task, is_secret_name, now_ms};
 use crate::project;
 use crate::sched::{self, Snapshot};
 use crate::store::{DaemonInfo, Store};
@@ -73,6 +73,8 @@ pub struct SubmitOptions {
     pub name: Option<String>,
     pub needs: Vec<Resource>,
     pub estimate_secs: Option<u64>,
+    /// Normal for a new task when not given.
+    pub priority: Option<Priority>,
     pub key: Option<String>,
     /// A file of variables for the command, instead of the one that would be
     /// found.
@@ -207,6 +209,7 @@ fn inherit(given: SubmitOptions, old: &Spec) -> SubmitOptions {
             given.needs
         },
         estimate_secs: given.estimate_secs.or(old.estimate_secs),
+        priority: given.priority.or(Some(old.priority)),
         key: given
             .key
             .or_else(|| Some(old.key.clone()).filter(|k| *k != made)),
@@ -352,6 +355,7 @@ fn build_spec(
         name: options.name,
         needs: options.needs,
         estimate_secs: options.estimate_secs,
+        priority: options.priority.unwrap_or_default(),
         key,
         worktree: project.worktree.map(|p| p.display().to_string()),
         branch: project.branch,
@@ -627,8 +631,8 @@ pub fn position(snapshot: &Snapshot, id: u64) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BTreeMap, Env, FileCopy, HIDDEN, Resource, Spec, SubmitOptions, add_variable, build_spec,
-        inherit, old_env, prepend, project, set_variable, stop_warning,
+        BTreeMap, Env, FileCopy, HIDDEN, Priority, Resource, Spec, SubmitOptions, add_variable,
+        build_spec, inherit, old_env, prepend, project, set_variable, stop_warning,
     };
 
     fn nothing_given() -> SubmitOptions {
@@ -639,6 +643,7 @@ mod tests {
             name: None,
             needs: Vec::new(),
             estimate_secs: None,
+            priority: None,
             key: None,
             env_file: None,
             env: Vec::new(),
@@ -667,6 +672,7 @@ mod tests {
         assert_eq!(same.shell.as_deref(), Some("echo old"));
         assert_eq!(same.needs, [Resource::Cpu]);
         assert_eq!(same.estimate_secs, Some(60));
+        assert_eq!(same.priority, Some(Priority::Normal));
         assert_eq!(same.key, None);
 
         let given = SubmitOptions {
@@ -680,6 +686,14 @@ mod tests {
             (None, vec!["tool".into()])
         );
         assert_eq!(changed.estimate_secs, Some(5));
+
+        old.priority = Priority::Low;
+        assert_eq!(inherit(nothing_given(), &old).priority, Some(Priority::Low));
+        let given = SubmitOptions {
+            priority: Some(Priority::Normal),
+            ..nothing_given()
+        };
+        assert_eq!(inherit(given, &old).priority, Some(Priority::Normal));
 
         old.key = "mine".into();
         assert_eq!(inherit(nothing_given(), &old).key.as_deref(), Some("mine"));

@@ -14,7 +14,7 @@ use clap::parser::ValueSource;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use rtq_core::client::{self, SubmitOptions};
 use rtq_core::daemon;
-use rtq_core::model::{HIDDEN, Resource, State, is_secret_name, parse_duration};
+use rtq_core::model::{HIDDEN, Priority, Resource, State, is_secret_name, parse_duration};
 use rtq_core::store::Store;
 
 use out::{say, tell};
@@ -36,6 +36,21 @@ impl From<Need> for Resource {
         }
     }
 }
+#[derive(Clone, Copy, ValueEnum)]
+enum Urgency {
+    Normal,
+    Low,
+}
+
+impl From<Urgency> for Priority {
+    fn from(urgency: Urgency) -> Priority {
+        match urgency {
+            Urgency::Normal => Priority::Normal,
+            Urgency::Low => Priority::Low,
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "rtq",
@@ -58,6 +73,9 @@ struct TaskArgs {
     /// What the task is heavy on
     #[arg(long, value_delimiter = ',')]
     needs: Vec<Need>,
+    /// A low task starts only when no normal one is waiting
+    #[arg(long)]
+    priority: Option<Urgency>,
     /// Folder to run in (default: the current one)
     #[arg(long)]
     cwd: Option<PathBuf>,
@@ -212,6 +230,7 @@ fn options(task: TaskArgs) -> SubmitOptions {
         name: task.name,
         needs: task.needs.into_iter().map(Resource::from).collect(),
         estimate_secs: task.estimate,
+        priority: task.priority.map(Priority::from),
         key: task.key,
         env_file: task.env_file,
         env: task.env,
@@ -396,6 +415,9 @@ fn execute(command: Commands) -> Result<i32> {
                 say!("folder:  {}", view.cwd);
                 if let Some(branch) = &view.branch {
                     say!("branch:  {branch}");
+                }
+                if view.priority == Priority::Low {
+                    say!("priority: low");
                 }
                 say!("log:     {}", view.log);
                 for line in report::estimate_lines(view) {
