@@ -17,6 +17,7 @@ use crate::estimate;
 use crate::events::{Event, Events, Kind, Next, Subscription};
 use crate::graph::{self, Graph};
 use crate::ipc::{self, Request, Response};
+use crate::journal::{self, Chunk, Cursor, Journal, Level};
 use crate::launch;
 use crate::lookup::FileCopy;
 use crate::model::{OwnEstimates, Spec, State, Task, now_ms};
@@ -106,6 +107,12 @@ struct Seen {
     waiting: Vec<u64>,
     /// The settings as one text, to compare.
     settings: String,
+    /// The settings one by one, to say which changed.
+    values: Vec<(&'static str, String)>,
+    /// Why the settings could not be read.
+    settings_error: Option<String>,
+    /// What tidying failed at, which would otherwise be said every time.
+    tidy_failed: BTreeSet<String>,
 }
 
 impl Core {
@@ -130,6 +137,28 @@ fn settings_text(config: &Config) -> String {
     toml::to_string(config).unwrap_or_default()
 }
 
+fn setting_values(config: &Config) -> Vec<(&'static str, String)> {
+    let settings = config.settings().into_iter();
+    settings.map(|s| (s.key, s.value)).collect()
+}
+
+/// What an event says in the log; `None` for those that say nothing rtq did.
+fn described(event: &Event) -> Option<String> {
+    let id = event.id.unwrap_or_default();
+    Some(match event.event {
+        Kind::Added => format!("task {id} added"),
+        Kind::Started => format!("task {id} started"),
+        Kind::Finished => {
+            let how = event.state.map_or("", State::label);
+            format!("task {id} finished: {how}")
+        }
+        Kind::Cancelled => format!("task {id} cancelled"),
+        Kind::Interrupted => format!("task {id} interrupted: rtq ended while it ran"),
+        Kind::Late => format!("task {id} is late"),
+        _ => return None,
+    })
+}
+
 /// How a task is tied to others by `resubmit`.
 #[derive(Debug, Default, Serialize)]
 pub struct Resubmits {
@@ -150,6 +179,7 @@ pub struct Daemon {
     core: Mutex<Core>,
     changed: Condvar,
     events: Events,
+    journal: Journal,
 }
 
 impl Daemon {
@@ -158,9 +188,46 @@ impl Daemon {
         self.core.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Adds a line to rtq's own log. Command lines, variables and task output
+    /// must not be in `message`.
+    pub fn log(&self, level: Level, message: &str) {
+        let limits = self
+            .last_config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .log_limits();
+        write_log(&self.journal, level, message, limits);
+    }
+
+    fn info(&self, message: &str) {
+        self.log(Level::Info, message);
+    }
+
+    fn warn(&self, message: &str) {
+        self.log(Level::Warning, message);
+    }
+
+    /// Where rtq's own log is.
+    pub fn log_dir(&self) -> &std::path::Path {
+        self.journal.dir()
+    }
+
+    /// Lines of rtq's own log; see `Journal::read`.
+    pub fn read_log(&self, from: Option<Cursor>, most: u64) -> std::io::Result<Chunk> {
+        self.journal.read(from, most)
+    }
+
+    /// Sends an event, and notes in the log what it says rtq did.
+    fn tell(&self, event: Event) {
+        if let Some(said) = described(&event) {
+            self.info(&said);
+        }
+        self.events.send(event);
+    }
+
     fn save(&self, task: &Task) {
         if let Err(e) = self.store.save_task(task) {
-            eprintln!("rtq: cannot save task {}: {e:#}", task.id);
+            self.warn(&format!("cannot save task {}: {e:#}", task.id));
         }
     }
 
@@ -193,6 +260,23 @@ impl Daemon {
     pub fn notice(&self) {
         let (config, error) = self.settings();
         let mut core = self.core();
+        if error != core.seen.settings_error {
+            match &error {
+                Some(e) => self.warn(&format!("cannot read the settings: {e}")),
+                None => self.info("the settings can be read again"),
+            }
+            core.seen.settings_error.clone_from(&error);
+        }
+        let values = setting_values(&config);
+        for (key, value) in &values {
+            let old = core.seen.values.iter().find(|(k, _)| k == key);
+            if let Some((_, old)) = old
+                && old != value
+            {
+                self.info(&format!("setting {key} changed from '{old}' to '{value}'"));
+            }
+        }
+        core.seen.values = values;
         // With the error, so that listeners hear when it comes and goes.
         let settings = error.unwrap_or_default() + &settings_text(&config);
         if settings != core.seen.settings {
@@ -215,8 +299,7 @@ impl Daemon {
             .collect();
         for id in late {
             core.seen.late.insert(id);
-            self.events
-                .send(Event::task(Kind::Late, id, State::Running));
+            self.tell(Event::task(Kind::Late, id, State::Running));
         }
         let waiting = core.waiting(&config);
         if sched::reordered(&core.seen.waiting, &waiting) {
@@ -231,8 +314,10 @@ impl Daemon {
         let Ok(config) = self.store.config() else {
             return;
         };
+        self.journal.prune(config.rtq_log_keep);
         let mut core = self.core();
         let core = &mut *core;
+        let mut failed = BTreeSet::new();
         if let Some(limit) = store::limit_bytes(config.keep_logs_gb) {
             let now = now_ms();
             // A finished task stops growing, so it is measured only once.
@@ -263,12 +348,15 @@ impl Daemon {
                     Ok(()) => {
                         core.tasks.remove(&id);
                         core.sizes.remove(&id);
+                        self.info(&format!("task {id} deleted to stay within keep_logs_gb"));
                         self.events.send(Event {
                             id: Some(id),
                             ..Event::new(Kind::Deleted)
                         });
                     }
-                    Err(e) => eprintln!("rtq: {e:#}"),
+                    Err(e) => {
+                        failed.insert(format!("{e:#}"));
+                    }
                 }
             }
         }
@@ -278,10 +366,17 @@ impl Daemon {
                 Ok(()) => {
                     core.history = self.store.history();
                     core.parts = self.store.parts();
+                    self.info("run times deleted to stay within keep_history");
                 }
-                Err(e) => eprintln!("rtq: cannot trim the history: {e:#}"),
+                Err(e) => {
+                    failed.insert(format!("cannot trim the history: {e:#}"));
+                }
             }
         }
+        for message in failed.difference(&core.seen.tidy_failed) {
+            self.warn(message);
+        }
+        core.seen.tidy_failed = failed;
     }
 
     pub fn snapshot(&self, ids: &[u64], finished: usize) -> Snapshot {
@@ -401,22 +496,24 @@ impl Daemon {
         if let Some(file) = env_file
             && let Err(e) = self.store.save_env_file(task.id, &file)
         {
-            eprintln!("rtq: cannot keep the env file of task {}: {e:#}", task.id);
+            self.warn(&format!(
+                "cannot keep the env file of task {}: {e:#}",
+                task.id
+            ));
         }
         // Only for reading later, so a task is not turned away over it.
         if let Some(refusal) = refusal
             && let Err(e) = self.store.save_refusal(task.id, &refusal)
         {
-            eprintln!(
-                "rtq: cannot keep the refusal file of task {}: {e:#}",
+            self.warn(&format!(
+                "cannot keep the refusal file of task {}: {e:#}",
                 task.id
-            );
+            ));
         }
         core.next_id += 1;
         let id = task.id;
         core.tasks.insert(id, task);
-        self.events
-            .send(Event::task(Kind::Added, id, State::Queued));
+        self.tell(Event::task(Kind::Added, id, State::Queued));
         // What it waits for may have failed before it was added.
         self.end_blocked(&mut core);
         self.changed.notify_all();
@@ -434,8 +531,7 @@ impl Daemon {
             State::Queued => {
                 finish(task, State::Cancelled, None);
                 self.save(task);
-                self.events
-                    .send(Event::task(Kind::Cancelled, id, State::Cancelled));
+                self.tell(Event::task(Kind::Cancelled, id, State::Cancelled));
                 let ended = self.end_blocked(core);
                 if core.is_empty() {
                     self.events.send(Event::new(Kind::QueueEmpty));
@@ -450,6 +546,7 @@ impl Daemon {
                 } else {
                     core.cancel_early.insert(id);
                 }
+                self.info(&format!("task {id} asked to stop"));
                 Ok(format!("task {id} is being stopped"))
             }
             state => Ok(format!("task {id} had already {}", state.label())),
@@ -461,8 +558,7 @@ impl Daemon {
         let ended = end_blocked(&mut core.tasks);
         for &id in &ended {
             self.save(&core.tasks[&id]);
-            self.events
-                .send(Event::task(Kind::Cancelled, id, State::Cancelled));
+            self.tell(Event::task(Kind::Cancelled, id, State::Cancelled));
         }
         ended
     }
@@ -508,7 +604,7 @@ impl Daemon {
     fn keep_usage(&self, id: u64, usage: &Mutex<Usage>) {
         let usage = usage.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(e) = self.store.save_usage(id, &usage) {
-            eprintln!("rtq: cannot keep the resource use of task {id}: {e:#}");
+            self.warn(&format!("cannot keep the resource use of task {id}: {e:#}"));
         }
     }
 
@@ -525,7 +621,7 @@ impl Daemon {
         let mut tracker = processes.lock().unwrap_or_else(|e| e.into_inner());
         tracker.finish(now_ms(), ended_by_rtq);
         if let Err(e) = self.store.save_processes(id, &tracker.tree) {
-            eprintln!("rtq: cannot keep the processes of task {id}: {e:#}");
+            self.warn(&format!("cannot keep the processes of task {id}: {e:#}"));
         }
     }
 
@@ -536,7 +632,7 @@ impl Daemon {
             return;
         };
         if let Err(e) = self.store.save_script(id, &copy) {
-            eprintln!("rtq: cannot keep the script of task {id}: {e:#}");
+            self.warn(&format!("cannot keep the script of task {id}: {e:#}"));
         }
     }
 
@@ -548,7 +644,7 @@ impl Daemon {
         let script = self.store.load_script(task.id);
         let learned = estimate::learned(script.as_ref(), &tree, task);
         if let Err(e) = self.store.record_parts(&learned, now_ms()) {
-            eprintln!("rtq: cannot write history: {e:#}");
+            self.warn(&format!("cannot write history: {e:#}"));
         }
         for (key, value) in learned {
             parts.add(key, value);
@@ -558,6 +654,7 @@ impl Daemon {
     /// Stops the running task and ends this process. Queued tasks stay on disk
     /// and run the next time rtq starts.
     pub fn shutdown(&self) -> ! {
+        self.info("rtq is stopping");
         self.events.send(Event::new(Kind::RtqStopping));
         self.stop_tasks();
         self.events.close(LAST_EVENTS);
@@ -567,11 +664,12 @@ impl Daemon {
     /// Like `shutdown`, and then another background process takes over. It
     /// waits for this one to be gone, so only one runs at a time.
     pub fn restart(&self) -> ! {
+        self.info("rtq is restarting");
         self.events.send(Event::new(Kind::RtqRestarting));
         self.stop_tasks();
         self.events.close(LAST_EVENTS);
         if let Err(e) = client::spawn_daemon(&self.store, &["--take-over"]) {
-            eprintln!("rtq: cannot restart: {e:#}");
+            self.log(Level::Error, &format!("cannot restart: {e:#}"));
         }
         std::process::exit(0);
     }
@@ -592,8 +690,7 @@ impl Daemon {
                     finish(task, State::Interrupted, None);
                     task.note = Some("rtq was stopped while the task ran".into());
                     self.save(task);
-                    self.events
-                        .send(Event::task(Kind::Interrupted, *id, State::Interrupted));
+                    self.tell(Event::task(Kind::Interrupted, *id, State::Interrupted));
                 }
             }
             self.end_blocked(core);
@@ -638,8 +735,7 @@ impl Daemon {
         task.state = State::Running;
         task.started_ms = Some(now_ms());
         self.save(task);
-        self.events
-            .send(Event::task(Kind::Started, id, State::Running));
+        self.tell(Event::task(Kind::Started, id, State::Running));
         let spec = task.spec.clone();
         core.starting = Some(id);
         Some((id, spec))
@@ -651,6 +747,8 @@ impl Daemon {
         let (mut child, tree) = match started {
             Ok((child, tree)) => (child, Arc::new(tree)),
             Err(e) => {
+                // Without the reason, which may name the command. The task has it.
+                self.warn(&format!("task {id} could not start"));
                 let message = format!("could not start: {e:#}");
                 if let Ok(mut log) = File::create(self.store.log_path(id)) {
                     let _ = writeln!(log, "rtq: {message}");
@@ -748,7 +846,7 @@ impl Daemon {
             let secs = task.run_secs(now_ms()).unwrap_or(0);
             core.history.add(task.spec.key.clone(), secs);
             if let Err(e) = self.store.record_run(&task.spec.key, secs, now_ms()) {
-                eprintln!("rtq: cannot write history: {e:#}");
+                self.warn(&format!("cannot write history: {e:#}"));
             }
             self.learn(&mut core.parts, task);
         }
@@ -757,7 +855,7 @@ impl Daemon {
             State::Cancelled => Kind::Cancelled,
             _ => Kind::Finished,
         };
-        self.events.send(Event::task(kind, id, state));
+        self.tell(Event::task(kind, id, state));
         self.end_blocked(core);
         if core.is_empty() {
             self.events.send(Event::new(Kind::QueueEmpty));
@@ -905,6 +1003,55 @@ pub fn run(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    log_panics(&store);
+    // In the background nobody else hears why rtq did not start.
+    let logged = Journal::new(store.log_dir());
+    let limits = store.config().unwrap_or_default().log_limits();
+    let daemon = start_daemon(store, start_web).inspect_err(|e| {
+        let message = format!("rtq could not start: {e:#}");
+        write_log(&logged, Level::Error, &message, limits);
+    });
+    let (daemon, web_port, handle) = daemon?;
+
+    main_thread(&daemon, web_port);
+    let _ = handle.join();
+    drop(lock);
+    Ok(true)
+}
+
+fn write_log(journal: &Journal, level: Level, message: &str, limits: journal::Limits) {
+    // Not `eprintln!`, which panics when nobody reads it.
+    if level != Level::Info {
+        let _ = writeln!(std::io::stderr(), "rtq: {message}");
+    }
+    // A log that cannot be written has nowhere else to say so.
+    if let Err(e) = journal.write(level, message, limits, now_ms()) {
+        let _ = writeln!(std::io::stderr(), "rtq: cannot write the log: {e}");
+    }
+}
+
+/// Puts panics in the log, which are lost in the background otherwise.
+fn log_panics(store: &Store) {
+    // Its own, so that a panic while the log is written cannot wait for itself.
+    let journal = Journal::new(store.log_dir());
+    let limits = store.config().unwrap_or_default().log_limits();
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        // Only where: the message may quote a command line.
+        let at = panic
+            .location()
+            .map_or_else(String::new, |l| format!(" at {l}"));
+        let message = format!("rtq panicked{at}");
+        let _ = journal.write(Level::Error, &message, limits, now_ms());
+        before(panic);
+    }));
+}
+
+/// Takes up the queue and starts serving it.
+fn start_daemon(
+    store: Store,
+    start_web: impl FnOnce(Arc<Daemon>, u16) -> Result<u16>,
+) -> Result<(Arc<Daemon>, u16, std::thread::JoinHandle<()>)> {
     let config = store.config()?;
     // Only here, so that a newer command cannot rewrite the file under an older
     // rtq that is running.
@@ -939,23 +1086,29 @@ pub fn run(
         seen: Seen::default(),
     };
     core.seen.settings = settings_text(&config);
+    core.seen.values = setting_values(&config);
     core.seen.waiting = core.waiting(&config);
     // Some tasks were cut off and nothing is left to do.
     if startup.len() > 1 && core.is_empty() {
         startup.push(Event::new(Kind::QueueEmpty));
     }
-    let events = Events::default();
-    for event in startup {
-        events.send(event);
-    }
     let daemon = Arc::new(Daemon {
+        journal: Journal::new(store.log_dir()),
         store,
         in_use: config.read_at_start(),
         last_config: Mutex::new(config.clone()),
         core: Mutex::new(core),
         changed: Condvar::new(),
-        events,
+        events: Events::default(),
     });
+    daemon.info(&format!(
+        "rtq {} starting as process {}",
+        crate::VERSION,
+        std::process::id()
+    ));
+    for event in startup {
+        daemon.tell(event);
+    }
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let web_port = start_web(daemon.clone(), config.web_port)?;
@@ -970,6 +1123,9 @@ pub fn run(
         token: secret.iter().map(|b| format!("{b:02x}")).collect(),
     };
     write_replace(&daemon.store.daemon_file(), &serde_json::to_vec(&info)?)?;
+    daemon.info(&format!(
+        "rtq started, with its web page on port {web_port}"
+    ));
 
     let server = daemon.clone();
     let token = info.token.clone();
@@ -984,10 +1140,7 @@ pub fn run(
             std::thread::sleep(Duration::from_secs(2));
         }
     });
-
-    main_thread(&daemon, web_port);
-    let _ = handle.join();
-    Ok(true)
+    Ok((daemon, web_port, handle))
 }
 
 #[cfg(test)]
@@ -999,6 +1152,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("rtq-early-cancel-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         let daemon = Daemon {
+            journal: Journal::new(home.join("logs")),
             store: Store { home: home.clone() },
             in_use: BTreeMap::new(),
             last_config: Mutex::default(),

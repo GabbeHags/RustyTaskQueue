@@ -116,7 +116,7 @@
 </div>
 <div><button id="restart" type="button">Restart</button> <button id="stop" type="button">Stop</button></div>
 </header>
-<nav><a href="#queue" id="tab-queue">Queue</a><a href="#settings" id="tab-settings">Settings</a></nav>
+<nav><a href="#queue" id="tab-queue">Queue</a><a href="#logs" id="tab-logs">Logs</a><a href="#settings" id="tab-settings">Settings</a></nav>
 <main id="page-queue">
 <h2>Running</h2><div id="running"></div>
 <h2>Waiting</h2><div id="waiting"></div>
@@ -172,6 +172,11 @@
 <div id="diff-head"></div>
 <button id="diff-all" type="button" hidden></button>
 <div id="diff-body"></div>
+</main>
+<main id="page-logs" hidden>
+<p class="meta">What rtq itself did and what went wrong in it, not the output of tasks.</p>
+<p class="meta" id="rtq-log-dir"></p>
+<pre id="rtq-log"></pre>
 </main>
 <main id="page-settings" hidden><div id="setting-list"></div></main>
 <script>
@@ -649,6 +654,42 @@ async function loadSettings() {
   }
 }
 loadSettings();
+
+// rtq's own log: its end when the tab is first opened, then what follows.
+let logAt = '';
+let logBusy = false;
+// Old lines are dropped past this, or a page left open would only grow.
+const LOG_SHOWN = 1 << 20;
+
+// Each line starts with its time in UTC, shown here as the time it was here.
+function localTimes(text) {
+  return text.replace(/^\S+Z(?= )/gm, at => new Date(at).toLocaleString());
+}
+
+async function refreshLog() {
+  if (logBusy) return;
+  logBusy = true;
+  try {
+    for (let more = true; more;) {
+      const answer = await fetch('/api/rtq-log' + logAt, { cache: 'no-store' });
+      if (!answer.ok) throw new Error(await answer.text());
+      const log = await answer.json();
+      logAt = '?file=' + log.file + '&offset=' + log.offset;
+      $('rtq-log-dir').textContent = 'Stored in ' + log.dir;
+      const box = $('rtq-log');
+      const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 4;
+      more = log.text !== '' && !$('page-logs').hidden;
+      if (log.text === '') break;
+      box.append(localTimes(log.text));
+      while (box.textContent.length > LOG_SHOWN && box.childNodes.length > 1) box.firstChild.remove();
+      if (atEnd && !held(box)) box.scrollTop = box.scrollHeight;
+    }
+  } catch {
+    // The status line already says that rtq does not answer.
+  } finally {
+    logBusy = false;
+  }
+}
 
 // One task: its facts, and its log, which is added to while the task runs.
 let openTask = null;
@@ -1519,13 +1560,15 @@ function show(id) {
 function showTab() {
   const task = location.hash.match(/^#task\/(\d+)$/);
   const diff = location.hash.match(/^#diff\/(\d+)$/);
-  const open = task ? 'task' : diff ? 'diff' : location.hash === '#settings' ? 'settings' : 'queue';
-  for (const name of ['queue', 'task', 'diff', 'settings']) $('page-' + name).hidden = name !== open;
-  for (const name of ['queue', 'settings']) {
+  const tab = { '#settings': 'settings', '#logs': 'logs' }[location.hash];
+  const open = task ? 'task' : diff ? 'diff' : tab ?? 'queue';
+  for (const name of ['queue', 'task', 'diff', 'logs', 'settings']) $('page-' + name).hidden = name !== open;
+  for (const name of ['queue', 'logs', 'settings']) {
     $('tab-' + name).toggleAttribute('aria-current', name === (task || diff ? 'queue' : open));
   }
   show(task ? Number(task[1]) : null);
   showDiff(diff ? Number(diff[1]) : null);
+  if (open === 'logs') refreshLog();
 }
 window.addEventListener('hashchange', showTab);
 showTab();
@@ -1601,6 +1644,8 @@ setInterval(() => { if (!document.hidden && latest) drawQueue(); }, 1000);
 setInterval(() => { if (!document.hidden && !restarting) refreshTask(); }, 2000);
 // So do the times in an open diff.
 setInterval(() => { if (!document.hidden && !restarting) refreshDiff(); }, 2000);
+// rtq's own log grows without an event too.
+setInterval(() => { if (!document.hidden && !restarting && !$('page-logs').hidden) refreshLog(); }, 2000);
 // A stream the browser has given up on is opened again.
 setInterval(() => { if (!document.hidden) listen(); }, 30000);
 </script>

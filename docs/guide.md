@@ -604,6 +604,8 @@ config` and `rtq config set` end with a line that says it.
 | `keep_history` | `0` | How many kinds of task, and how many scripts and programs, keep their run times. `0` keeps all |
 | `env_file` | empty | The full path of an [env file](#env-files) for tasks that have no other |
 | `deny_file` | empty | The full path of a [refusal file](#refusing-commands) for tasks that have no other |
+| `rtq_log_mb` | `1` | The size in MB at which rtq starts a new [log of its own](#rtqs-own-log). `0` keeps one log that only grows |
+| `rtq_log_keep` | `0` | How many older logs of its own rtq keeps. `0` keeps all |
 
 ```powershell
 rtq config set keep_logs_gb 2
@@ -959,6 +961,21 @@ the command itself or in a script; see
 
 Set `RTQ_HOME` to use another folder. Each folder is a separate queue with its
 own background process, and separate queues do not wait for each other.
+
+## rtq's own log
+
+rtq writes what it did and what went wrong in it to `logs/rtq.log` in its
+folder: starting and stopping, tasks added, started and ended, changed settings,
+deletions made to stay within a limit, and warnings such as a file that could not
+be saved or a tray icon that could not be shown. Tasks are named by their number.
+Command lines, variables and task output are left out. The times are in UTC.
+
+The `Logs` tab of the web page shows it, in local time, with new lines as they
+come, and says which folder it is in.
+
+At `rtq_log_mb` the log is renamed to `rtq.1.log`, then `rtq.2.log` and so on,
+so the highest number is the newest of the older ones. Over `rtq_log_keep` the
+lowest numbers are deleted.
 
 ## Windows and Linux
 

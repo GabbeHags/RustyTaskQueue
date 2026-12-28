@@ -2,6 +2,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
 
 use rtq_core::daemon::Daemon;
+use rtq_core::journal::Level;
 
 /// A ring of three arcs' worth of colour, drawn here so there is no image file.
 fn icon(busy: bool) -> Option<Icon> {
@@ -56,6 +57,7 @@ pub fn run(daemon: &Daemon, web_port: u16) {
         .and_then(|()| menu.append(&open))
         .and_then(|()| menu.append(&exit));
     if added.is_err() {
+        daemon.log(Level::Warning, "no tray icon: its menu cannot be made");
         return;
     }
     let mut builder = TrayIconBuilder::new()
@@ -68,7 +70,7 @@ pub fn run(daemon: &Daemon, web_port: u16) {
     let tray = match builder.build() {
         Ok(tray) => tray,
         Err(e) => {
-            eprintln!("rtq: no tray icon: {e}");
+            daemon.log(Level::Warning, &format!("no tray icon: {e}"));
             return;
         }
     };

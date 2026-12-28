@@ -656,6 +656,7 @@ fn settings_show_where_their_files_are() {
                     "web_log_mb" => &["tasks/<id>/output.log"],
                     "keep_logs_gb" => &["tasks"],
                     "keep_history" => &["history.jsonl", "parts.jsonl"],
+                    "rtq_log_mb" | "rtq_log_keep" => &["logs"],
                     _ => &[],
                 };
                 let paths: Vec<PathBuf> = setting["paths"]
@@ -685,7 +686,7 @@ fn settings_show_where_their_files_are() {
                     );
                 }
             }
-            prop_assert_eq!(shown, 4);
+            prop_assert_eq!(shown, 6);
             Ok(())
         })
         .unwrap();
@@ -2487,4 +2488,148 @@ fn settings_are_not_saved_under_an_older_running_rtq() {
     rtq.ok(&["config", "set", "aging", "2"]);
     let after = std::fs::read_to_string(&config).unwrap();
     assert!(after.starts_with("version = 1\n"), "{after}");
+}
+
+fn own_log(rtq: &Rtq) -> String {
+    std::fs::read_to_string(rtq.home.join("logs/rtq.log")).unwrap_or_default()
+}
+
+/// Waits for what the background process writes a moment later.
+fn until_logged(rtq: &Rtq, wanted: &str) {
+    let started = Instant::now();
+    while !own_log(rtq).contains(wanted) {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "no '{wanted}' in:\n{}",
+            own_log(rtq)
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn rtqs_own_log_says_what_rtq_did_and_survives_a_restart() {
+    let rtq = Rtq::new("own-log");
+    rtq.ok(&["run", "--shell", "echo hi"]);
+    rtq.ok(&["config", "set", "aging", "2"]);
+    until_logged(&rtq, "info setting aging changed from '1' to '2'");
+    // A save that fails is one of the things that was lost before.
+    std::fs::write(rtq.home.join("history.jsonl.bak"), "").unwrap();
+    std::fs::remove_file(rtq.home.join("history.jsonl")).unwrap();
+    std::fs::create_dir(rtq.home.join("history.jsonl")).unwrap();
+    rtq.ok(&["run", "--shell", "echo again"]);
+    until_logged(&rtq, "warning cannot write history: ");
+    std::fs::write(rtq.home.join("config.toml"), "web_port = 0\naging = \n").unwrap();
+    until_logged(&rtq, "warning cannot read the settings: ");
+    std::fs::write(rtq.home.join("config.toml"), "web_port = 0\n").unwrap();
+    until_logged(&rtq, "info the settings can be read again");
+    rtq.ok(&["stop", "--yes"]);
+    rtq.ok(&["start"]);
+    until_logged(&rtq, "info rtq is stopping");
+
+    let log = own_log(&rtq);
+    for part in [
+        "info rtq started, with its web page on port ",
+        "info task 1 added",
+        "info task 1 started",
+        "info task 1 finished: succeeded",
+    ] {
+        assert!(log.contains(part), "{part}: {log}");
+    }
+    assert_eq!(log.matches("info rtq started").count(), 2, "{log}");
+    for line in log.lines() {
+        let (time, rest) = line.split_once(' ').unwrap();
+        assert!(time.len() == 20 && time.ends_with('Z'), "{line}");
+        assert!(
+            ["info ", "warning ", "error "]
+                .iter()
+                .any(|level| rest.starts_with(level)),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn rtqs_own_log_leaves_out_commands_variables_and_output() {
+    let rtq = Rtq::new("own-log-secrets");
+    let words = ("[qxz]{12}", any::<bool>(), any::<bool>());
+    // Each case starts programs, so fewer are tried than usual.
+    let config = ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(16)
+    };
+    TestRunner::new(config)
+        .run(&words, |(word, fails, missing)| {
+            let env = format!("WORD={word}");
+            let line = format!("echo {word} && exit {}", u8::from(fails));
+            let mut args = vec!["run", "--name", &word, "--env", &env];
+            // A program that is not there cannot start, and the reason names it.
+            if missing {
+                args.extend(["--", &word]);
+            } else {
+                args.extend(["--shell", &line]);
+            }
+            rtq.run(&args);
+            prop_assert!(!own_log(&rtq).contains(&word), "{}", own_log(&rtq));
+            Ok(())
+        })
+        .unwrap();
+    assert!(own_log(&rtq).contains("task 1 added"));
+}
+
+#[test]
+fn the_web_page_follows_rtqs_own_log_over_rotations() {
+    let rtq = Rtq::new("own-log-web");
+    // A few lines to a log.
+    rtq.ok(&["config", "set", "rtq_log_mb", "0.0002"]);
+    let url = rtq.ok(&["web", "--print"]);
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let get = |query: &str, host: &str| {
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "GET /api/rtq-log{query} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    assert!(get("", "attacker.example").starts_with("HTTP/1.1 403"));
+    let mut query = String::new();
+    let mut seen = String::new();
+    let mut read = || {
+        let answer = get(&query, address);
+        let body = answer.split_once("\r\n\r\n").unwrap().1;
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert!(json["dir"].as_str().unwrap().ends_with("logs"), "{json}");
+        query = format!("?file={}&offset={}", json["file"], json["offset"]);
+        seen.push_str(json["text"].as_str().unwrap());
+        seen.clone()
+    };
+    for id in 1..=6 {
+        rtq.ok(&["run", "--shell", "echo hi"]);
+        let wanted = format!("task {id} finished");
+        let started = Instant::now();
+        while !read().contains(&wanted) {
+            assert!(started.elapsed() < Duration::from_secs(20), "no {wanted}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    // Each task once, though the log was rotated many times in between.
+    assert_eq!(seen.matches("task 1 added").count(), 1, "{seen}");
+    assert_eq!(seen.matches("task 6 added").count(), 1, "{seen}");
+    assert!(rtq.home.join("logs/rtq.3.log").exists());
+
+    // Keeping fewer needs a yes, as it deletes.
+    let refused = rtq.run(&["config", "set", "rtq_log_keep", "1"]);
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(121), "{said}");
+    assert!(said.contains("of rtq will be deleted"), "{said}");
+    rtq.ok(&["config", "set", "rtq_log_keep", "1", "--yes"]);
+    let started = Instant::now();
+    while std::fs::read_dir(rtq.home.join("logs")).unwrap().count() > 2 {
+        assert!(started.elapsed() < Duration::from_secs(20), "not deleted");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }

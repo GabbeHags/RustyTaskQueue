@@ -55,6 +55,7 @@ run the real program are in `tests/cli.rs`.
 | `client.rs` | What a front end can ask for: submit, resubmit, cancel, stop, the queue |
 | `daemon.rs` | The background process and the scheduler |
 | `events.rs` | What happens to the queue, sent to whoever listens |
+| `journal.rs` | rtq's own log: writing, rotating and reading it |
 | `sched.rs` | Which task goes next, and the queue as shown. No side effects |
 | `store.rs` | Files under `~/.rtq`, settings and run time history |
 | `config_version.rs` | The version of the config file's format, migration and backup |
@@ -98,8 +99,10 @@ run the real program are in `tests/cli.rs`.
   given with `--env` or an env file are kept and shown, unless `--secret-env` or the name marks
   them as secret; hide those before anything is saved. The same holds for the
   command lines of a task's processes.
+- rtq's own log holds task ids and settings, and no command line, variable or
+  task output. Say what a new line in it may quote before adding it.
 - Logs and run times are deleted only over a limit the user set, both unlimited by
-  default. A change that deletes anything needs a yes first.
+  default. So are the older logs of rtq itself. A change that deletes anything needs a yes first.
 - `unsafe` lives only in `crates/rtq-sys`, which offers safe functions. The rest
   of the project forbids it.
 - Windows comes first. Code for one system is in a file of its own, such as
