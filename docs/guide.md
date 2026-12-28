@@ -502,6 +502,7 @@ Change them on the web page (tab `Settings`) or with `rtq config set`.
 | `order` | `shortest` | `shortest` or `fifo`, see [above](#which-task-runs-next) |
 | `aging` | `1` | How much waiting counts in the `shortest` order. `0` turns it off. Not used with `fifo` or for low priority tasks |
 | `web_port` | `7878` | The port of the web page. If it is taken, or `0`, a free port is used. Applies after a restart |
+| `web_refresh_secs` | `30` | Seconds between the web page's full refreshes, besides the updates when something happens. `0` turns the timed one off; otherwise at least `2`. Open pages follow a change without a restart |
 | `keep_logs_gb` | `0` | How many GB of finished tasks and logs to keep, such as `0.5`. `0` keeps all |
 | `keep_history` | `0` | How many kinds of task keep their run times. `0` keeps all |
 | `env_file` | empty | The full path of an [env file](#env-files) for tasks that have no other |
@@ -588,7 +589,7 @@ whether an update took effect. A build from sources without git information show
 the version alone.
 
 The page updates as soon as a task is added, starts or ends, and reads everything
-again every 30 seconds. Times and progress bars move in between. A tab that is
+again every 30 seconds, or as often as `web_refresh_secs` says. Times and progress bars move in between. A tab that is
 hidden reads nothing, and catches up when you return to it.
 
 The page cannot add, cancel or reorder tasks.

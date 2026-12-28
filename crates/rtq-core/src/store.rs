@@ -32,6 +32,8 @@ pub struct Config {
     /// Seconds of expected run time that one second of waiting makes up for.
     pub aging: f64,
     pub web_port: u16,
+    /// Seconds between the web page's full refreshes; 0 leaves it to the events.
+    pub web_refresh_secs: u64,
     /// How many GB of finished tasks and their logs to keep; 0 keeps all.
     pub keep_logs_gb: f64,
     /// How many kinds of task to keep run times for; 0 keeps all.
@@ -52,6 +54,7 @@ impl Default for Config {
             order: Order::default(),
             aging: 1.0,
             web_port: 7878,
+            web_refresh_secs: 30,
             keep_logs_gb: 0.0,
             keep_history: 0,
             env_file: String::new(),
@@ -60,6 +63,9 @@ impl Default for Config {
         }
     }
 }
+
+/// The page asked this often before there were events.
+const MIN_REFRESH_SECS: u64 = 2;
 
 /// One setting as shown by `rtq config` and the web page.
 #[derive(Clone, Debug, Serialize)]
@@ -96,11 +102,21 @@ impl Config {
             },
             "aging" => self.aging.to_string(),
             "web_port" => self.web_port.to_string(),
+            "web_refresh_secs" => self.web_refresh_secs.to_string(),
             "keep_logs_gb" => self.keep_logs_gb.to_string(),
             "keep_history" => self.keep_history.to_string(),
             "env_file" => self.env_file.clone(),
             "deny_file" => self.deny_file.clone(),
             _ => String::new(),
+        }
+    }
+
+    /// `web_refresh_secs` as the page is to use it: a config file written by
+    /// hand may hold less than the lowest value.
+    pub fn page_refresh_secs(&self) -> u64 {
+        match self.web_refresh_secs {
+            0 => 0,
+            secs => secs.max(MIN_REFRESH_SECS),
         }
     }
 
@@ -131,6 +147,13 @@ impl Config {
                 "web_port",
                 "number",
                 "The port of this page. If it is taken, or set to 0, a free port is used.",
+            ),
+            setting(
+                "web_refresh_secs",
+                "number",
+                "How many seconds pass between the times this page reads everything again. It also \
+                 updates as soon as something happens to a task, and 0 leaves it to that alone. The \
+                 lowest value above 0 is 2.",
             ),
             setting(
                 "keep_logs_gb",
@@ -440,6 +463,14 @@ impl Store {
                 }
             }
             "web_port" => config.web_port = value.parse().context("web_port is a port number")?,
+            "web_refresh_secs" => {
+                config.web_refresh_secs = value
+                    .parse()
+                    .context("web_refresh_secs is a whole number of seconds")?;
+                if (1..MIN_REFRESH_SECS).contains(&config.web_refresh_secs) {
+                    bail!("web_refresh_secs is 0, or {MIN_REFRESH_SECS} or more");
+                }
+            }
             "keep_logs_gb" => {
                 config.keep_logs_gb = value.parse().context("keep_logs_gb is a number")?;
                 if !(config.keep_logs_gb >= 0.0 && config.keep_logs_gb.is_finite()) {
@@ -463,7 +494,8 @@ impl Store {
             }
             _ => bail!(
                 "unknown setting '{key}' \
-                 (order, aging, web_port, keep_logs_gb, keep_history, env_file, deny_file)"
+                 (order, aging, web_port, web_refresh_secs, keep_logs_gb, keep_history, env_file, \
+                 deny_file)"
             ),
         }
         Ok(config)
@@ -592,6 +624,25 @@ mod tests {
             toml::to_string(&store.config().unwrap()).unwrap(),
             toml::to_string(&config).unwrap()
         );
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_refresh_time_is_off_or_at_least_two_seconds() {
+        let home = std::env::temp_dir().join(format!("rtq-refresh-{}", std::process::id()));
+        fs::create_dir_all(&home).unwrap();
+        let store = Store { home: home.clone() };
+        assert_eq!(store.config().unwrap().page_refresh_secs(), 30);
+        let refused = store.set_config("web_refresh_secs", "1").unwrap_err();
+        assert!(refused.to_string().contains("2 or more"), "{refused}");
+        for secs in [0, 2, 600] {
+            store
+                .set_config("web_refresh_secs", &secs.to_string())
+                .unwrap();
+            assert_eq!(store.config().unwrap().page_refresh_secs(), secs);
+        }
+        fs::write(home.join("config.toml"), "web_refresh_secs = 1\n").unwrap();
+        assert_eq!(store.config().unwrap().page_refresh_secs(), 2);
         fs::remove_dir_all(home).unwrap();
     }
 
