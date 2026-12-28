@@ -142,7 +142,7 @@ function card(t, position) {
   } else if (t.state === 'queued') {
     const start = !t.starts_in_at_least ? 'in ~' + span(t.starts_in_secs)
       : t.starts_in_secs ? 'in at least ' + span(t.starts_in_secs) : 'when the running task ends';
-    time.textContent = 'starts ' + start + ', runs ' + estimate(t);
+    time.textContent = 'waiting ' + span(t.waited_secs) + ', starts ' + start + ', runs ' + estimate(t);
   } else {
     time.textContent = t.state + (t.exit_code ? ' (exit ' + t.exit_code + ')' : '') +
       (t.run_secs === null ? '' : ' after ' + span(t.run_secs)) +
