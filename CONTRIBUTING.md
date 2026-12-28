@@ -114,7 +114,7 @@ powershell -ExecutionPolicy Bypass -File scripts/mutants.ps1 -j 4
 A whole run takes hours. `-j` sets how many changes are tried at once, and
 `--file crates/rtq-core/src/sched.rs` tries one file only. To let other tasks in
 between, queue it in parts: `--shard 0/8`, then `1/8` and so on, each with an
-`--output` folder outside the repository. The results are in
+`--output` folder outside the repository, in a folder that exists. The results are in
 `mutants.out/`. The script is for Windows.
 
 ## Open a pull request
