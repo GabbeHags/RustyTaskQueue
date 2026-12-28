@@ -209,6 +209,14 @@ fn script(daemon: &Daemon, id: &str) -> ResponseBox {
     }
 }
 
+/// How far a task has got through its scripts; `null` if it runs none.
+fn graph(daemon: &Daemon, id: &str) -> ResponseBox {
+    match id.parse::<u64>() {
+        Ok(id) => json(&daemon.graph(id)),
+        Err(_) => text(404, "not found"),
+    }
+}
+
 /// The env file of a task; `null` if it was given none.
 fn env_file(daemon: &Daemon, id: &str) -> ResponseBox {
     match id.parse::<u64>() {
@@ -305,6 +313,9 @@ fn answer(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> Respon
         }
         (Method::Get, url) if url.starts_with("/api/script/") => {
             script(daemon, &url["/api/script/".len()..])
+        }
+        (Method::Get, url) if url.starts_with("/api/graph/") => {
+            graph(daemon, &url["/api/graph/".len()..])
         }
         (Method::Get, url) if url.starts_with("/api/refusal/") => {
             refusal(daemon, &url["/api/refusal/".len()..])

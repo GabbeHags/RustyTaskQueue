@@ -1,0 +1,1070 @@
+//! The scripts of a task as a graph, with how far the task has got. A script
+//! called within the shell that runs its caller cannot be seen from outside, so
+//! much of this is worked out from the programs that were seen to run: it is a
+//! guess, and says so.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::calls;
+use crate::model::{State, Task};
+use crate::processes::Tree;
+use crate::script::{self, Ctx, Dialect, OWN, Script};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Progress {
+    NotStarted,
+    Running,
+    Done,
+    /// The task ended without reaching it.
+    Skipped,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Node {
+    pub path: String,
+    pub state: Progress,
+    /// How many times it was seen to run; 0 if that cannot be told.
+    pub runs: u32,
+    pub ran_ms: Option<u64>,
+    /// Worked out from the programs it runs, so times are about right at best.
+    pub guessed: bool,
+}
+
+/// The first node is the script of the task.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Graph {
+    pub nodes: Vec<Node>,
+    /// Caller and called, as places in `nodes`.
+    pub edges: Vec<(usize, usize)>,
+}
+
+/// What is known of one script before looking at any process.
+#[derive(Default)]
+struct File {
+    key: String,
+    /// The programs it runs, and how many of its lines run each.
+    commands: HashMap<Vec<String>, u32>,
+    /// Some caller starts it as a process of its own.
+    spawned: bool,
+}
+
+/// When something of a script ran; no end while it still does.
+type Span = (u64, Option<u64>);
+
+#[derive(Default)]
+struct Seen {
+    /// Processes that run the script itself.
+    direct: Vec<Span>,
+    /// Programs that only this script runs.
+    programs: Vec<(Span, Vec<String>)>,
+    /// What was seen of the scripts that only this one calls.
+    called: Vec<Span>,
+}
+
+impl Seen {
+    fn spans(&self) -> impl Iterator<Item = Span> {
+        let programs = self.programs.iter().map(|(span, _)| *span);
+        self.direct
+            .iter()
+            .copied()
+            .chain(programs)
+            .chain(self.called.iter().copied())
+    }
+}
+
+/// The same path written another way.
+fn key(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    if cfg!(windows) {
+        path.to_lowercase()
+    } else {
+        path
+    }
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// A program by its name alone: a script may give it without the folder.
+fn program(word: &str) -> String {
+    let name = key(word);
+    let name = file_name(&name);
+    name.strip_suffix(".exe").unwrap_or(name).to_string()
+}
+
+/// A command line as its arguments, with the quotes taken off.
+fn arguments(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let (mut quoted, mut started) = (false, false);
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek() == Some(&'"') {
+            word.extend(chars.next());
+            started = true;
+        } else if c == '"' {
+            quoted = !quoted;
+            started = true;
+        } else if c.is_whitespace() && !quoted {
+            if started {
+                words.push(std::mem::take(&mut word));
+                started = false;
+            }
+        } else {
+            word.push(c);
+            started = true;
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    words
+}
+
+/// Words that a shell carries out itself, so no process is ever seen for them.
+fn builtin(word: &str, dialect: Dialect) -> bool {
+    let word = word.to_ascii_lowercase();
+    let list: &[&str] = match dialect {
+        Dialect::Cmd => &[
+            "assoc", "break", "call", "cd", "chdir", "cls", "color", "copy", "date", "del", "dir",
+            "echo", "echo.", "else", "endlocal", "erase", "exit", "for", "ftype", "goto", "if",
+            "md", "mkdir", "mklink", "move", "path", "pause", "popd", "prompt", "pushd", "rd",
+            "rem", "ren", "rename", "rmdir", "set", "setlocal", "shift", "start", "time", "title",
+            "type", "ver", "verify", "vol",
+        ],
+        Dialect::PowerShell => &[
+            ".", "break", "catch", "cd", "continue", "echo", "else", "elseif", "exit", "finally",
+            "for", "foreach", "function", "if", "param", "popd", "pushd", "return", "switch",
+            "throw", "try", "while",
+        ],
+        _ => &[
+            ".", ":", "[", "[[", "case", "cd", "do", "done", "echo", "elif", "else", "esac",
+            "eval", "exec", "exit", "export", "false", "fi", "for", "function", "if", "local",
+            "popd", "printf", "pushd", "pwd", "read", "return", "set", "shift", "source", "test",
+            "then", "trap", "true", "unset", "wait", "while",
+        ],
+    };
+    // PowerShell's own commands are named as a verb and a noun.
+    let cmdlet = dialect == Dialect::PowerShell
+        && word.split_once('-').is_some_and(|(verb, _)| {
+            [
+                "add",
+                "clear",
+                "convertfrom",
+                "convertto",
+                "copy",
+                "export",
+                "foreach",
+                "get",
+                "import",
+                "invoke",
+                "join",
+                "measure",
+                "move",
+                "new",
+                "out",
+                "push",
+                "pop",
+                "read",
+                "remove",
+                "rename",
+                "resolve",
+                "select",
+                "set",
+                "sort",
+                "split",
+                "start",
+                "stop",
+                "test",
+                "wait",
+                "where",
+                "write",
+            ]
+            .contains(&verb)
+        });
+    cmdlet || list.contains(&word.as_str()) || word.starts_with(['{', '}', '['])
+}
+
+/// Whether a call starts a process of its own, rather than running in the shell
+/// of the caller.
+fn spawns(first: &str, script: &str, dialect: Dialect) -> bool {
+    let name = program(first.trim_start_matches('@'));
+    let interpreter = ["cmd", "powershell", "pwsh", "sh", "bash", "py", "node"]
+        .contains(&name.as_str())
+        || name.starts_with("python");
+    // A shell runs its own kind of script itself, and hands any other to a
+    // process.
+    let other = match dialect {
+        Dialect::Cmd => !matches!(calls::dialect_of(Path::new(script)), Some(Dialect::Cmd)),
+        Dialect::PowerShell => !matches!(
+            calls::dialect_of(Path::new(script)),
+            Some(Dialect::PowerShell)
+        ),
+        _ => !matches!(name.as_str(), "." | "source"),
+    };
+    interpreter || other
+}
+
+/// Whether a word of `sh` only sets a variable for the command after it.
+fn assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// Reads off a script the programs it runs, and the calls it makes to processes.
+fn commands(script: &Script, ctx: &Ctx) -> (HashMap<Vec<String>, u32>, HashSet<String>) {
+    let mut commands = HashMap::new();
+    let mut spawned = HashSet::new();
+    let path = Path::new(&script.path);
+    let (Some(dialect), Some(text)) = (calls::dialect_of(path), &script.text) else {
+        return (commands, spawned);
+    };
+    let folder = path.parent().unwrap_or(Path::new("")).display().to_string();
+    let mut ctx = ctx.clone();
+    ctx.own = path.parent().map(Path::to_path_buf);
+    for line in calls::lines(text, dialect) {
+        for words in script::split(&line, dialect) {
+            let mut words = calls::command(words, dialect);
+            let Some(first) = words.first() else {
+                continue;
+            };
+            if let Some(target) = script::in_words(&words, dialect, &ctx) {
+                // A name that holds a variable matches no process.
+                if spawns(first, &target.word, dialect) && !target.word.contains(['$', '%']) {
+                    spawned.insert(file_name(&key(&target.word)).to_string());
+                }
+                continue;
+            }
+            if first.trim_start_matches('@').eq_ignore_ascii_case("call") {
+                words.remove(0);
+            }
+            if dialect == Dialect::Sh {
+                let before = words
+                    .iter()
+                    .take_while(|w| *w == "exec" || assignment(w))
+                    .count();
+                words.drain(..before);
+            }
+            let Some(first) = words.first() else {
+                continue;
+            };
+            let first = first.trim_start_matches('@').to_string();
+            // What a variable holds is not known.
+            let variable = words
+                .iter()
+                .any(|w| w.contains('$') || w.matches('%').count() > 1 || w.contains('!'));
+            if variable || first.is_empty() || first.contains('=') || builtin(&first, dialect) {
+                continue;
+            }
+            words[0] = first;
+            let mut words: Vec<String> = words.iter().map(|w| w.replace(OWN, &folder)).collect();
+            words[0] = program(&words[0]);
+            *commands.entry(words).or_insert(0) += 1;
+        }
+    }
+    (commands, spawned)
+}
+
+/// Every script once, with a link for each call.
+fn collect(
+    script: &Script,
+    ctx: &Ctx,
+    files: &mut Vec<File>,
+    nodes: &mut Vec<Node>,
+    edges: &mut Vec<(usize, usize)>,
+) -> usize {
+    let name = key(&script.path);
+    let place = files.iter().position(|f| f.key == name).unwrap_or_else(|| {
+        files.push(File {
+            key: name,
+            ..File::default()
+        });
+        nodes.push(Node {
+            path: script.path.clone(),
+            state: Progress::Unknown,
+            runs: 0,
+            ran_ms: None,
+            guessed: false,
+        });
+        files.len() - 1
+    });
+    let (commands, spawned) = commands(script, ctx);
+    if !commands.is_empty() {
+        files[place].commands = commands;
+    }
+    for call in &script.calls {
+        let child = collect(call, ctx, files, nodes, edges);
+        if spawned.contains(file_name(&files[child].key)) {
+            files[child].spawned = true;
+        }
+        if child != place && !edges.contains(&(place, child)) {
+            edges.push((place, child));
+        }
+    }
+    place
+}
+
+/// Whether two keys name one path, where Windows may have written a folder in
+/// its short form, such as `RUNNER~1` for `runneradmin`, in one of them.
+fn same_path(a: &str, b: &str) -> bool {
+    let short = |short: &str, long: &str| {
+        short.split_once('~').is_some_and(|(start, rest)| {
+            rest.starts_with(|c: char| c.is_ascii_digit()) && long.starts_with(start)
+        })
+    };
+    a.split('/').count() == b.split('/').count()
+        && a.split('/')
+            .zip(b.split('/'))
+            .all(|(a, b)| a == b || (cfg!(windows) && (short(a, b) || short(b, a))))
+}
+
+/// The script a process was started to run.
+fn runs_script(words: &[String], ctx: &Ctx, files: &[File]) -> Option<usize> {
+    let target = script::in_words(words, Dialect::Direct, ctx)?;
+    let only = |matches: &dyn Fn(&str) -> bool| {
+        let mut found = (0..files.len()).filter(|&i| matches(&files[i].key));
+        found.next().filter(|_| found.next().is_none())
+    };
+    if let Ok(path) = &target.file {
+        let wanted = key(&path.display().to_string());
+        let exact = files.iter().position(|f| f.key == wanted);
+        if let Some(place) = exact.or_else(|| only(&|file| same_path(file, &wanted))) {
+            return Some(place);
+        }
+    }
+    // The process may run in another folder than the task.
+    let word = key(&target.word);
+    let end = format!("/{}", word.trim_start_matches("./"));
+    only(&|file| file.ends_with(&end))
+}
+
+/// Puts each process with the script it shows to run.
+fn observe(tree: &Tree, task: &Task, ctx: &Ctx, files: &[File]) -> Vec<Seen> {
+    let mut seen: Vec<Seen> = files.iter().map(|_| Seen::default()).collect();
+    // For each process: whether it is a shell that runs the scripts, and the
+    // script that it or a process above it was started to run.
+    let mut shells = Vec::new();
+    let mut inside: Vec<Option<usize>> = Vec::new();
+    for process in &tree.processes {
+        let shell = ["cmd", "powershell", "pwsh", "sh", "bash", "dash"]
+            .contains(&program(&process.name).as_str())
+            && process.parent.is_none_or(|at| shells[at]);
+        let above = process.parent.and_then(|at| inside[at]);
+        let span = (process.started_ms, process.ended_ms.or(task.finished_ms));
+        let words = arguments(&process.command);
+        // The first process is the task itself.
+        let script = process.parent.and_then(|_| runs_script(&words, ctx, files));
+        if let Some(script) = script {
+            // `cmd /c powershell -File x.ps1` is one run of x.ps1, not two.
+            if above != Some(script) {
+                seen[script].direct.push(span);
+            }
+        } else if let Some(first) = words.first()
+            && process.parent.is_some_and(|at| shells[at])
+        {
+            let mut words = words.clone();
+            words[0] = program(first);
+            let found: Vec<usize> = (0..files.len())
+                .filter(|&i| files[i].commands.contains_key(&words))
+                .collect();
+            let script = match found[..] {
+                [one] => Some(one),
+                _ => above.filter(|at| found.contains(at)),
+            };
+            if let Some(script) = script {
+                seen[script].programs.push((span, words));
+            }
+        }
+        shells.push(shell);
+        inside.push(script.or(above));
+    }
+    seen
+}
+
+/// The time covered by some spans, with what they share counted once.
+fn covered(mut spans: Vec<Span>, now: u64) -> u64 {
+    spans.sort_unstable_by_key(|s| s.0);
+    let (mut total, mut until) = (0, 0);
+    for (start, end) in spans {
+        let end = end.unwrap_or(now);
+        total += end.saturating_sub(start.max(until));
+        until = until.max(end);
+    }
+    total
+}
+
+/// From the first of some spans to the last.
+fn from_first_to_last(spans: &[Span], now: u64) -> u64 {
+    let first = spans.iter().map(|s| s.0).min().unwrap_or(0);
+    let last = spans.iter().map(|s| s.1.unwrap_or(now)).max().unwrap_or(0);
+    last.saturating_sub(first)
+}
+
+/// The graph of a task's script, from the processes seen so far.
+pub(crate) fn build(script: &Script, tree: Option<&Tree>, task: &Task, now: u64) -> Graph {
+    let ctx = script::context(&task.spec);
+    let (mut files, mut nodes, mut edges) = (Vec::new(), Vec::new(), Vec::new());
+    collect(script, &ctx, &mut files, &mut nodes, &mut edges);
+    let mut seen = match tree {
+        Some(tree) => observe(tree, task, &ctx, &files),
+        None => files.iter().map(|_| Seen::default()).collect(),
+    };
+
+    let count = nodes.len();
+    let callers: Vec<Vec<usize>> = (0..count)
+        .map(|child| edges.iter().filter(|e| e.1 == child).map(|e| e.0).collect())
+        .collect();
+    // A caller runs as long as what it calls does. With several callers, which
+    // one it was cannot be told. Calls are found after their callers, so going
+    // backwards carries what was seen all the way up.
+    for child in (1..count).rev() {
+        if let [caller] = callers[child][..] {
+            let spans: Vec<Span> = seen[child].spans().collect();
+            seen[caller].called.extend(spans);
+        }
+    }
+
+    // Whether it would be noticed if it ran.
+    let mut noticeable: Vec<bool> = (0..count)
+        .map(|i| {
+            files[i].spawned
+                || files[i].commands.keys().any(|command| {
+                    files
+                        .iter()
+                        .filter(|f| f.commands.contains_key(command))
+                        .count()
+                        == 1
+                })
+        })
+        .collect();
+    for child in (1..count).rev() {
+        if noticeable[child]
+            && let [caller] = callers[child][..]
+        {
+            noticeable[caller] = true;
+        }
+    }
+
+    let running = task.state == State::Running;
+    // Whether the record may be missing what would show a script.
+    let gaps = tree.is_none_or(|t| t.unread > 0 || t.limit_reached);
+    for i in 0..count {
+        let spans: Vec<Span> = seen[i].spans().collect();
+        let here = &seen[i];
+        let node = &mut nodes[i];
+        if !here.direct.is_empty() {
+            node.runs = here.direct.len() as u32;
+            node.ran_ms = Some(covered(here.direct.clone(), now));
+        } else if !spans.is_empty() {
+            node.guessed = true;
+            let mut times: HashMap<&[String], u32> = HashMap::new();
+            for (_, words) in &here.programs {
+                *times.entry(words).or_insert(0) += 1;
+            }
+            node.runs = times
+                .iter()
+                .map(|(words, n)| n.div_ceil(files[i].commands[*words]))
+                .max()
+                .unwrap_or(0);
+            node.ran_ms = Some(if node.runs > 1 {
+                covered(spans.clone(), now)
+            } else {
+                from_first_to_last(&spans, now)
+            });
+        }
+
+        node.state = if task.state == State::Queued {
+            Progress::NotStarted
+        } else if !spans.is_empty() {
+            let live = spans.iter().any(|s| s.1.is_none());
+            // Between two of its programs a script shows no process. It is
+            // taken to run until it has run all of them, or another script
+            // runs one.
+            let last = spans.iter().filter_map(|s| s.1).max().unwrap_or(0);
+            let between = node.guessed
+                && !here.programs.is_empty()
+                && files[i]
+                    .commands
+                    .keys()
+                    .any(|c| !here.programs.iter().any(|(_, words)| words == c))
+                && !seen
+                    .iter()
+                    .enumerate()
+                    .filter(|&(other, _)| other != i)
+                    .flat_map(|(_, s)| s.direct.iter().chain(s.programs.iter().map(|p| &p.0)))
+                    .any(|s| s.0 >= last);
+            if running && (live || between) {
+                Progress::Running
+            } else {
+                Progress::Done
+            }
+        } else if task.started_ms.is_none() {
+            Progress::Skipped
+        } else if !noticeable[i] || tree.is_none() {
+            Progress::Unknown
+        } else if running {
+            // Gone past, if a script that its caller names later has run.
+            let passed = callers[i].iter().any(|&caller| {
+                edges
+                    .iter()
+                    .filter(|e| e.0 == caller)
+                    .skip_while(|e| e.1 != i)
+                    .skip(1)
+                    .any(|e| seen[e.1].spans().next().is_some())
+            });
+            if passed {
+                Progress::Unknown
+            } else {
+                Progress::NotStarted
+            }
+        } else if gaps {
+            Progress::Unknown
+        } else {
+            Progress::Skipped
+        };
+    }
+    // The caller of a running script is running too.
+    for child in (1..count).rev() {
+        if nodes[child].state == Progress::Running
+            && let [caller] = callers[child][..]
+        {
+            nodes[caller].state = Progress::Running;
+        }
+    }
+
+    // The task's own script is what the task is.
+    if let Some(root) = nodes.first_mut() {
+        root.state = match task.state {
+            State::Queued => Progress::NotStarted,
+            State::Running => Progress::Running,
+            _ if task.started_ms.is_some() => Progress::Done,
+            _ => Progress::Skipped,
+        };
+        root.runs = u32::from(task.started_ms.is_some());
+        root.ran_ms = task
+            .started_ms
+            .map(|start| task.finished_ms.unwrap_or(now).saturating_sub(start));
+        root.guessed = false;
+    }
+    Graph { nodes, edges }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Spec;
+    use crate::processes::Entry;
+
+    fn script(path: &str, text: &str, calls: Vec<Script>) -> Script {
+        Script {
+            path: path.into(),
+            text: Some(text.into()),
+            note: None,
+            as_now: false,
+            calls,
+        }
+    }
+
+    fn task(state: State) -> Task {
+        let mut task = Task::new(
+            1,
+            Spec {
+                command: vec!["cmd".into(), "/c".into(), "job.cmd".into()],
+                cwd: "w".into(),
+                ..Spec::default()
+            },
+        );
+        task.state = state;
+        if state != State::Queued {
+            task.started_ms = Some(0);
+        }
+        if state.is_finished() {
+            task.finished_ms = Some(100);
+        }
+        task
+    }
+
+    /// A batch file that calls two more, the second of which starts a script of
+    /// its own, and a fourth that only echoes.
+    fn job() -> Script {
+        let tool = script("w/tool.ps1", "cargo doc", Vec::new());
+        script(
+            "w/job.cmd",
+            "@echo off\ncall build.cmd\ncall test.cmd\ncall quiet.cmd",
+            vec![
+                script("w/build.cmd", "cargo build\ncargo clippy", Vec::new()),
+                script(
+                    "w/test.cmd",
+                    "cargo test\npowershell -File tool.ps1",
+                    vec![tool],
+                ),
+                script("w/quiet.cmd", "echo hello", Vec::new()),
+            ],
+        )
+    }
+
+    /// Each process as parent, command, start and end. The first is the task.
+    fn tree(processes: &[(Option<usize>, &str, u64, Option<u64>)]) -> Tree {
+        let processes = processes
+            .iter()
+            .map(|&(parent, command, started_ms, ended_ms)| Entry {
+                pid: 1,
+                parent,
+                name: program(command.split(' ').next().unwrap()),
+                command: command.into(),
+                started_ms,
+                ended_ms,
+                left_running: false,
+            })
+            .collect();
+        Tree {
+            processes,
+            ..Tree::default()
+        }
+    }
+
+    fn shown(graph: &Graph) -> Vec<String> {
+        graph
+            .nodes
+            .iter()
+            .map(|n| {
+                let name = file_name(&n.path);
+                let ran = n.ran_ms.map_or(String::new(), |ms| format!(" {ms}"));
+                format!("{name} {:?} {}{ran}", n.state, n.runs)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn follows_a_running_task_by_the_programs_it_runs() {
+        let tree = tree(&[
+            (None, "cmd /c job.cmd", 0, None),
+            (Some(0), "cargo  build", 10, Some(30)),
+            // What a program starts itself says nothing about the scripts.
+            (Some(1), "cargo test", 11, Some(12)),
+        ]);
+        let graph = build(&job(), Some(&tree), &task(State::Running), 40);
+        assert_eq!(
+            shown(&graph),
+            [
+                "job.cmd Running 1 40",
+                // Its second program has not been seen yet.
+                "build.cmd Running 1 20",
+                "test.cmd NotStarted 0",
+                "tool.ps1 NotStarted 0",
+                "quiet.cmd Unknown 0",
+            ]
+        );
+        assert_eq!(graph.edges, [(0, 1), (2, 3), (0, 2), (0, 4)]);
+    }
+
+    #[test]
+    fn a_finished_task_has_done_and_skipped_scripts() {
+        let tree = tree(&[
+            (None, "cmd /c job.cmd", 0, Some(100)),
+            (Some(0), "cargo test", 10, Some(30)),
+            (Some(0), "powershell -File tool.ps1", 30, Some(70)),
+            (Some(2), "\"C:\\x\\cargo.exe\" doc", 40, Some(60)),
+        ]);
+        let graph = build(&job(), Some(&tree), &task(State::Failed), 500);
+        assert_eq!(
+            shown(&graph),
+            [
+                "job.cmd Done 1 100",
+                "build.cmd Skipped 0",
+                "test.cmd Done 1 60",
+                "tool.ps1 Done 1 40",
+                "quiet.cmd Unknown 0",
+            ]
+        );
+        assert!(graph.nodes[2].guessed && !graph.nodes[3].guessed);
+    }
+
+    #[test]
+    fn nothing_is_said_to_be_skipped_when_processes_were_missed() {
+        let mut missed = tree(&[(None, "cmd /c job.cmd", 0, Some(100))]);
+        missed.unread = 1;
+        let graph = build(&job(), Some(&missed), &task(State::Succeeded), 500);
+        assert_eq!(graph.nodes[1].state, Progress::Unknown);
+        let graph = build(&job(), None, &task(State::Queued), 500);
+        assert!(graph.nodes.iter().all(|n| n.state == Progress::NotStarted));
+    }
+
+    #[test]
+    fn counts_runs_and_shares_no_command_between_scripts() {
+        let both = script(
+            "w/job.cmd",
+            "call a.cmd\ncall b.cmd",
+            vec![
+                script("w/a.cmd", "ninja\nmake", Vec::new()),
+                script("w/b.cmd", "ninja", Vec::new()),
+            ],
+        );
+        let tree = tree(&[
+            (None, "cmd /c job.cmd", 0, Some(100)),
+            (Some(0), "make", 10, Some(20)),
+            (Some(0), "ninja", 20, Some(30)),
+            (Some(0), "make", 50, Some(60)),
+        ]);
+        let graph = build(&both, Some(&tree), &task(State::Succeeded), 500);
+        assert_eq!(
+            shown(&graph),
+            ["job.cmd Done 1 100", "a.cmd Done 2 20", "b.cmd Unknown 0"]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_short_folder_name_is_the_same_folder() {
+        assert!(same_path(
+            "c:/users/runner~1/a.cmd",
+            "c:/users/runneradmin/a.cmd"
+        ));
+        assert!(same_path(
+            "c:/users/runneradmin/a.cmd",
+            "c:/users/runner~1/a.cmd"
+        ));
+        assert!(!same_path(
+            "c:/users/runner~1/a.cmd",
+            "c:/users/other/a.cmd"
+        ));
+        assert!(!same_path("c:/x/a.cmd", "c:/y/a.cmd"));
+        let folder = Folder::new("short", &[("job.cmd", "cmd /c a.cmd"), ("a.cmd", "")]);
+        let long = folder.0.join("a.cmd").display().to_string();
+        let mut short = folder.0.clone();
+        short.set_file_name("rtq-gr~1");
+        let mut task = task(State::Succeeded);
+        task.spec.cwd = folder.0.display().to_string();
+        let script = script::read(&task.spec, false).unwrap();
+        task.spec.cwd = short.display().to_string();
+        // The scripts were named by the long form, the process by the short one.
+        let tree = tree(&[
+            (None, "cmd /c job.cmd", 0, Some(100)),
+            (
+                Some(0),
+                &format!(
+                    "cmd /c \"{}\"",
+                    long.replace(folder.0.file_name().unwrap().to_str().unwrap(), "rtq-gr~1")
+                ),
+                10,
+                Some(20),
+            ),
+        ]);
+        let graph = build(&script, Some(&tree), &task, 500);
+        assert_eq!(graph.nodes[1].state, Progress::Done);
+        assert!(!graph.nodes[1].guessed);
+    }
+
+    #[test]
+    fn splits_a_command_line() {
+        assert_eq!(
+            arguments(r#""C:\a b\x.exe"  -m "say \"hi\"" """#),
+            [r"C:\a b\x.exe", "-m", r#"say "hi""#, ""]
+        );
+    }
+
+    /// Scripts on disk, read as the task would read them.
+    struct Folder(std::path::PathBuf);
+
+    impl Folder {
+        fn new(name: &str, files: &[(&str, &str)]) -> Folder {
+            let folder =
+                std::env::temp_dir().join(format!("rtq-graph-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            for (file, text) in files {
+                let file = folder.join(file);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, text).unwrap();
+            }
+            Folder(folder)
+        }
+
+        /// The graph of the script a command runs, after a task that started
+        /// these processes below its own.
+        fn graph(&self, command: &[&str], processes: &[&str]) -> Graph {
+            let mut task = task(State::Succeeded);
+            task.spec.command = command.iter().map(|w| w.to_string()).collect();
+            task.spec.cwd = self.0.display().to_string();
+            let script = script::read(&task.spec, false).unwrap();
+            let first = command.join(" ");
+            let mut list = vec![(None, first.as_str(), 0, Some(100))];
+            list.extend(processes.iter().map(|&p| (Some(0), p, 10, Some(20))));
+            build(&script, Some(&tree(&list)), &task, 500)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// One way for a script to call another.
+    struct Way {
+        line: &'static str,
+        file: &'static str,
+        /// The command line of the process it starts, if it starts one.
+        process: Option<&'static str>,
+    }
+
+    const fn own(line: &'static str, file: &'static str, process: &'static str) -> Way {
+        Way {
+            line,
+            file,
+            process: Some(process),
+        }
+    }
+
+    const fn same(line: &'static str, file: &'static str) -> Way {
+        Way {
+            line,
+            file,
+            process: None,
+        }
+    }
+
+    /// Each way gets a script of its own: it must become a box with a line from
+    /// the caller, be seen through its process if it has one, and be said to be
+    /// skipped only if running it would have been noticed.
+    fn check(name: &str, caller: &str, command: &[&str], ways: &[Way]) {
+        for (i, way) in ways.iter().enumerate() {
+            let text = format!("{}\n", way.line);
+            let folder = Folder::new(
+                &format!("{name}{i}"),
+                &[(caller, text.as_str()), (way.file, "")],
+            );
+            let graph = folder.graph(command, &[]);
+            let line = way.line;
+            assert_eq!(graph.edges, [(0, 1)], "{line}");
+            assert!(
+                key(&graph.nodes[1].path).ends_with(&key(way.file)),
+                "{line}"
+            );
+            let expected = if way.process.is_some() {
+                Progress::Skipped
+            } else {
+                Progress::Unknown
+            };
+            assert_eq!(graph.nodes[1].state, expected, "{line}");
+            if let Some(process) = way.process {
+                let graph = folder.graph(command, &[process]);
+                let node = &graph.nodes[1];
+                assert_eq!((node.state, node.runs), (Progress::Done, 1), "{line}");
+                assert!(!node.guessed, "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_way_a_batch_file_calls_a_script() {
+        check(
+            "cmd",
+            "job.cmd",
+            &["cmd", "/c", "job.cmd"],
+            &[
+                same("call a.cmd", "a.cmd"),
+                same("call a.bat", "a.bat"),
+                same("a.cmd", "a.cmd"),
+                same("@call \"%~dp0a.cmd\" x", "a.cmd"),
+                same("if exist x.txt call a.cmd", "a.cmd"),
+                same("if \"%X%\"==\"1\" (echo) else call a.cmd", "a.cmd"),
+                same("echo x && call a.cmd", "a.cmd"),
+                same("call ^\n a.cmd", "a.cmd"),
+                same("call sub\\a.cmd", "sub/a.cmd"),
+                own("cmd /c a.cmd", "a.cmd", "cmd  /c a.cmd"),
+                own("cmd /d /c \"a.cmd x\"", "a.cmd", "cmd /d /c \"a.cmd x\""),
+                own("powershell -File a.ps1", "a.ps1", "powershell  -File a.ps1"),
+                own(
+                    "pwsh -NoProfile -ExecutionPolicy Bypass a.ps1",
+                    "a.ps1",
+                    "pwsh -NoProfile -ExecutionPolicy Bypass a.ps1",
+                ),
+                own("sh a.sh", "a.sh", "sh  a.sh"),
+                own("bash -e a.sh", "a.sh", "bash -e a.sh"),
+                own("python a.py", "a.py", "python  a.py"),
+                own("py -3 a.py", "a.py", "py  -3 a.py"),
+                own("node a.js", "a.js", "\"C:\\x\\node.exe\"  a.js"),
+                // Run by the program its type belongs to.
+                own("a.py", "a.py", "C:\\x\\python.exe \"a.py\" "),
+                own("call a.js", "a.js", "node.exe a.js"),
+            ],
+        );
+    }
+
+    #[test]
+    fn every_way_a_powershell_script_calls_a_script() {
+        check(
+            "ps",
+            "job.ps1",
+            &["powershell", "-File", "job.ps1"],
+            &[
+                same(". .\\a.ps1", "a.ps1"),
+                same("& .\\a.ps1 -Verbose", "a.ps1"),
+                same(".\\a.ps1", "a.ps1"),
+                same("& \"$PSScriptRoot\\a.ps1\"", "a.ps1"),
+                same("& \"${PSScriptRoot}\\a.ps1\"", "a.ps1"),
+                same(". (Join-Path $PSScriptRoot 'a.ps1')", "a.ps1"),
+                same("if ($x) { .\\a.ps1 }", "a.ps1"),
+                same("$out = .\\a.ps1", "a.ps1"),
+                own("cmd /c a.cmd", "a.cmd", "cmd.exe /c a.cmd"),
+                // What Windows makes of a batch file run by its name.
+                own("& .\\a.cmd", "a.cmd", "cmd.exe /c \"\".\\a.cmd\" \""),
+                own("powershell -File a.ps1", "a.ps1", "powershell -File a.ps1"),
+                own("sh a.sh", "a.sh", "sh a.sh"),
+                own("python a.py", "a.py", "python a.py"),
+                own("node a.js", "a.js", "node a.js"),
+            ],
+        );
+    }
+
+    #[test]
+    fn every_way_a_shell_script_calls_a_script() {
+        check(
+            "sh",
+            "job.sh",
+            &["sh", "job.sh"],
+            &[
+                same(". ./a.sh", "a.sh"),
+                same("source ./a.sh", "a.sh"),
+                same("if true; then . ./a.sh; fi", "a.sh"),
+                same(". \"$(dirname \"$0\")/a.sh\"", "a.sh"),
+                own("./a.sh", "a.sh", "/bin/sh ./a.sh"),
+                own("sh a.sh", "a.sh", "sh a.sh"),
+                own("bash -eu a.sh", "a.sh", "bash -eu a.sh"),
+                own("exec ./a.sh", "a.sh", "/bin/sh ./a.sh"),
+                own("FOO=1 ./a.sh", "a.sh", "/bin/sh ./a.sh"),
+                own("\"${0%/*}/a.sh\"", "a.sh", "/bin/sh ./a.sh"),
+                own("x=$(./a.sh)", "a.sh", "/bin/sh ./a.sh"),
+                own("true | ./a.sh", "a.sh", "/bin/sh ./a.sh"),
+                own("python3 a.py", "a.py", "python3 a.py"),
+                own("node a.js", "a.js", "node a.js"),
+            ],
+        );
+    }
+
+    /// Calls whose file cannot be read are boxes too.
+    #[test]
+    fn a_script_that_cannot_be_read_still_has_a_box() {
+        let folder = Folder::new(
+            "unread",
+            &[(
+                "job.sh",
+                "\"$TOOLS/variable.sh\"\nsh missing.sh\ncd sub\n./moved.sh\n",
+            )],
+        );
+        let graph = folder.graph(&["sh", "job.sh"], &["sh missing.sh"]);
+        assert_eq!(graph.edges, [(0, 1), (0, 2), (0, 3)]);
+        let states: Vec<_> = graph.nodes.iter().skip(1).map(|n| n.state).collect();
+        // One whose name holds a variable can never be recognised. A missing
+        // one that was written while the task ran is seen all the same.
+        assert_eq!(
+            states,
+            [Progress::Unknown, Progress::Done, Progress::Skipped]
+        );
+    }
+
+    #[test]
+    fn a_script_called_from_several_places_is_one_box() {
+        let folder = Folder::new(
+            "shared",
+            &[
+                ("job.sh", "sh a.sh\nsh b.sh\nsh a.sh\nsh job.sh\n"),
+                ("a.sh", "sh ./b.sh\n"),
+                ("b.sh", "sh a.sh\n"),
+            ],
+        );
+        let graph = folder.graph(&["sh", "job.sh"], &[]);
+        assert_eq!(graph.nodes.len(), 3);
+        let mut edges = graph.edges.clone();
+        edges.sort();
+        // Both ways round between the two, and none from a script to itself.
+        assert_eq!(edges, [(0, 1), (0, 2), (1, 2), (2, 1)]);
+    }
+
+    /// The forms of a line that runs a program, with the process it gives.
+    #[test]
+    fn every_way_a_program_is_recognised() {
+        let cases = [
+            ("a.cmd", "ninja", "ninja"),
+            ("a.cmd", "@cargo build", "cargo  build"),
+            ("a.cmd", "call cargo build", "cargo  build"),
+            ("a.cmd", "cargo.exe build", "\"C:\\x y\\cargo.exe\" build"),
+            ("a.cmd", "\"C:\\x y\\cargo.exe\" build", "cargo build"),
+            ("a.cmd", "cargo test -- \"a b\"", "cargo  test -- \"a b\""),
+            ("a.cmd", "cargo test > out.txt 2>&1", "cargo  test"),
+            ("a.cmd", "echo x | findstr x", "findstr  x"),
+            ("a.cmd", "(cargo doc)", "cargo  doc"),
+            ("a.cmd", "cargo ^\n  bench", "cargo    bench"),
+            ("a.ps1", "cargo build", "\"C:\\x\\cargo.exe\" build"),
+            (
+                "a.ps1",
+                "& \"C:\\x y\\tool.exe\" go",
+                "\"C:\\x y\\tool.exe\" go",
+            ),
+            ("a.ps1", "if ($x) { cargo build }", "cargo build"),
+            ("a.ps1", "$out = cargo metadata", "cargo metadata"),
+            ("a.sh", "cargo build", "cargo build"),
+            ("a.sh", "FOO=1 BAR=2 cargo build", "cargo build"),
+            ("a.sh", "exec cargo build", "cargo build"),
+            ("a.sh", "if true; then cargo build; fi", "cargo build"),
+            ("a.sh", "true && /usr/bin/make -j4", "make -j4"),
+        ];
+        for (i, (file, line, process)) in cases.iter().enumerate() {
+            let interpreter = match file.rsplit('.').next().unwrap() {
+                "cmd" => ["cmd", "/c"],
+                "ps1" => ["powershell", "-File"],
+                _ => ["sh", "-e"],
+            };
+            let call = match *file {
+                "a.cmd" => "call a.cmd",
+                "a.ps1" => ". .\\a.ps1",
+                _ => ". ./a.sh",
+            };
+            let job = file.replace("a.", "job.");
+            let text = format!("{line}\n");
+            let folder = Folder::new(
+                &format!("program{i}"),
+                &[(job.as_str(), call), (file, text.as_str())],
+            );
+            let graph = folder.graph(&[interpreter[0], interpreter[1], &job], &[process]);
+            let node = &graph.nodes[1];
+            assert_eq!((node.state, node.guessed), (Progress::Done, true), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_program_with_other_arguments_is_not_the_scripts() {
+        let folder = Folder::new(
+            "arguments",
+            &[("job.cmd", "call a.cmd"), ("a.cmd", "cargo build")],
+        );
+        let graph = folder.graph(&["cmd", "/c", "job.cmd"], &["cargo build --release"]);
+        assert_eq!(graph.nodes[1].state, Progress::Skipped);
+    }
+
+    /// What must not be taken as a sign that a script ran.
+    #[test]
+    fn what_cannot_be_recognised_stays_unknown() {
+        let cases = [
+            ("echo cargo build", "echo cargo build"),
+            ("rem cargo build", "cargo build"),
+            ("cargo build %FLAGS%", "cargo build -r"),
+            ("set X=1", "set X=1"),
+        ];
+        for (i, (line, process)) in cases.iter().enumerate() {
+            let folder = Folder::new(
+                &format!("unknown{i}"),
+                &[("job.cmd", "call a.cmd"), ("a.cmd", line)],
+            );
+            let graph = folder.graph(&["cmd", "/c", "job.cmd"], &[process]);
+            assert_eq!(graph.nodes[1].state, Progress::Unknown, "{line}");
+        }
+    }
+}

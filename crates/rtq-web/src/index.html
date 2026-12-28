@@ -37,6 +37,19 @@
   dl.options { margin: 0; }
   #task-env dd, #task-touched dd { overflow-wrap: anywhere; white-space: pre-wrap; }
   #task-script details { margin: .5rem 0 .5rem 1rem; }
+  #task-graph > div { overflow: auto; max-height: 65vh; }
+  #task-graph svg { display: block; font-size: .8rem; }
+  #task-graph .edge { fill: none; stroke: var(--muted); }
+  #task-graph .node { cursor: pointer; --state: light-dark(#6b6b6b, #a0a0a0); }
+  #task-graph .node rect { fill: transparent; stroke: var(--state); stroke-width: 1.5; }
+  #task-graph .node text { fill: currentColor; }
+  #task-graph .node .how { fill: var(--state); }
+  #task-graph .node:hover rect, #task-graph .node:focus-visible rect, #task-graph .node[aria-pressed=true] rect { stroke-width: 3.5; }
+  #task-graph .node.running { --state: light-dark(#0b62c4, #6cb6ff); }
+  #task-graph .node.done { --state: light-dark(#1a7f37, #4ac26b); }
+  /* The border says it too, so that it does not depend on color alone. */
+  #task-graph .node.not_started rect { stroke-dasharray: 6 4; }
+  #task-graph .node.skipped rect, #task-graph .node.unknown rect { stroke-dasharray: 2 3; }
   pre { border: 1px solid var(--line); border-radius: 6px; padding: .6rem .8rem; max-height: 65vh; overflow: auto; font-size: .82rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   #task-processes ul { list-style: none; margin: 0; padding-left: 1.1rem; }
   #task-processes > ul { padding-left: 0; max-height: 65vh; overflow: auto; }
@@ -94,6 +107,12 @@
   <summary></summary>
   <p class="meta"></p>
   <pre></pre>
+</details>
+<details id="task-graph" hidden>
+  <summary></summary>
+  <p class="meta">Worked out from the programs seen to run, so it is a guess, and a time marked ~ is rough. Select a script to read it.</p>
+  <div></div>
+  <section></section>
 </details>
 <details id="task-script" hidden>
   <summary></summary>
@@ -577,6 +596,125 @@ function scriptContents(script) {
   return parts;
 }
 
+// Each state has a mark and words of its own, apart from its color.
+const PROGRESS = {
+  not_started: '○ not started',
+  running: '▶ running',
+  done: '✓ done',
+  skipped: '– skipped',
+  unknown: '? unknown',
+};
+
+function svg(tag, attributes, text) {
+  const e = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [name, value] of Object.entries(attributes)) e.setAttribute(name, value);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+// The column of each script: one past the furthest of those that call it. A
+// call back to a script that leads here is left out, or there would be no end.
+function columns(count, edges) {
+  const forward = [];
+  const state = new Array(count).fill(0);
+  const order = [];
+  const visit = from => {
+    state[from] = 1;
+    for (const [a, b] of edges) {
+      if (a !== from || state[b] === 1) continue;
+      forward.push([a, b]);
+      if (state[b] === 0) visit(b);
+    }
+    state[from] = 2;
+    order.unshift(from);
+  };
+  visit(0);
+  const column = new Array(count).fill(0);
+  for (const from of order) {
+    for (const [a, b] of forward) if (a === from) column[b] = Math.max(column[b], column[a] + 1);
+  }
+  return column;
+}
+
+function findScript(script, path) {
+  if (script === null || (script.path === path && script.text !== null)) return script;
+  for (const call of script.calls ?? []) {
+    const found = findScript(call, path);
+    if (found) return found;
+  }
+  return script.path === path ? script : null;
+}
+
+// The script of the selected node, below the graph.
+function showSelected(view) {
+  const panel = $('task-graph').querySelector('section');
+  const script = view.selected === null ? null : findScript(view.scripts, view.selected);
+  const parts = script === null ? [] : scriptContents({ ...script, calls: [] });
+  update({}, panel, parts);
+}
+
+function fillGraph(view, graph) {
+  const box = $('task-graph');
+  // A script that calls none has nothing to draw.
+  box.hidden = graph === null || graph.nodes.length < 2;
+  const text = JSON.stringify(graph);
+  if (box.hidden || view.graph === text) return;
+  view.graph = text;
+  const { nodes, edges } = graph;
+  const count = state => nodes.filter(n => n.state === state).length;
+  box.querySelector('summary').textContent = 'Script graph (' + count('done') + ' of ' + nodes.length + ' done' +
+    (count('running') ? ', ' + count('running') + ' running' : '') + ')';
+  const WIDTH = 210, HEIGHT = 44, ACROSS = 250, DOWN = 56;
+  const rows = [];
+  const places = columns(nodes.length, edges).map(column => {
+    rows[column] = (rows[column] ?? 0) + 1;
+    return [column * ACROSS + 2, (rows[column] - 1) * DOWN + 2];
+  });
+  const size = { width: (rows.length - 1) * ACROSS + WIDTH + 4, height: (Math.max(...rows) - 1) * DOWN + HEIGHT + 4 };
+  const picture = svg('svg', size);
+  for (const [a, b] of edges) {
+    const [x1, y1] = [places[a][0] + WIDTH, places[a][1] + HEIGHT / 2];
+    const [x2, y2] = [places[b][0], places[b][1] + HEIGHT / 2];
+    picture.append(svg('path', { class: 'edge', d: `M${x1} ${y1} C${x1 + 40} ${y1} ${x2 - 40} ${y2} ${x2} ${y2}` }));
+    picture.append(svg('path', { class: 'edge', d: `M${x2 - 6} ${y2 - 4} L${x2} ${y2} L${x2 - 6} ${y2 + 4}` }));
+  }
+  const focused = document.activeElement?.dataset.path;
+  let refocus;
+  nodes.forEach((n, i) => {
+    const [x, y] = places[i];
+    const name = fileName(n.path);
+    let how = PROGRESS[n.state];
+    if (n.ran_ms !== null) how += ', ' + (n.guessed ? '~' : '') + span(Math.floor(n.ran_ms / 1000));
+    if (n.runs > 1) how += ', ' + n.runs + ' times';
+    const node = svg('g', { class: 'node ' + n.state, tabindex: 0, role: 'button', 'aria-pressed': view.selected === n.path });
+    node.dataset.path = n.path;
+    node.append(
+      svg('title', {}, n.path + ': ' + how),
+      svg('rect', { x, y, width: WIDTH, height: HEIGHT, rx: 6 }),
+      svg('text', { x: x + 8, y: y + 18 }, name.length > 28 ? name.slice(0, 27) + '…' : name),
+      svg('text', { x: x + 8, y: y + 35, class: 'how' }, how),
+    );
+    const select = () => {
+      view.selected = view.selected === n.path ? null : n.path;
+      for (const other of picture.querySelectorAll('.node')) {
+        other.setAttribute('aria-pressed', other.dataset.path === view.selected);
+      }
+      // The next look draws it again, with the same node selected.
+      showSelected(view);
+    };
+    node.addEventListener('click', select);
+    node.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      select();
+    });
+    if (focused === n.path) refocus = node;
+    picture.append(node);
+  });
+  box.querySelector('div').replaceChildren(picture);
+  refocus?.focus({ preventScroll: true });
+}
+
 // The copy never changes, so this is done once for each view of a task.
 function fillRefusal(refusal) {
   const box = $('task-refusal');
@@ -763,6 +901,9 @@ async function refreshTask() {
       const answer = await fetch('/api/refusal/' + view.id, { cache: 'no-store' });
       if (answer.ok) refusal = await answer.json();
     }
+    let graph;
+    const graphAnswer = await fetch('/api/graph/' + view.id, { cache: 'no-store' });
+    if (graphAnswer.ok) graph = await graphAnswer.json();
     let processes;
     if (t.started_ms !== null) {
       const answer = await fetch('/api/processes/' + view.id, { cache: 'no-store' });
@@ -779,8 +920,13 @@ async function refreshTask() {
     }
     if (processes !== undefined) fillProcesses(view, processes);
     if (script !== undefined) {
+      view.scripts = script;
       fillScript(view, script);
       view.scriptKept = t.state !== 'queued' && !script?.as_now && view.script === JSON.stringify(script);
+    }
+    if (graph !== undefined) {
+      fillGraph(view, graph);
+      showSelected(view);
     }
     view.stale = false;
     update(view, $('task-head'), [el('h2', '', 'Task #' + t.id), el('div', 'title', t.title)]);
@@ -816,16 +962,17 @@ $('task-log').addEventListener('scroll', () => { if (openTask) openTask.follow =
 
 function show(id) {
   if (openTask?.id === id) return;
-  openTask = id === null ? null : { id, read: 0, done: false, busy: false, stale: false, follow: false, decoder: new TextDecoder() };
+  openTask = id === null ? null : { id, read: 0, done: false, busy: false, stale: false, follow: false, scripts: null, selected: null, decoder: new TextDecoder() };
   for (const part of ['task-head', 'task-resubmit', 'task-facts', 'task-log', 'task-log-note']) $(part).replaceChildren();
   $('task-resubmit').hidden = true;
   $('task-log').hidden = $('task-log-link').hidden = true;
-  for (const part of ['task-touched', 'task-env', 'task-env-file', 'task-refusal', 'task-script', 'task-processes']) {
+  for (const part of ['task-touched', 'task-env', 'task-env-file', 'task-refusal', 'task-graph', 'task-script', 'task-processes']) {
     $(part).hidden = true;
     $(part).open = false;
   }
   // Or a script of the last task could stay open in this one.
   $('task-script').querySelector('div').replaceChildren();
+  for (const part of ['div', 'section']) $('task-graph').querySelector(part).replaceChildren();
   $('task-processes').querySelector('ul').replaceChildren();
   if (id !== null) {
     $('task-log-link').href = '/log/' + id;

@@ -14,6 +14,7 @@ use serde::Serialize;
 use crate::client;
 use crate::deny::Refusal;
 use crate::events::{Event, Events, Kind, Next, Subscription};
+use crate::graph::{self, Graph};
 use crate::ipc::{self, Request, Response};
 use crate::lookup::FileCopy;
 use crate::model::{OwnEstimates, Spec, State, Task, now_ms};
@@ -402,6 +403,14 @@ impl Daemon {
             ),
             None => self.store.load_processes(id),
         }
+    }
+
+    /// The scripts of a task as a graph, with how far it has got.
+    pub fn graph(&self, id: u64) -> Option<Graph> {
+        let task = self.core().tasks.get(&id)?.clone();
+        let script = self.script(id)?;
+        let processes = self.processes(id);
+        Some(graph::build(&script, processes.as_ref(), &task, now_ms()))
     }
 
     /// Ends the record of a task's processes and writes it to disk.

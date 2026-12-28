@@ -492,7 +492,8 @@ Open it with `rtq web` or from the tray icon. It is normally at
   Click a task to see its details: state, the command that ran, the `rtq` command
   that added it, folder, branch,
   [environment variables](#environment-variables), times, output,
-  [the script it runs](#the-script-of-a-task) and
+  [the script it runs](#the-script-of-a-task),
+  [how far its scripts have got](#how-far-the-scripts-have-got) and
   [the processes it started](#the-processes-of-a-task).
 - **Settings** changes the settings.
 - **Restart** and **Stop** act on `rtq` itself, and ask first when tasks are
@@ -554,6 +555,38 @@ own. The copies are taken when the task starts, like the first one.
 
 Scripts can hold passwords. The copies are kept on disk and shown on the web
 page.
+
+### How far the scripts have got
+
+When the script calls others, the view has a `Script graph` drop-down. Each
+script is a box, with a line to each script it calls; one that is called from
+several places is one box with several lines. Select a box to read the script.
+
+| State | What it means |
+| --- | --- |
+| `○ not started` | Not seen to run yet. |
+| `▶ running` | It, or a script it calls, is taken to be running. |
+| `✓ done` | It was seen to run. |
+| `– skipped` | The task ended and it was never seen. |
+| `? unknown` | `rtq` cannot tell. |
+
+The task's own script is as far as the task is. For the others, `rtq` can only
+go by [the processes of the task](#the-processes-of-a-task):
+
+- A script that is started as a process of its own, such as with
+  `powershell -File x.ps1`, `cmd /c x.cmd` or `sh x.sh`, is seen itself, and
+  its time and number of runs are those of the process.
+- A script that runs in the shell of its caller, as with `call x.cmd` or
+  `. ./x.sh`, cannot be seen. It is recognised by a program it runs, such as
+  `cargo test`, when no other script runs the same. Its time is marked `~`, as it
+  only covers what those programs took, and the number of runs is a guess.
+- So a script that only uses commands built into the shell, or commands with
+  variables, stays `unknown`. A script also stays `unknown` rather than
+  `skipped` when processes of the task could not be read.
+- A program that runs very briefly can be missed, so a script can be shown as
+  `skipped` or `running` when it is not. This is more likely on Linux.
+- A script that is called from several scripts does not count towards any of
+  them, as `rtq` cannot tell which one called it.
 
 ### The processes of a task
 

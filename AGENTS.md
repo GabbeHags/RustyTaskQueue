@@ -64,6 +64,7 @@ run the real program are in `tests/cli.rs`.
 | `calls.rs` | The scripts that a script calls |
 | `processes.rs` | The tree of processes a task has started |
 | `touched.rs` | Which variables of a task it seems to use, and why |
+| `graph.rs` | How far a task has got through its scripts. No side effects |
 | `ipc.rs` | Messages to and from the background process |
 
 ## Rules the design depends on

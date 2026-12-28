@@ -157,7 +157,7 @@ pub(crate) struct Target {
     pub(crate) moved: bool,
 }
 
-fn context(spec: &Spec) -> Ctx {
+pub(crate) fn context(spec: &Spec) -> Ctx {
     Ctx {
         cwd: PathBuf::from(&spec.cwd),
         path: spec.search_path().map(OsString::from),
