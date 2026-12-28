@@ -327,6 +327,19 @@ mod tests {
     }
 
     #[test]
+    fn waiting_time_counts_up_until_the_task_starts() {
+        let waited = |t: &Task, now_secs: u64| {
+            view(t, &History::default(), String::new(), now_secs * 1000).waited_secs
+        };
+        let mut t = task(1, None, 10);
+        assert_eq!(waited(&t, 70), 60);
+        assert_eq!(waited(&t, 130), 120);
+        t.state = State::Running;
+        t.started_ms = Some(100_000);
+        assert_eq!(waited(&t, 130), 90);
+    }
+
+    #[test]
     fn expected_start_adds_up_and_marks_unknowns() {
         let mut running = task(1, Some(100), 0);
         running.state = State::Running;
