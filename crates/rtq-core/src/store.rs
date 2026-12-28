@@ -166,9 +166,9 @@ impl Config {
             setting(
                 "keep_history",
                 "number",
-                "How many kinds of task to keep run times for, which the time estimates use. Over \
-                 the limit, the kind whose last successful run is oldest is forgotten for good. \
-                 0 keeps all.",
+                "How many kinds of task to keep run times for, which the time estimates use, and \
+                 as many scripts and programs within tasks. Over the limit, the one whose last \
+                 successful run is oldest is forgotten for good. 0 keeps all.",
             ),
             setting(
                 "env_file",
@@ -210,6 +210,14 @@ pub struct DaemonInfo {
     pub port: u16,
     pub web_port: u16,
     pub token: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PartEntry {
+    key: String,
+    /// Milliseconds, or how many times a script ran in one task.
+    value: u64,
+    at_ms: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -434,11 +442,22 @@ impl Store {
                 })
             }
             "keep_history" => {
-                let have = self.history().len();
-                let goes = extra(have, new.keep_history);
-                (goes > extra(have, old.keep_history)).then(|| match goes {
-                    1 => "The run times of 1 kind of task will be deleted for good.".into(),
-                    n => format!("The run times of {n} kinds of task will be deleted for good."),
+                let lost = |have: usize| {
+                    let goes = extra(have, new.keep_history);
+                    (goes > extra(have, old.keep_history)).then_some(goes)
+                };
+                let tasks = lost(self.history().len()).map(|n| match n {
+                    1 => "1 kind of task".into(),
+                    n => format!("{n} kinds of task"),
+                });
+                let parts = lost(self.parts().kinds()).map(|n| match n {
+                    1 => "1 script or program".into(),
+                    n => format!("{n} scripts and programs"),
+                });
+                let both: Vec<String> = tasks.into_iter().chain(parts).collect();
+                (!both.is_empty()).then(|| {
+                    let both = both.join(" and ");
+                    format!("The run times of {both} will be deleted for good.")
                 })
             }
             _ => None,
@@ -527,25 +546,83 @@ impl Store {
         History::from_runs(self.runs().into_iter().map(|e| (e.key, e.secs)))
     }
 
-    /// Forgets all but the `keep` kinds of task that ran most recently.
-    pub fn trim_history(&self, keep: usize) -> Result<()> {
-        let runs = self.runs();
-        // When each kind last ran; the place in the file settles a tie.
-        let mut last = std::collections::HashMap::new();
-        for (place, run) in runs.iter().enumerate() {
-            last.insert(run.key.as_str(), (run.at_ms, place));
-        }
-        let mut newest: Vec<_> = last.into_iter().collect();
-        newest.sort_by_key(|(_, when)| std::cmp::Reverse(*when));
-        let kept: std::collections::HashSet<&str> =
-            newest.into_iter().take(keep).map(|(key, _)| key).collect();
+    /// Keeps the run times of scripts and programs, apart from those of tasks
+    /// so that they cannot push each other out.
+    pub(crate) fn record_parts(&self, parts: &[(String, u64)], at_ms: u64) -> Result<()> {
         let mut text = String::new();
-        for run in runs.iter().filter(|r| kept.contains(r.key.as_str())) {
-            text.push_str(&serde_json::to_string(run)?);
+        for (key, value) in parts {
+            let entry = PartEntry {
+                key: key.clone(),
+                value: *value,
+                at_ms,
+            };
+            text.push_str(&serde_json::to_string(&entry)?);
             text.push('\n');
         }
-        write_replace(&self.home.join("history.jsonl"), text.as_bytes())
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.home.join("parts.jsonl"))?;
+        file.write_all(text.as_bytes())?;
+        Ok(())
     }
+
+    fn part_runs(&self) -> Vec<PartEntry> {
+        let text = fs::read_to_string(self.home.join("parts.jsonl")).unwrap_or_default();
+        text.lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    pub(crate) fn parts(&self) -> History {
+        History::from_runs(self.part_runs().into_iter().map(|e| (e.key, e.value)))
+    }
+
+    /// Forgets all but the `keep` kinds of task that ran most recently, and as
+    /// many scripts and programs.
+    pub fn trim_history(&self, keep: usize) -> Result<()> {
+        let runs = self.runs();
+        trim(&self.home.join("history.jsonl"), &runs, keep, |run| {
+            (&run.key, run.at_ms)
+        })?;
+        let parts = self.part_runs();
+        if parts.is_empty() {
+            return Ok(());
+        }
+        trim(&self.home.join("parts.jsonl"), &parts, keep, |part| {
+            (kind_of(&part.key), part.at_ms)
+        })
+    }
+}
+
+/// The key without what says which of a kind's numbers a line holds.
+fn kind_of(key: &str) -> &str {
+    key.split('\t').next().unwrap_or(key)
+}
+
+/// Rewrites a file of one entry a line with the `keep` kinds that ran last.
+fn trim<T: Serialize>(
+    path: &Path,
+    entries: &[T],
+    keep: usize,
+    kind: impl Fn(&T) -> (&str, u64),
+) -> Result<()> {
+    // When each kind last ran; the place in the file settles a tie.
+    let mut last = std::collections::HashMap::new();
+    for (place, entry) in entries.iter().enumerate() {
+        let (key, at_ms) = kind(entry);
+        last.insert(key, (at_ms, place));
+    }
+    let mut newest: Vec<_> = last.into_iter().collect();
+    newest.sort_by_key(|(_, when)| std::cmp::Reverse(*when));
+    let kept: std::collections::HashSet<&str> =
+        newest.into_iter().take(keep).map(|(key, _)| key).collect();
+    let mut text = String::new();
+    for entry in entries.iter().filter(|e| kept.contains(kind(e).0)) {
+        text.push_str(&serde_json::to_string(entry)?);
+        text.push('\n');
+    }
+    write_replace(path, text.as_bytes())
 }
 /// Run times of earlier successful tasks, by key.
 #[derive(Clone, Debug, Default)]
@@ -574,6 +651,15 @@ impl History {
     /// How many kinds of task have run times.
     pub fn len(&self) -> usize {
         self.runs.len()
+    }
+
+    /// Like `len`, counting once what has two numbers.
+    fn kinds_of(&self) -> std::collections::HashSet<&str> {
+        self.runs.keys().map(|key| kind_of(key)).collect()
+    }
+
+    pub(crate) fn kinds(&self) -> usize {
+        self.kinds_of().len()
     }
 
     pub fn is_empty(&self) -> bool {

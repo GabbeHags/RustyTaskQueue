@@ -12,6 +12,7 @@ pub mod compare;
 pub mod daemon;
 pub mod deny;
 mod envfile;
+mod estimate;
 mod estimator;
 pub mod events;
 pub mod graph;

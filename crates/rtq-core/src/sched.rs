@@ -15,6 +15,7 @@ const UNKNOWN_SECS: u64 = 300;
 pub enum Source {
     Guess,
     Estimator,
+    Scripts,
     History,
     Unknown,
 }
@@ -25,6 +26,8 @@ pub fn expected(task: &Task, history: &History) -> (Option<u64>, Source) {
         (Some(secs), Source::Guess)
     } else if let Some(secs) = task.own_estimates.and_then(|own| own.estimator_secs) {
         (Some(secs), Source::Estimator)
+    } else if let Some(secs) = task.own_estimates.and_then(|own| own.scripts_secs) {
+        (Some(secs), Source::Scripts)
     } else if let Some(secs) = history.estimate(&task.spec.key) {
         (Some(secs), Source::History)
     } else {

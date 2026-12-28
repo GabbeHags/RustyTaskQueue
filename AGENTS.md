@@ -68,6 +68,7 @@ run the real program are in `tests/cli.rs`.
 | `touched.rs` | Which variables of a task it seems to use, and why |
 | `graph.rs` | How far a task has got through its scripts. No side effects |
 | `compare.rs` | What differs between a resubmitted task and the old one. No side effects |
+| `estimate.rs` | What scripts are expected to take, and what a run teaches. No side effects |
 | `ipc.rs` | Messages to and from the background process |
 
 ## Rules the design depends on

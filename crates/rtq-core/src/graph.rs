@@ -34,6 +34,12 @@ pub struct Node {
     pub ran_ms: Option<u64>,
     /// Worked out from the programs it runs, so times are about right at best.
     pub guessed: bool,
+    /// What it was expected to take when the task was added.
+    #[serde(default)]
+    pub expected_ms: Option<u64>,
+    /// Parts of it were unknown, so it was expected to take longer than that.
+    #[serde(default)]
+    pub expected_at_least: bool,
 }
 
 /// The first node is the script of the task.
@@ -46,10 +52,14 @@ pub struct Graph {
 
 /// What is known of one script before looking at any process.
 #[derive(Default)]
-struct File {
+pub(crate) struct File {
     key: String,
+    pub path: String,
+    pub text: Option<String>,
+    /// Every line that may take time is among `commands` or the calls.
+    pub readable: bool,
     /// The programs it runs, and how many of its lines run each.
-    commands: HashMap<Vec<String>, u32>,
+    pub commands: HashMap<Vec<String>, u32>,
     /// Some caller starts it as a process of its own.
     spawned: bool,
 }
@@ -159,16 +169,31 @@ fn assignment(word: &str) -> bool {
     })
 }
 
-/// Reads off a script the programs it runs, and the calls it makes to processes.
-fn commands(script: &Script, ctx: &Ctx) -> (HashMap<Vec<String>, u32>, HashSet<String>) {
+/// Whether a built-in of a shell may take long, or run something that cannot be
+/// read off the line.
+fn hides_work(word: &str, dialect: Dialect) -> bool {
+    let word = word.to_ascii_lowercase();
+    match dialect {
+        Dialect::Cmd => ["for", "start"].contains(&word.as_str()),
+        Dialect::PowerShell => ["start-", "invoke-", "wait-"]
+            .iter()
+            .any(|verb| word.starts_with(verb)),
+        _ => word == "eval",
+    }
+}
+
+/// Reads off a script the programs it runs, and the calls it makes to processes,
+/// and whether that is all of it.
+fn commands(script: &Script, ctx: &Ctx) -> (HashMap<Vec<String>, u32>, HashSet<String>, bool) {
     let mut commands = HashMap::new();
+    let mut readable = true;
     let mut spawned = HashSet::new();
     let path = Path::new(&script.path);
     let Some(text) = &script.text else {
-        return (commands, spawned);
+        return (commands, spawned, false);
     };
     let Some(dialect) = calls::language(path, text) else {
-        return (commands, spawned);
+        return (commands, spawned, false);
     };
     let folder = path.parent().unwrap_or(Path::new("")).display().to_string();
     let mut ctx = ctx.clone();
@@ -203,7 +228,8 @@ fn commands(script: &Script, ctx: &Ctx) -> (HashMap<Vec<String>, u32>, HashSet<S
                 continue;
             }
             // With arguments that are added on the way, no process would match.
-            if inner.more || inner.elsewhere {
+            if inner.more || inner.elsewhere || inner.hidden.is_some() {
+                readable = false;
                 continue;
             }
             let mut words = inner.words;
@@ -217,12 +243,17 @@ fn commands(script: &Script, ctx: &Ctx) -> (HashMap<Vec<String>, u32>, HashSet<S
                 .any(|w| w.contains('$') || w.matches('%').count() > 1 || w.contains('!'));
             // A name before `=` is a key of a table in PowerShell.
             let key = words.get(1).is_some_and(|w| w == "=");
-            if variable
-                || key
-                || first.is_empty()
-                || first.contains('=')
-                || builtin(&first, dialect)
-            {
+            // A label of a batch file.
+            let label = dialect == Dialect::Cmd && first.starts_with(':');
+            if key || first.is_empty() || first.contains('=') || label {
+                continue;
+            }
+            if builtin(&first, dialect) {
+                readable &= !hides_work(&first, dialect);
+                continue;
+            }
+            if variable {
+                readable = false;
                 continue;
             }
             words[0] = first;
@@ -237,7 +268,7 @@ fn commands(script: &Script, ctx: &Ctx) -> (HashMap<Vec<String>, u32>, HashSet<S
             *commands.entry(words).or_insert(0) += 1;
         }
     }
-    (commands, spawned)
+    (commands, spawned, readable)
 }
 
 /// Every script once, with a link for each call.
@@ -252,6 +283,8 @@ fn collect(
     let place = files.iter().position(|f| f.key == name).unwrap_or_else(|| {
         files.push(File {
             key: name,
+            path: script.path.clone(),
+            text: script.text.clone(),
             ..File::default()
         });
         nodes.push(Node {
@@ -260,10 +293,14 @@ fn collect(
             runs: 0,
             ran_ms: None,
             guessed: false,
+            expected_ms: None,
+            expected_at_least: false,
         });
         files.len() - 1
     });
-    let (commands, spawned) = commands(script, ctx);
+    let (commands, spawned, readable) = commands(script, ctx);
+    // A script met again further down is listed there without its calls.
+    files[place].readable |= readable;
     if !commands.is_empty() {
         files[place].commands = commands;
     }
@@ -277,6 +314,54 @@ fn collect(
         }
     }
     place
+}
+
+/// The scripts of a task and who calls whom, in the order of the graph.
+pub(crate) struct Outline {
+    pub files: Vec<File>,
+    pub edges: Vec<(usize, usize)>,
+}
+
+pub(crate) fn outline(script: &Script, ctx: &Ctx) -> Outline {
+    let (mut files, mut nodes, mut edges) = (Vec::new(), Vec::new(), Vec::new());
+    collect(script, ctx, &mut files, &mut nodes, &mut edges);
+    Outline { files, edges }
+}
+
+fn is_shell(name: &str) -> bool {
+    ["cmd", "powershell", "pwsh", "sh", "bash", "dash"].contains(&program(name).as_str())
+}
+
+/// A program that only starts another one.
+fn is_wrapper(name: &str) -> bool {
+    ["env", "nice", "nohup", "sudo", "time", "timeout", "xargs"].contains(&program(name).as_str())
+}
+
+/// The programs that the shells of a task ran to their end, each with how long
+/// it took, what it started itself included.
+pub(crate) fn programs(tree: &Tree, ctx: &Ctx) -> Vec<(Vec<String>, u64)> {
+    let mut shells = Vec::new();
+    let mut programs = Vec::new();
+    let parents: HashSet<usize> = tree.processes.iter().filter_map(|p| p.parent).collect();
+    for (place, process) in tree.processes.iter().enumerate() {
+        let by_shell = process.parent.is_none_or(|at| shells[at]);
+        // With nothing below it, a wrapper is a program of its own, as
+        // `timeout` is on Windows.
+        let shell =
+            is_shell(&process.name) || (is_wrapper(&process.name) && parents.contains(&place));
+        shells.push(shell && by_shell);
+        let mut words = arguments(&process.command);
+        let ended = process.ended_ms.filter(|_| !process.left_running);
+        let (Some(end), Some(first)) = (ended, words.first()) else {
+            continue;
+        };
+        if shell || !by_shell || script::in_words(&words, Dialect::Direct, ctx).is_some() {
+            continue;
+        }
+        words[0] = program(first);
+        programs.push((words, end.saturating_sub(process.started_ms)));
+    }
+    programs
 }
 
 /// Whether two keys name one path, where Windows may have written a folder in
@@ -323,22 +408,7 @@ fn observe(tree: &Tree, task: &Task, ctx: &Ctx, files: &[File]) -> Vec<Seen> {
     for process in &tree.processes {
         // What a wrapper such as `timeout` starts is as good as started by the
         // shell itself.
-        let shell = [
-            "cmd",
-            "powershell",
-            "pwsh",
-            "sh",
-            "bash",
-            "dash",
-            "env",
-            "nice",
-            "nohup",
-            "sudo",
-            "time",
-            "timeout",
-            "xargs",
-        ]
-        .contains(&program(&process.name).as_str())
+        let shell = (is_shell(&process.name) || is_wrapper(&process.name))
             && process.parent.is_none_or(|at| shells[at]);
         let above = process.parent.and_then(|at| inside[at]);
         let span = (process.started_ms, process.ended_ms.or(task.finished_ms));
@@ -536,6 +606,13 @@ pub(crate) fn build(script: &Script, tree: Option<&Tree>, task: &Task, now: u64)
             .started_ms
             .map(|start| task.finished_ms.unwrap_or(now).saturating_sub(start));
         root.guessed = false;
+    }
+    for node in &mut nodes {
+        let found = task.script_estimates.iter().find(|e| e.path == node.path);
+        if let Some(estimate) = found.filter(|e| e.complete || e.ms > 0) {
+            node.expected_ms = Some(estimate.ms);
+            node.expected_at_least = !estimate.complete;
+        }
     }
     Graph { nodes, edges }
 }

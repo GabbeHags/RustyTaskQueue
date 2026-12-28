@@ -205,6 +205,21 @@ pub struct OwnEstimates {
     /// What the program given with `--estimator` answered.
     #[serde(default)]
     pub estimator_secs: Option<u64>,
+    /// What the scripts add up to, when every part of them was known.
+    #[serde(default)]
+    pub scripts_secs: Option<u64>,
+    /// What the known parts add up to, when some were not.
+    #[serde(default)]
+    pub scripts_at_least_secs: Option<u64>,
+}
+
+/// What one script of a task was expected to take.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptEstimate {
+    pub path: String,
+    pub ms: u64,
+    /// Every part of it was known.
+    pub complete: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -220,6 +235,9 @@ pub struct Task {
     /// Tasks added before this was recorded do not have it.
     #[serde(default)]
     pub own_estimates: Option<OwnEstimates>,
+    /// Of each script, the task's own first; none for a task without scripts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub script_estimates: Vec<ScriptEstimate>,
 }
 
 impl Task {
@@ -234,6 +252,7 @@ impl Task {
             exit_code: None,
             note: None,
             own_estimates: None,
+            script_estimates: Vec::new(),
         }
     }
 

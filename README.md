@@ -135,7 +135,8 @@ in either order. Waiting does not raise it, so it can wait for as long as normal
 tasks keep arriving.
 
 The expected time is `--estimate` if given, else what the `--estimator` program
-printed, else the median of the last five successful runs with the same key, else
+printed, else what the task's [scripts add up to](docs/guide.md#time-estimates),
+else the median of the last five successful runs with the same key, else
 unknown. Unknown tasks rank in the middle.
 By default the key is the repository, the folder inside it and the command, so
 all worktrees of a repository share history.
@@ -174,7 +175,7 @@ the same events with `rtq events`, one line of JSON for each. See
 | `web_port` | `7878` | Port of the queue page (applies after a restart) |
 | `web_refresh_secs` | `30` | Seconds between the page's full refreshes; `0` leaves it to the events |
 | `keep_logs_gb` | `0` | GB of finished tasks and their logs to keep, such as `0.5`; `0` keeps all |
-| `keep_history` | `0` | Kinds of task to keep run times for; `0` keeps all |
+| `keep_history` | `0` | Kinds of task, and scripts and programs, to keep run times for; `0` keeps all |
 | `env_file` | empty | Env file for tasks without `--env-file` or `.rtq.env` |
 | `deny_file` | empty | Refusal file for tasks without `--deny-file` or `.rtq-deny` |
 
