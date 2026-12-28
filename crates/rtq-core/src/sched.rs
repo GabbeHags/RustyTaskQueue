@@ -759,6 +759,15 @@ mod properties {
     use super::*;
     use crate::model::Spec;
 
+    const STATES: [State; 6] = [
+        State::Queued,
+        State::Running,
+        State::Succeeded,
+        State::Failed,
+        State::Cancelled,
+        State::Interrupted,
+    ];
+
     /// Queued tasks with numbers of their own, in any order. One may wait for
     /// any number, also one that is not there or that waits for it in turn.
     fn queued(waits: bool) -> impl Strategy<Value = Vec<Task>> {
@@ -803,17 +812,46 @@ mod properties {
             .collect()
     }
 
+    /// Either order, with any weight on the time waited.
+    fn config() -> impl Strategy<Value = Config> {
+        (any::<bool>(), any::<f64>()).prop_map(|(shortest, aging)| Config {
+            order: if shortest {
+                Order::Shortest
+            } else {
+                Order::Fifo
+            },
+            aging,
+            ..Config::default()
+        })
+    }
+
+    /// Tasks as the queue holds them, by number. One may wait for an earlier
+    /// number, which may be of a task that has been deleted. Half are queued or
+    /// more, as only those can make up a chain that will never start.
+    fn waiting() -> impl Strategy<Value = BTreeMap<u64, Task>> {
+        let state = prop_oneof![Just(State::Queued), proptest::sample::select(&STATES[..])];
+        let after = proptest::option::of(any::<proptest::sample::Index>());
+        // No task is numbered 0, so waiting for it is waiting for a deleted one.
+        proptest::collection::btree_map(1..16u64, (state, after), 0..12).prop_map(|tasks| {
+            tasks
+                .into_iter()
+                .map(|(id, (state, after))| {
+                    let spec = Spec {
+                        after: after.map(|at| at.index(id as usize) as u64),
+                        ..Spec::default()
+                    };
+                    let mut task = Task::new(id, spec);
+                    task.state = state;
+                    (id, task)
+                })
+                .collect()
+        })
+    }
+
     /// Any state, ended at one of few times so that some end together, and with
     /// its size.
     fn sized() -> impl Strategy<Value = Vec<(Task, u64)>> {
-        let state = proptest::sample::select(vec![
-            State::Queued,
-            State::Running,
-            State::Succeeded,
-            State::Failed,
-            State::Cancelled,
-            State::Interrupted,
-        ]);
+        let state = proptest::sample::select(&STATES[..]);
         let rest = (state, proptest::option::of(0..5u64), 0..1000u64);
         proptest::collection::btree_map(any::<u64>(), rest, 0..12)
             .prop_map(|tasks| {
@@ -857,15 +895,9 @@ mod properties {
         fn each_waiting_task_is_ordered_once(
             tasks in queued(true),
             history in history(),
-            shortest in any::<bool>(),
-            aging in any::<f64>(),
+            config in config(),
             now in any::<u64>(),
         ) {
-            let config = Config {
-                order: if shortest { Order::Shortest } else { Order::Fifo },
-                aging,
-                ..Config::default()
-            };
             let mut got = sorted(&tasks, &history, &config, now);
             got.sort_unstable();
             let mut given: Vec<u64> = tasks.iter().map(|task| task.id).collect();
@@ -889,6 +921,101 @@ mod properties {
             arrived.sort_by_key(|task| (task.spec.priority, task.id));
             let arrived: Vec<u64> = arrived.iter().map(|task| task.id).collect();
             prop_assert_eq!(sorted(&tasks, &history, &config, now), arrived);
+        }
+
+        #[test]
+        fn a_task_is_ordered_after_the_queued_one_it_waits_for(
+            mut tasks in queued(true),
+            history in history(),
+            config in config(),
+            now in any::<u64>(),
+        ) {
+            // Only an earlier task can be waited for.
+            for task in &mut tasks {
+                task.spec.after = task.spec.after.filter(|&after| after < task.id);
+            }
+            let got = sorted(&tasks, &history, &config, now);
+            let place = |id| got.iter().position(|&other| other == id);
+            for task in &tasks {
+                if let Some(before) = task.spec.after.and_then(place) {
+                    prop_assert!(place(task.id) > Some(before), "task {} in {:?}", task.id, got);
+                }
+            }
+        }
+
+        /// As no task waits in a circle, only one set of tasks fits this.
+        #[test]
+        fn only_queued_tasks_that_wait_in_vain_never_start(tasks in waiting()) {
+            let found = never_start(&tasks);
+            let never: BTreeSet<u64> = found.iter().map(|(id, _)| *id).collect();
+            prop_assert_eq!(never.len(), found.len());
+            let in_vain: BTreeSet<u64> = tasks
+                .values()
+                .filter(|task| task.state == State::Queued)
+                .filter(|task| {
+                    task.spec.after.is_some_and(|after| {
+                        never.contains(&after)
+                            || tasks.get(&after).is_none_or(|one| {
+                                matches!(
+                                    one.state,
+                                    State::Failed | State::Cancelled | State::Interrupted
+                                )
+                            })
+                    })
+                })
+                .map(|task| task.id)
+                .collect();
+            prop_assert_eq!(never, in_vain);
+        }
+
+        /// What an unfinished task waits for, what that waited for and so on,
+        /// and nothing else.
+        #[test]
+        fn what_unfinished_tasks_wait_for_is_kept(tasks in waiting()) {
+            let kept = waited_for(&tasks);
+            let wanted: BTreeSet<u64> = tasks
+                .values()
+                .filter(|task| !task.state.is_finished() || kept.contains(&task.id))
+                .filter_map(|task| task.spec.after)
+                .collect();
+            prop_assert_eq!(kept, wanted);
+        }
+
+        #[test]
+        fn a_chain_puts_each_task_after_the_one_it_waits_for(tasks in waiting()) {
+            let after = |id: u64| tasks.get(&id).and_then(|task| task.spec.after);
+            for &id in tasks.keys() {
+                match chain(&tasks, id) {
+                    Ok(found) => {
+                        let ids: Vec<u64> = found.iter().map(|task| task.id).collect();
+                        prop_assert!(ids.contains(&id), "{} not in {:?}", id, ids);
+                        prop_assert_eq!(found[0].spec.after, None);
+                        for (at, task) in found.iter().enumerate().skip(1) {
+                            let earlier = &ids[..at];
+                            prop_assert!(
+                                task.spec.after.is_some_and(|one| earlier.contains(&one)),
+                                "{} in {:?}", task.id, ids
+                            );
+                        }
+                        // None that waits for one of them is left out.
+                        for task in tasks.values() {
+                            if task.spec.after.is_some_and(|one| ids.contains(&one)) {
+                                prop_assert!(ids.contains(&task.id), "{} left out", task.id);
+                            }
+                        }
+                    }
+                    Err((task, gone)) => {
+                        prop_assert_eq!(after(task), Some(gone));
+                        prop_assert!(!tasks.contains_key(&gone));
+                        // The one named is `id` or one that it waits for.
+                        let mut at = Some(id);
+                        while at.is_some_and(|at| at != task) {
+                            at = at.and_then(after);
+                        }
+                        prop_assert_eq!(at, Some(task));
+                    }
+                }
+            }
         }
 
         #[test]
