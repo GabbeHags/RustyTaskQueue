@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Write;
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -12,13 +12,14 @@ use anyhow::{Context, Result};
 
 use crate::client;
 use crate::deny::Refusal;
+use crate::events::{Event, Events, Kind, Next, Subscription};
 use crate::ipc::{self, Request, Response};
 use crate::lookup::FileCopy;
 use crate::model::{Spec, State, Task, now_ms};
 use crate::processes::{Tracker, Tree};
 use crate::sched::{self, Snapshot};
 use crate::script::{self, Script};
-use crate::store::{self, DaemonInfo, History, Store, write_replace};
+use crate::store::{self, Config, DaemonInfo, History, Store, write_replace};
 use rtq_sys::{Change, ProcessTree};
 
 /// A finished task is not deleted sooner than this after it ended.
@@ -28,6 +29,11 @@ const KEEP_AT_LEAST_MS: u64 = 10_000;
 /// costs a running benchmark next to nothing.
 const FIRST_LOOK: Duration = Duration::from_millis(100);
 const LOOK_EVERY: Duration = Duration::from_secs(1);
+/// How often an event listener hears that rtq is still there, which also finds
+/// the listeners that are gone.
+const STILL_HERE: Duration = Duration::from_secs(10);
+/// How long stopping waits for the last events to reach their listeners.
+const LAST_EVENTS: Duration = Duration::from_millis(500);
 
 struct Running {
     tree: Arc<ProcessTree>,
@@ -77,13 +83,49 @@ struct Core {
     /// Cancelled while their process was being started, so there was nothing
     /// to end yet.
     cancel_early: BTreeSet<u64>,
+    /// Marked as running, with its process not yet started.
+    starting: Option<u64>,
     stopping: bool,
+    seen: Seen,
+}
+
+/// What listeners have been told about things that change without any code
+/// running at that moment: a task gets late, or a settings file is edited.
+#[derive(Default)]
+struct Seen {
+    late: BTreeSet<u64>,
+    waiting: Vec<u64>,
+    /// The settings as one text, to compare.
+    settings: String,
+}
+
+impl Core {
+    fn waiting(&self, config: &Config) -> Vec<u64> {
+        let queued = self
+            .tasks
+            .values()
+            .filter(|t| t.state == State::Queued)
+            .collect();
+        sched::order(queued, &self.history, config, now_ms())
+            .iter()
+            .map(|t| t.id)
+            .collect()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tasks.values().all(|t| t.state.is_finished())
+    }
+}
+
+fn settings_text(config: &Config) -> String {
+    toml::to_string(config).unwrap_or_default()
 }
 
 pub struct Daemon {
     pub store: Store,
     core: Mutex<Core>,
     changed: Condvar,
+    events: Events,
 }
 
 impl Daemon {
@@ -96,6 +138,51 @@ impl Daemon {
         if let Err(e) = self.store.save_task(task) {
             eprintln!("rtq: cannot save task {}: {e:#}", task.id);
         }
+    }
+
+    /// What happens to the queue from now on. See `Events::subscribe` for
+    /// `since_ms`.
+    pub fn subscribe(&self, since_ms: Option<u64>) -> Subscription {
+        self.events.subscribe(since_ms)
+    }
+
+    /// Sends the events for what no code runs at: called now and then, and
+    /// after a change of the settings so that it is told at once.
+    pub fn notice(&self) {
+        // Settings that cannot be read change nothing until they can.
+        let Ok(config) = self.store.config() else {
+            return;
+        };
+        let mut core = self.core();
+        let settings = settings_text(&config);
+        if settings != core.seen.settings {
+            core.seen.settings = settings;
+            self.events.send(Event::new(Kind::SettingsChanged));
+        }
+        let now = now_ms();
+        let late: Vec<u64> = core
+            .running
+            .keys()
+            .filter(|id| !core.seen.late.contains(id))
+            .filter_map(|id| core.tasks.get(id))
+            .filter(|t| {
+                let expected = sched::expected(t, &core.history).0;
+                t.run_secs(now)
+                    .zip(expected)
+                    .is_some_and(|(run, x)| run > x)
+            })
+            .map(|t| t.id)
+            .collect();
+        for id in late {
+            core.seen.late.insert(id);
+            self.events
+                .send(Event::task(Kind::Late, id, State::Running));
+        }
+        let waiting = core.waiting(&config);
+        if sched::reordered(&core.seen.waiting, &waiting) {
+            self.events.send(Event::new(Kind::Reordered));
+        }
+        core.seen.waiting = waiting;
     }
 
     /// Deletes what is over the limits in the settings.
@@ -135,6 +222,10 @@ impl Daemon {
                     Ok(()) => {
                         core.tasks.remove(&id);
                         core.sizes.remove(&id);
+                        self.events.send(Event {
+                            id: Some(id),
+                            ..Event::new(Kind::Deleted)
+                        });
                     }
                     Err(e) => eprintln!("rtq: {e:#}"),
                 }
@@ -207,6 +298,8 @@ impl Daemon {
         core.next_id += 1;
         let id = task.id;
         core.tasks.insert(id, task);
+        self.events
+            .send(Event::task(Kind::Added, id, State::Queued));
         self.changed.notify_all();
         Ok(id)
     }
@@ -222,6 +315,11 @@ impl Daemon {
             State::Queued => {
                 finish(task, State::Cancelled, None);
                 self.save(task);
+                self.events
+                    .send(Event::task(Kind::Cancelled, id, State::Cancelled));
+                if core.is_empty() {
+                    self.events.send(Event::new(Kind::QueueEmpty));
+                }
                 self.changed.notify_all();
                 Ok(format!("task {id} removed from the queue"))
             }
@@ -289,14 +387,18 @@ impl Daemon {
     /// Stops the running task and ends this process. Queued tasks stay on disk
     /// and run the next time rtq starts.
     pub fn shutdown(&self) -> ! {
+        self.events.send(Event::new(Kind::RtqStopping));
         self.stop_tasks();
+        self.events.close(LAST_EVENTS);
         std::process::exit(0);
     }
 
     /// Like `shutdown`, and then another background process takes over. It
     /// waits for this one to be gone, so only one runs at a time.
     pub fn restart(&self) -> ! {
+        self.events.send(Event::new(Kind::RtqRestarting));
         self.stop_tasks();
+        self.events.close(LAST_EVENTS);
         if let Err(e) = client::spawn_daemon(&self.store, &["--take-over"]) {
             eprintln!("rtq: cannot restart: {e:#}");
         }
@@ -311,11 +413,19 @@ impl Daemon {
             for (id, running) in &core.running {
                 running.tree.kill();
                 self.keep_processes(*id, &running.processes, true);
+            }
+            let cut_off: Vec<u64> = core.running.keys().copied().chain(core.starting).collect();
+            for id in &cut_off {
                 if let Some(task) = core.tasks.get_mut(id) {
                     finish(task, State::Interrupted, None);
                     task.note = Some("rtq was stopped while the task ran".into());
                     self.save(task);
+                    self.events
+                        .send(Event::task(Kind::Interrupted, *id, State::Interrupted));
                 }
+            }
+            if !cut_off.is_empty() && core.is_empty() {
+                self.events.send(Event::new(Kind::QueueEmpty));
             }
             let _ = std::fs::remove_file(self.store.daemon_file());
         }
@@ -355,7 +465,11 @@ impl Daemon {
         task.state = State::Running;
         task.started_ms = Some(now_ms());
         self.save(task);
-        Some((id, task.spec.clone()))
+        self.events
+            .send(Event::task(Kind::Started, id, State::Running));
+        let spec = task.spec.clone();
+        core.starting = Some(id);
+        Some((id, spec))
     }
 
     fn run(&self, id: u64, spec: Spec) {
@@ -380,6 +494,7 @@ impl Daemon {
             if cancelled || core.stopping {
                 tree.kill();
             }
+            core.starting = None;
             core.running.insert(
                 id,
                 Running {
@@ -435,6 +550,8 @@ impl Daemon {
         let core = &mut *core;
         // Left behind when the process never started, or had already ended.
         core.cancel_early.remove(&id);
+        core.starting = None;
+        core.seen.late.remove(&id);
         let Some(task) = core.tasks.get_mut(&id) else {
             return;
         };
@@ -451,6 +568,14 @@ impl Daemon {
             }
         }
         self.save(task);
+        let kind = match state {
+            State::Cancelled => Kind::Cancelled,
+            _ => Kind::Finished,
+        };
+        self.events.send(Event::task(kind, id, state));
+        if core.is_empty() {
+            self.events.send(Event::new(Kind::QueueEmpty));
+        }
     }
 }
 
@@ -514,6 +639,7 @@ fn serve(daemon: Arc<Daemon>, listener: TcpListener, token: String) {
             };
             let mut shutdown = false;
             let response = match request {
+                Request::Events { since_ms } => return stream_events(&daemon, &stream, since_ms),
                 Request::Ping => Response::Ok,
                 Request::Submit(spec) => daemon
                     .submit(*spec)
@@ -534,6 +660,35 @@ fn serve(daemon: Arc<Daemon>, listener: TcpListener, token: String) {
                 daemon.shutdown();
             }
         });
+    }
+}
+
+/// Passes events to one listener until either end goes away.
+fn stream_events(daemon: &Daemon, stream: &TcpStream, since_ms: Option<u64>) {
+    // Before the answer, so nothing after it is missed.
+    let events = daemon.subscribe(since_ms);
+    // A listener that stops reading must not keep this thread for good. Each
+    // line goes at once: rtq may be about to end.
+    if stream.set_write_timeout(Some(STILL_HERE)).is_err()
+        || stream.set_nodelay(true).is_err()
+        || ipc::reply(stream, &Response::Ok).is_err()
+    {
+        return;
+    }
+    loop {
+        let line = match events.next(STILL_HERE) {
+            Next::Event(event) => serde_json::to_string(&event).unwrap_or_default(),
+            Next::Idle => String::new(),
+            Next::Closed => {
+                // Sends the end before the process goes, which would otherwise
+                // cut the connection and lose what was on the way.
+                let _ = stream.shutdown(Shutdown::Write);
+                return;
+            }
+        };
+        if ipc::line(stream, &line).is_err() {
+            return;
+        }
     }
 }
 
@@ -567,28 +722,43 @@ pub fn run(
     let config = store.config()?;
 
     let mut tasks = BTreeMap::new();
+    let mut startup = vec![Event::new(Kind::RtqStarted)];
     for mut task in store.load_tasks() {
         // Left over from a run that ended without cleaning up.
         if task.state == State::Running {
             finish(&mut task, State::Interrupted, None);
             task.note = Some("rtq ended while the task ran".into());
             store.save_task(&task)?;
+            startup.push(Event::task(Kind::Interrupted, task.id, task.state));
         }
         tasks.insert(task.id, task);
     }
-    let core = Core {
+    let mut core = Core {
         history: store.history(),
         sizes: BTreeMap::new(),
         next_id: store.last_id() + 1,
         tasks,
         running: BTreeMap::new(),
         cancel_early: BTreeSet::new(),
+        starting: None,
         stopping: false,
+        seen: Seen::default(),
     };
+    core.seen.settings = settings_text(&config);
+    core.seen.waiting = core.waiting(&config);
+    // Some tasks were cut off and nothing is left to do.
+    if startup.len() > 1 && core.is_empty() {
+        startup.push(Event::new(Kind::QueueEmpty));
+    }
+    let events = Events::default();
+    for event in startup {
+        events.send(event);
+    }
     let daemon = Arc::new(Daemon {
         store,
         core: Mutex::new(core),
         changed: Condvar::new(),
+        events,
     });
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -612,6 +782,7 @@ pub fn run(
     std::thread::spawn(move || {
         loop {
             tidier.tidy();
+            tidier.notice();
             std::thread::sleep(Duration::from_secs(2));
         }
     });
@@ -638,9 +809,12 @@ mod tests {
                 next_id: 1,
                 running: BTreeMap::new(),
                 cancel_early: BTreeSet::new(),
+                starting: None,
                 stopping: false,
+                seen: Seen::default(),
             }),
             changed: Condvar::new(),
+            events: Events::default(),
         };
         let sleep = if cfg!(windows) {
             "ping -n 31 127.0.0.1 >nul"

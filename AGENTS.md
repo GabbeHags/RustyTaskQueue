@@ -54,6 +54,7 @@ run the real program are in `tests/cli.rs`.
 | --- | --- |
 | `client.rs` | What a front end can ask for: submit, resubmit, cancel, stop, the queue |
 | `daemon.rs` | The background process and the scheduler |
+| `events.rs` | What happens to the queue, sent to whoever listens |
 | `sched.rs` | Which task goes next, and the queue as shown. No side effects |
 | `store.rs` | Files under `~/.rtq`, settings and run time history |
 | `lookup.rs` | Which env file or other such file a task takes |

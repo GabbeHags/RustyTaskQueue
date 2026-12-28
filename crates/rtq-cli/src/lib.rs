@@ -158,6 +158,10 @@ enum Commands {
         #[arg(required = true)]
         ids: Vec<u64>,
     },
+    /// Print a line of JSON for each thing that happens to the queue, until
+    /// stopped
+    #[command(after_help = "Does not start rtq: while it is not running, this waits for it.")]
+    Events,
     /// Open the web page
     Web {
         /// Print the address instead of opening it
@@ -439,6 +443,16 @@ fn execute(command: Commands) -> Result<i32> {
             for id in ids {
                 say!("{}", client::cancel(&store, id)?);
             }
+        }
+        Commands::Events => {
+            // Kept off stdout, which holds only the events.
+            if !client::is_running(&store) {
+                tell!("rtq: not running; waiting for it");
+            }
+            client::events(&store, |event| {
+                say!("{event}");
+                !out::closed()
+            })?;
         }
         Commands::Web { print } => {
             let url = client::web_url(&store)?;

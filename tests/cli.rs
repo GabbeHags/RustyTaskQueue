@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -1269,4 +1269,140 @@ fn a_closed_pipe_neither_stops_a_task_nor_leaves_a_cancel_half_done() {
     );
     assert_eq!(rtq.state(&waiting), "cancelled");
     rtq.until("1", "cancelled");
+}
+
+/// A running `rtq events`, ended when dropped so that its folder can go.
+struct Listening {
+    child: std::process::Child,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl Listening {
+    /// Started while rtq is not running, so that it hears how rtq starts.
+    fn new(rtq: &Rtq) -> Listening {
+        let mut child = rtq
+            .command(&["events"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = BufReader::new(child.stderr.take().unwrap());
+        let mut first = String::new();
+        said.read_line(&mut first).unwrap();
+        assert!(first.contains("waiting for it"), "{first}");
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let (send, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in out.lines().map_while(Result::ok) {
+                let _ = send.send(line);
+            }
+        });
+        Listening { child, lines }
+    }
+
+    /// The next event, as its name and, for a task, its id and state.
+    fn next(&self) -> String {
+        let line = self.lines.recv_timeout(Duration::from_secs(20)).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert!(json["at_ms"].as_u64().is_some(), "{line}");
+        let mut event = json["event"].as_str().unwrap().to_string();
+        if let Some(id) = json["id"].as_u64() {
+            event += &format!(" {id}");
+        }
+        if let Some(state) = json["state"].as_str() {
+            event += &format!(" {state}");
+        }
+        event
+    }
+
+    fn expect(&self, events: &[&str]) {
+        for event in events {
+            assert_eq!(self.next(), *event);
+        }
+    }
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn events_tell_what_happens_to_tasks() {
+    let rtq = Rtq::new("events");
+    let listening = Listening::new(&rtq);
+    // Listening starts nothing.
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(rtq.ok(&["list"]).contains("rtq is not running"));
+
+    let running = rtq.ok(&["submit", "--estimate", "1s", "--shell", &sleep_command(30)]);
+    listening.expect(&["rtq_started", "added 1 queued", "started 1 running"]);
+    listening.expect(&["late 1 running"]);
+    let waiting = rtq.ok(&["submit", "--shell", "exit 3"]);
+    listening.expect(&["added 2 queued"]);
+    let dropped = rtq.ok(&["submit", "--shell", "echo never"]);
+    rtq.ok(&["cancel", &dropped]);
+    listening.expect(&["added 3 queued", "cancelled 3 cancelled"]);
+    rtq.ok(&["config", "set", "aging", "2"]);
+    listening.expect(&["settings_changed"]);
+
+    rtq.ok(&["cancel", &running]);
+    listening.expect(&["cancelled 1 cancelled", "started 2 running"]);
+    listening.expect(&["finished 2 failed", "queue_empty"]);
+    assert_eq!(rtq.state(&waiting), "failed");
+
+    rtq.run(&["run", "--", "no-such-program-rtq"]);
+    listening.expect(&["added 4 queued", "started 4 running"]);
+    listening.expect(&["finished 4 failed", "queue_empty"]);
+
+    let cut_off = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
+    rtq.until(&cut_off, "running");
+    listening.expect(&["added 5 queued", "started 5 running"]);
+    rtq.ok(&["stop", "--yes"]);
+    listening.expect(&["rtq_stopping", "interrupted 5 interrupted", "queue_empty"]);
+
+    // It goes on listening to the next one.
+    rtq.ok(&["start"]);
+    listening.expect(&["rtq_started"]);
+}
+
+#[test]
+fn the_web_page_is_sent_events() {
+    let rtq = Rtq::new("web-events");
+    let url = rtq.ok(&["web", "--print"]);
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let ask = |host: &str, more: &str| {
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let request = format!("GET /api/events HTTP/1.1\r\nHost: {host}\r\n{more}\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
+        BufReader::new(stream)
+    };
+    let until = |stream: &mut BufReader<TcpStream>, wanted: &str| loop {
+        let mut line = String::new();
+        assert!(stream.read_line(&mut line).unwrap() > 0, "no {wanted}");
+        if line.contains(wanted) {
+            break;
+        }
+    };
+
+    for (host, more) in [
+        ("attacker.example", ""),
+        (address, "Origin: http://attacker.example\r\n"),
+    ] {
+        until(&mut ask(host, more), "403");
+    }
+
+    let mut page = ask(address, "");
+    until(&mut page, "text/event-stream");
+    // Another stream, and other requests, are not held up by an open one.
+    let mut second = ask(address, "");
+    until(&mut second, "retry:");
+    rtq.ok(&["submit", "--shell", "echo hi"]);
+    until(&mut page, r#""event":"added""#);
+    until(&mut second, r#""event":"finished""#);
 }

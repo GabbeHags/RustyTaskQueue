@@ -1,6 +1,6 @@
 //! Which task goes next, and what the queue looks like from outside. No side effects.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +56,19 @@ pub fn order<'a>(
         }
     }
     queued
+}
+
+/// Whether tasks that waited before and still do have changed places. Tasks
+/// that came or went are not a change of order.
+pub fn reordered(before: &[u64], after: &[u64]) -> bool {
+    let kept = |ids: &[u64], other: &[u64]| -> Vec<u64> {
+        let other: BTreeSet<u64> = other.iter().copied().collect();
+        ids.iter()
+            .copied()
+            .filter(|id| other.contains(id))
+            .collect()
+    };
+    kept(before, after) != kept(after, before)
 }
 
 /// The ids of the finished tasks to delete so that the rest fit in `limit`
@@ -246,6 +259,13 @@ pub fn snapshot<'a>(
 mod tests {
     use super::*;
     use crate::model::Spec;
+
+    #[test]
+    fn only_tasks_that_change_places_are_a_new_order() {
+        assert!(reordered(&[1, 2, 3], &[2, 1, 3]));
+        assert!(!reordered(&[1, 2, 3], &[4, 1, 3, 5]));
+        assert!(!reordered(&[], &[1]));
+    }
 
     fn task(id: u64, estimate: Option<u64>, submitted_secs: u64) -> Task {
         let mut t = Task::new(

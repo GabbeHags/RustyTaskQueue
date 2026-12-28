@@ -149,6 +149,10 @@ or reorder tasks. Its `Stop` and `Restart` buttons act on `rtq` itself, and ask 
 tasks are running or waiting. It is not reachable from other computers, and other websites
 cannot send it changes.
 
+The page updates as soon as something happens to a task. Other programs can follow
+the same events with `rtq events`, one line of JSON for each. See
+[Events](docs/guide.md#events).
+
 ## Settings
 
 | Key | Default | Meaning |
