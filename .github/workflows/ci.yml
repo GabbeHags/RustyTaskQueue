@@ -130,3 +130,130 @@ jobs:
         env:
           RESULT: ${{ needs.test.result }}
           SKIP: ${{ needs.tested.outputs.skip }}
+
+  # Mutation tests of the lines a pull request changes: see CONTRIBUTING.md. The
+  # `mutants` job at the end is their result, apart from `checks` above, so that
+  # a maintainer can merge without it.
+  mutants-plan:
+    name: mutants (plan)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      count: ${{ steps.plan.outputs.count }}
+      shards: ${{ steps.plan.outputs.shards }}
+      windows-count: ${{ steps.plan.outputs.windows-count }}
+      windows-shards: ${{ steps.plan.outputs.windows-shards }}
+    steps:
+      # HEAD is the pull request merged into its base, so with its first parent
+      # it holds exactly what the pull request changes.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - run: rustup toolchain install stable --profile minimal
+      - run: rustup default stable
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: cargo-mutants@27.1.0
+      - id: plan
+        run: |
+          git diff HEAD^1 HEAD --output=mutants.diff
+          # How many runners a system gets: about 20 mutants each, at most 8.
+          plan() {
+            mutants=$(grep -c '^crates/' <<< "$2" || true)
+            count=$(( (mutants + 19) / 20 ))
+            count=$(( count > 8 ? 8 : count ))
+            echo "$1: $mutants mutants in $count shards."
+            echo "$1count=$count" >> "$GITHUB_OUTPUT"
+            echo "$1shards=$(seq 0 $(( count - 1 )) | jq -cs .)" >> "$GITHUB_OUTPUT"
+          }
+          plan '' "$(scripts/mutants.sh --list --in-diff mutants.diff)"
+          # The script leaves out the Windows files here, so they are listed
+          # without it. Listing does not run the code.
+          plan windows- "$(cargo mutants --workspace --list --in-diff mutants.diff \
+            --file '**/windows.rs' --file '**/windows/**')"
+
+  # Code that both systems share, and the code for Unix.
+  mutants-linux:
+    name: mutants (linux ${{ matrix.shard }})
+    # `test` has passed the whole test suite, so it is not run again here. It
+    # needs a job that pull requests skip, so the results are asked for by name.
+    needs: [test, mutants-plan]
+    if: ${{ !cancelled() && needs.test.result == 'success' && needs.mutants-plan.result == 'success' && needs.mutants-plan.outputs.count != '0' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.mutants-plan.outputs.shards) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - run: rustup toolchain install stable --profile minimal
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: cargo-mutants@27.1.0
+      - run: git diff HEAD^1 HEAD --output=mutants.diff
+      # In place, as this checkout is thrown away.
+      - run: >-
+          scripts/mutants.sh --in-place --in-diff mutants.diff
+          --shard ${{ matrix.shard }}/${{ needs.mutants-plan.outputs.count }}
+          --baseline skip --timeout 60
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mutants-linux-${{ matrix.shard }}
+          path: mutants.out
+
+  # Only the code that is compiled on Windows alone: the rest is tried above.
+  mutants-windows:
+    name: mutants (windows ${{ matrix.shard }})
+    needs: [test, mutants-plan]
+    if: ${{ !cancelled() && needs.test.result == 'success' && needs.mutants-plan.result == 'success' && needs.mutants-plan.outputs.windows-count != '0' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.mutants-plan.outputs.windows-shards) }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - run: rustup toolchain install stable --profile minimal
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: cargo-mutants@27.1.0
+      - run: git diff HEAD^1 HEAD --output=mutants.diff
+      - run: >-
+          scripts/mutants.ps1 --in-place --in-diff mutants.diff
+          --file '**/windows.rs' --file '**/windows/**'
+          --shard ${{ matrix.shard }}/${{ needs.mutants-plan.outputs.windows-count }}
+          --baseline skip --timeout 60
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mutants-windows-${{ matrix.shard }}
+          path: mutants.out
+
+  # One check for `main` to require, however many shards there were.
+  mutants:
+    name: mutants
+    needs: [mutants-plan, mutants-linux, mutants-windows]
+    # A skipped job would count as passed, so this one runs even after a failure.
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+      # Skipped shards pass only when there was nothing for them to try.
+      - run: |
+          test "$PLAN" = success
+          test "$LINUX" = success || test "$LINUX_COUNT $LINUX" = "0 skipped"
+          test "$WINDOWS" = success || test "$WINDOWS_COUNT $WINDOWS" = "0 skipped"
+        env:
+          PLAN: ${{ needs.mutants-plan.result }}
+          LINUX: ${{ needs.mutants-linux.result }}
+          LINUX_COUNT: ${{ needs.mutants-plan.outputs.count }}
+          WINDOWS: ${{ needs.mutants-windows.result }}
+          WINDOWS_COUNT: ${{ needs.mutants-plan.outputs.windows-count }}

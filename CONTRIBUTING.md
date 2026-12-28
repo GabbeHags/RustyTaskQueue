@@ -95,11 +95,19 @@ otherwise end that task.
 
 ### Mutation testing
 
-This is optional and no pull request has to pass it.
 [cargo-mutants](https://mutants.rs/) changes the code on purpose, one place at a
 time, and reports the changes that no test notices. Only unit tests are run for
 this, without the property tests, and the command line, tray icon and web crates
-are not changed. Install it once:
+are not changed.
+
+CI runs it on the lines a pull request changes: on Linux, and on Windows too when
+it changes code that only Windows compiles. A change that no test notices shows
+as a note on those lines and fails the `mutants` check, which has to pass before
+a merge. A maintainer may merge without it, for example when the change makes no
+difference to what the program does. Code that both systems share needs a test
+that runs on Linux.
+
+To run it yourself, install it once:
 
 ```powershell
 cargo install cargo-mutants --locked
