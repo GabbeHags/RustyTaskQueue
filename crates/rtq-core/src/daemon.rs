@@ -14,6 +14,7 @@ use serde::Serialize;
 use crate::client;
 use crate::compare::{self, Comparison};
 use crate::deny::Refusal;
+use crate::estimate;
 use crate::events::{Event, Events, Kind, Next, Subscription};
 use crate::graph::{self, Graph};
 use crate::ipc::{self, Request, Response};
@@ -80,6 +81,8 @@ fn watch(tree: &ProcessTree, processes: &Mutex<Tracker>) {
 struct Core {
     tasks: BTreeMap<u64, Task>,
     history: History,
+    /// Run times of scripts and programs, in milliseconds.
+    parts: History,
     /// The disk use of finished tasks, filled in when there is a limit.
     sizes: BTreeMap<u64, u64>,
     next_id: u64,
@@ -248,9 +251,12 @@ impl Daemon {
             }
         }
         let keep = usize::try_from(config.keep_history).unwrap_or(usize::MAX);
-        if keep > 0 && core.history.len() > keep {
+        if keep > 0 && (core.history.len() > keep || core.parts.kinds() > keep) {
             match self.store.trim_history(keep) {
-                Ok(()) => core.history = self.store.history(),
+                Ok(()) => {
+                    core.history = self.store.history();
+                    core.parts = self.store.parts();
+                }
                 Err(e) => eprintln!("rtq: cannot trim the history: {e:#}"),
             }
         }
@@ -344,6 +350,8 @@ impl Daemon {
     fn submit(&self, mut spec: Spec) -> Result<u64> {
         let env_file = spec.env_file.take();
         let refusal = spec.refusal.take();
+        // Read before the queue is locked, as it may be slow.
+        let script = script::read(&spec, false);
         let mut core = self.core();
         if let Some(after) = spec.after
             && !core.tasks.contains_key(&after)
@@ -351,9 +359,20 @@ impl Daemon {
             bail!("there is no task {after} to wait for");
         }
         let mut task = Task::new(core.next_id, spec);
+        if let Some(script) = script {
+            task.script_estimates = estimate::scripts(&script, &task.spec, &core.parts);
+        }
+        // The first is the task's own script. Nothing at all is no estimate.
+        let sum = task.script_estimates.first().filter(|e| e.ms > 0);
+        let secs = |complete: bool| {
+            sum.filter(|e| e.complete == complete)
+                .map(|e| e.ms.div_ceil(1000))
+        };
         task.own_estimates = Some(OwnEstimates {
             estimator_secs: task.spec.estimator_secs.take(),
             history_secs: core.history.estimate(&task.spec.key),
+            scripts_secs: secs(true),
+            scripts_at_least_secs: secs(false),
         });
         self.store.save_task(&task)?;
         // Only for reading, so the task is added even if this fails.
@@ -479,6 +498,21 @@ impl Daemon {
         };
         if let Err(e) = self.store.save_script(id, &copy) {
             eprintln!("rtq: cannot keep the script of task {id}: {e:#}");
+        }
+    }
+
+    /// Keeps how long the scripts and programs of a successful task took.
+    fn learn(&self, parts: &mut History, task: &Task) {
+        let Some(tree) = self.store.load_processes(task.id) else {
+            return;
+        };
+        let script = self.store.load_script(task.id);
+        let learned = estimate::learned(script.as_ref(), &tree, task);
+        if let Err(e) = self.store.record_parts(&learned, now_ms()) {
+            eprintln!("rtq: cannot write history: {e:#}");
+        }
+        for (key, value) in learned {
+            parts.add(key, value);
         }
     }
 
@@ -665,6 +699,7 @@ impl Daemon {
             if let Err(e) = self.store.record_run(&task.spec.key, secs, now_ms()) {
                 eprintln!("rtq: cannot write history: {e:#}");
             }
+            self.learn(&mut core.parts, task);
         }
         self.save(task);
         let kind = match state {
@@ -870,6 +905,7 @@ pub fn run(
     }
     let mut core = Core {
         history: store.history(),
+        parts: store.parts(),
         sizes: BTreeMap::new(),
         next_id: store.last_id() + 1,
         tasks,
@@ -940,6 +976,7 @@ mod tests {
             core: Mutex::new(Core {
                 tasks: BTreeMap::new(),
                 history: History::default(),
+                parts: History::default(),
                 sizes: BTreeMap::new(),
                 next_id: 1,
                 running: BTreeMap::new(),

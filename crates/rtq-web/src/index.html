@@ -184,6 +184,14 @@ function ownEstimate(t) {
   return secs === null ? 'unknown' : span(secs) + ' (history)';
 }
 
+// What the task's scripts added up to when it was added.
+function scriptSum(t) {
+  const own = t.own_estimates;
+  if (!own) return null;
+  if (own.scripts_secs != null) return span(own.scripts_secs);
+  return own.scripts_at_least_secs != null ? 'at least ' + span(own.scripts_at_least_secs) : null;
+}
+
 function card(t, position) {
   const c = el('div', 'card ' + t.state + (t.late ? ' late' : ''));
   // So that `update` only changes a card in place for the same task.
@@ -840,6 +848,11 @@ function fillGraph(view, graph) {
     let how = PROGRESS[n.state];
     if (n.ran_ms !== null) how += ', ' + (n.guessed ? '~' : '') + span(Math.floor(n.ran_ms / 1000));
     if (n.runs > 1) how += ', ' + n.runs + ' times';
+    if (n.expected_ms != null) {
+      how += ', est. ' + (n.expected_at_least ? '≥' : '') + span(Math.ceil(n.expected_ms / 1000));
+      // The time it ran is that of all its runs together.
+      if (n.runs > 1) how += ' each';
+    }
     const node = svg('g', { class: 'node ' + n.state, tabindex: 0, role: 'button', 'aria-pressed': view.selected === n.path });
     node.dataset.path = n.path;
     node.append(
@@ -980,6 +993,7 @@ function facts(t) {
     ['--estimate', saved && t.source === 'guess' ? span(t.expected_secs) : null],
     ['--estimator', saved && t.own_estimates.estimator_secs != null ? span(t.own_estimates.estimator_secs) : null],
     ["rtq's estimate", ownEstimate(t)],
+    ['Sum of scripts', scriptSum(t)],
     ['Expected', saved ? null : estimate(t)],
     ['Log file', t.started_ms === null ? null : t.log],
   ].filter(([, value]) => value !== null && value !== '');

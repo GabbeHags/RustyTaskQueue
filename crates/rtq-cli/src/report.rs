@@ -111,6 +111,12 @@ pub fn estimate_lines(view: &View) -> Vec<String> {
         format!("{} (history)", format_secs(secs))
     });
     lines.push(format!("rtq's estimate: {own}"));
+    let view_own = view.own_estimates.unwrap_or_default();
+    if let Some(secs) = view_own.scripts_secs {
+        lines.push(format!("sum of scripts: {}", format_secs(secs)));
+    } else if let Some(secs) = view_own.scripts_at_least_secs {
+        lines.push(format!("sum of scripts: at least {}", format_secs(secs)));
+    }
     lines
 }
 

@@ -1865,6 +1865,51 @@ fn script(rtq: &Rtq, name: &str, windows: &str, unix: &str) -> String {
 }
 
 #[test]
+fn a_new_script_is_estimated_from_the_scripts_and_programs_run_before() {
+    let rtq = Rtq::new("sum");
+    let file = |name: &str, text: &str| std::fs::write(rtq.home.join(name), text).unwrap();
+    let wait = |secs: u32| {
+        if cfg!(windows) {
+            format!("@ping -n {} 127.0.0.1 >nul\n", secs + 1)
+        } else {
+            format!("sleep {secs}\n")
+        }
+    };
+    let (shell, kind, call) = if cfg!(windows) {
+        (["cmd", "/c"], "cmd", "@call .\\")
+    } else {
+        (["sh", "-e"], "sh", ". ./")
+    };
+    let part = format!("part.{kind}");
+    file(&part, &wait(2));
+    let run = |name: &str, text: String| {
+        let job = format!("{name}.{kind}");
+        file(&job, &text);
+        // Without the folder, `cmd` may not look in the current one.
+        let path = format!("./{job}").replace('/', std::path::MAIN_SEPARATOR_STR);
+        let id = rtq.ok(&["submit", "--", shell[0], shell[1], &path]);
+        rtq.ok(&["wait", &id]);
+        let view: serde_json::Value =
+            serde_json::from_str(&rtq.ok(&["status", &id, "--json"])).unwrap();
+        view
+    };
+    let calls_part = format!("{call}{part}\n");
+    let first = run("first", calls_part.clone());
+    assert!(first["own_estimates"]["scripts_secs"].is_null(), "{first}");
+
+    // Never run, but made of a script and a program that were.
+    let second = run("second", format!("{calls_part}{}", wait(2)));
+    assert_eq!(second["source"], "scripts", "{second}");
+    let sum = second["own_estimates"]["scripts_secs"].as_u64().unwrap();
+    assert!((2..=8).contains(&sum), "{second}");
+
+    let third = run("third", format!("{calls_part}{}", wait(1)));
+    assert!(third["own_estimates"]["scripts_secs"].is_null(), "{third}");
+    let least = third["own_estimates"]["scripts_at_least_secs"].as_u64();
+    assert!(least.unwrap() >= 1, "{third}");
+}
+
+#[test]
 fn an_estimator_is_asked_when_the_task_is_added() {
     let rtq = Rtq::new("estimator");
     let status = |id: &str| -> serde_json::Value {

@@ -523,8 +523,9 @@ The expected time of a task is, in this order:
 
 1. your `--estimate`;
 2. else what your [`--estimator`](#asking-a-program-for-the-estimate) printed;
-3. else the median of the last five successful runs with the same key;
-4. else unknown.
+3. else what the task's scripts add up to, when every part of them is known;
+4. else the median of the last five successful runs with the same key;
+5. else unknown.
 
 The key is by default made of the repository, the folder inside it and the
 command. All worktrees of one repository therefore share history. Outside a git
@@ -537,6 +538,28 @@ web page show it as `rtq's estimate`, or `unknown` when there were no earlier
 runs. Once the task has finished, it and your `--estimate` or what the estimator
 printed can be compared with how long it ran. With `--json`, `rtq`'s figure and
 the estimator's are in `own_estimates`.
+
+### Scripts
+
+When the command names a script, `rtq` estimates it and every script it calls
+when the task is added:
+
+- A script that ran before takes the median of its last five successful runs,
+  the scripts it calls included. It is recognised by its name and contents, with
+  long numbers left out, so a generated `job-20261226-152449.cmd` is the same
+  script every time.
+- Any other script takes what the programs it runs and the scripts it calls
+  take, one after the other. A program is recognised by its command line and the
+  folder of the task, and counts as often as the script names it. A script
+  counts as often as it usually runs in a task, or once if it never ran.
+- A script with a part that was never timed, or that cannot be read off it, such
+  as a command with a variable or a `for` loop in a batch file, is only known to
+  take `at least` so long. The task is then ordered by its history instead.
+
+`rtq status` shows the total as `sum of scripts`, and the script graph on the web
+page shows the estimate of each script beside the time it took. Scripts that run
+at the same time are added up when a script has not run before, so such a new
+script is expected to take longer than it will.
 
 A task that runs longer than expected is marked late. Nothing is stopped for you.
 The times shown for when a waiting task starts are guesses, and say "at least"
@@ -553,7 +576,7 @@ Change them on the web page (tab `Settings`) or with `rtq config set`.
 | `web_port` | `7878` | The port of the web page. If it is taken, or `0`, a free port is used. Applies after a restart |
 | `web_refresh_secs` | `30` | Seconds between the web page's full refreshes, besides the updates when something happens. `0` turns the timed one off; otherwise at least `2`. Open pages follow a change without a restart |
 | `keep_logs_gb` | `0` | How many GB of finished tasks and logs to keep, such as `0.5`. `0` keeps all |
-| `keep_history` | `0` | How many kinds of task keep their run times. `0` keeps all |
+| `keep_history` | `0` | How many kinds of task, and how many scripts and programs, keep their run times. `0` keeps all |
 | `env_file` | empty | The full path of an [env file](#env-files) for tasks that have no other |
 | `deny_file` | empty | The full path of a [refusal file](#refusing-commands) for tasks that have no other |
 
@@ -732,6 +755,9 @@ go by [the processes of the task](#the-processes-of-a-task):
 - A script that is called from several scripts does not count towards any of
   them, as `rtq` cannot tell which one called it.
 
+Where [it is known](#time-estimates), each box also shows what the script was
+expected to take, as `est. 2m 10s`.
+
 ### The processes of a task
 
 Once a task has started, its view has a `Processes` drop-down with the tree of
@@ -823,6 +849,7 @@ Everything is in the folder `.rtq` in your home folder:
 | --- | --- |
 | `config.toml` | The settings |
 | `history.jsonl` | Run times of successful tasks |
+| `parts.jsonl` | Run times of their scripts and programs, under hashes rather than command lines |
 | `tasks/<number>/output.log` | A task's output, normal and error output together |
 | `tasks/<number>/task.json` | What was asked and how it went |
 | `tasks/<number>/env_file.json` | The variables of [its env file](#env-files), if it had one, hidden values left out |
