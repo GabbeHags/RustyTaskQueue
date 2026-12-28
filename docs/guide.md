@@ -439,8 +439,9 @@ Open it with `rtq web` or from the tray icon. It is normally at
 - **Queue** shows what is running, what is waiting and everything finished.
   Click a task to see its details: state, the command that ran, the `rtq` command
   that added it, folder, branch,
-  [environment variables](#environment-variables), times, output and
-  [the script it runs](#the-script-of-a-task).
+  [environment variables](#environment-variables), times, output,
+  [the script it runs](#the-script-of-a-task) and
+  [the processes it started](#the-processes-of-a-task).
 - **Settings** changes the settings.
 - **Restart** and **Stop** act on `rtq` itself, and ask first when tasks are
   running or waiting. After a restart the page reconnects by itself. After a
@@ -498,6 +499,37 @@ own. The copies are taken when the task starts, like the first one.
 Scripts can hold passwords. The copies are kept on disk and shown on the web
 page.
 
+### The processes of a task
+
+Once a task has started, its view has a `Processes` drop-down with the tree of
+processes: the one `rtq` started, what that one started, and so on. Each has its
+name, process id, command line and how long it has run or ran. A branch can be
+closed. The tree is kept with the task.
+
+On Windows, the system tells `rtq` of each process as it starts, so short-lived
+ones are caught too. On Linux, `rtq` looks at the processes often in the first
+second and then once a second. Either way **the tree may not be complete**:
+
+- On Linux, a process that lives very briefly can be missing. What it started is
+  then shown without a parent.
+- Windows does not promise to report every process, and one can be gone before
+  its command line is read. The view says how many ended before anything could be
+  read about them.
+- A time is to the moment `rtq` learnt of the end. On Linux that can be up to a
+  second too long.
+- On Linux, a process that leaves the task's process group is missed if its
+  parent ends before `rtq` has seen it.
+- Only the first 2000 processes are kept, and 2000 characters of each command
+  line.
+- If `rtq` ends unexpectedly, the tree of the running task is lost.
+
+A helper that a task leaves running, such as a compiler server, is marked
+`still running when the task finished`.
+
+A command line can hold passwords or tokens. It is kept on disk and shown on the
+web page. `rtq` hides the values of the task's secret environment variables, if
+they are four characters or longer, and cannot recognise any other secret.
+
 ## The tray icon
 
 On Windows, `rtq` shows an icon in the notification area. It is green while a
@@ -539,13 +571,15 @@ Everything is in the folder `.rtq` in your home folder:
 | `tasks/<number>/env_file.json` | The variables of [its env file](#env-files), if it had one, hidden values left out |
 | `tasks/<number>/refusal.json` | A copy of the [refusal file](#refusing-commands) it was checked against, if there was one |
 | `tasks/<number>/script.json` | A copy of [the script it ran](#the-script-of-a-task), if it named one, and of those it calls |
+| `tasks/<number>/processes.json` | [The processes it started](#the-processes-of-a-task) |
 
 Nothing is deleted unless you set a [limit](#settings).
 
 **Secrets:** the values of a task's environment variables are saved in
 `task.json` until it finishes, and can be read in its view on the web page. Its
-command, its output and the copies of its scripts are kept for as long as the task
-is. Do not put passwords or tokens in the command itself or in a script; see
+command, its output, the copies of its scripts and the command lines of its
+processes are kept for as long as the task is. Do not put passwords or tokens in
+the command itself or in a script; see
 [environment variables](#environment-variables).
 
 Set `RTQ_HOME` to use another folder. Each folder is a separate queue with its

@@ -10,6 +10,7 @@ mod envfile;
 mod ipc;
 pub mod lookup;
 pub mod model;
+pub mod processes;
 mod project;
 pub mod sched;
 pub mod script;

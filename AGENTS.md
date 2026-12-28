@@ -61,6 +61,7 @@ run the real program are in `tests/cli.rs`.
 | `deny.rs` | The patterns of commands that are refused |
 | `script.rs` | Which script a command runs, and reading it |
 | `calls.rs` | The scripts that a script calls |
+| `processes.rs` | The tree of processes a task has started |
 | `ipc.rs` | Messages to and from the background process |
 
 ## Rules the design depends on
@@ -81,7 +82,8 @@ run the real program are in `tests/cli.rs`.
   shows it, with values hidden where the name marks them as secret, and the
   values are removed from disk when the task finishes; the names are kept. Values
   given with `--env` or an env file are kept and shown, unless `--secret-env` or the name marks
-  them as secret; hide those before anything is saved.
+  them as secret; hide those before anything is saved. The same holds for the
+  command lines of a task's processes.
 - Logs and run times are deleted only over a limit the user set, both unlimited by
   default. A change that deletes anything needs a yes first.
 - `unsafe` lives only in `crates/rtq-sys`, which offers safe functions. The rest

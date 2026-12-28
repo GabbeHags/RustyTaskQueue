@@ -15,17 +15,56 @@ use crate::deny::Refusal;
 use crate::ipc::{self, Request, Response};
 use crate::lookup::FileCopy;
 use crate::model::{Spec, State, Task, now_ms};
+use crate::processes::{Tracker, Tree};
 use crate::sched::{self, Snapshot};
 use crate::script::{self, Script};
 use crate::store::{self, DaemonInfo, History, Store, write_replace};
-use rtq_sys::ProcessTree;
+use rtq_sys::{Change, ProcessTree};
 
 /// A finished task is not deleted sooner than this after it ended.
 const KEEP_AT_LEAST_MS: u64 = 10_000;
+/// How long to wait between looks at all the processes of a task. It starts
+/// short, for tasks that are soon over, and doubles up to the longest, which
+/// costs a running benchmark next to nothing.
+const FIRST_LOOK: Duration = Duration::from_millis(100);
+const LOOK_EVERY: Duration = Duration::from_secs(1);
 
 struct Running {
     tree: Arc<ProcessTree>,
     cancelled: bool,
+    processes: Arc<Mutex<Tracker>>,
+}
+
+/// Looks once at the processes of a task.
+fn look(tree: &ProcessTree, processes: &Mutex<Tracker>) {
+    let mut tracker = processes.lock().unwrap_or_else(|e| e.into_inner());
+    let found = tree.processes(&tracker.known());
+    tracker.update(now_ms(), found, rtq_sys::command_line);
+}
+
+/// Records the processes of a task until the tree is woken: each as it is
+/// reported to start, and by a look now and then, which also catches what was
+/// not reported.
+fn watch(tree: &ProcessTree, processes: &Mutex<Tracker>) {
+    let tracker = || processes.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pause = FIRST_LOOK;
+    let mut due = Instant::now();
+    loop {
+        if Instant::now() >= due {
+            look(tree, processes);
+            due = Instant::now() + pause;
+            pause = (pause * 2).min(LOOK_EVERY);
+        }
+        match tree.next_change(due.saturating_duration_since(Instant::now())) {
+            Some(Change::Started(pid)) => match tree.process(pid) {
+                Some(process) => tracker().add(process, rtq_sys::command_line),
+                None => tracker().missed(),
+            },
+            Some(Change::Ended(pid)) => tracker().ended(now_ms(), pid),
+            Some(Change::Woken) => break,
+            None => {}
+        }
+    }
 }
 
 struct Core {
@@ -211,6 +250,31 @@ impl Daemon {
         script::shown(&task, self.store.load_script(id))
     }
 
+    /// The processes a task has started. `None` if none were recorded, as for
+    /// a task that has not started.
+    pub fn processes(&self, id: u64) -> Option<Tree> {
+        let running = self.core().running.get(&id).map(|r| r.processes.clone());
+        match running {
+            Some(tracker) => Some(
+                tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .tree
+                    .clone(),
+            ),
+            None => self.store.load_processes(id),
+        }
+    }
+
+    /// Ends the record of a task's processes and writes it to disk.
+    fn keep_processes(&self, id: u64, processes: &Mutex<Tracker>, ended_by_rtq: bool) {
+        let mut tracker = processes.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.finish(now_ms(), ended_by_rtq);
+        if let Err(e) = self.store.save_processes(id, &tracker.tree) {
+            eprintln!("rtq: cannot keep the processes of task {id}: {e:#}");
+        }
+    }
+
     /// Copies the task's script and those it calls, before they can change or
     /// disappear.
     fn keep_script(&self, id: u64, spec: &Spec) {
@@ -246,6 +310,7 @@ impl Daemon {
             let core = &mut *core;
             for (id, running) in &core.running {
                 running.tree.kill();
+                self.keep_processes(*id, &running.processes, true);
                 if let Some(task) = core.tasks.get_mut(id) {
                     finish(task, State::Interrupted, None);
                     task.note = Some("rtq was stopped while the task ran".into());
@@ -307,6 +372,7 @@ impl Daemon {
                 return;
             }
         };
+        let processes = Arc::new(Mutex::new(Tracker::new(&spec)));
         {
             let mut core = self.core();
             // A cancel or shutdown may have arrived while the process started.
@@ -319,10 +385,30 @@ impl Daemon {
                 Running {
                     tree: tree.clone(),
                     cancelled,
+                    processes: processes.clone(),
                 },
             );
         }
+        // On a thread of its own, so that the end of the task is seen at once.
+        let watcher = {
+            let (tree, processes) = (tree.clone(), processes.clone());
+            std::thread::spawn(move || watch(&tree, &processes))
+        };
         let status = child.wait();
+        tree.wake();
+        let _ = watcher.join();
+        // Once more, for what the task leaves behind. It is saved before the
+        // task stops being running, so the page never finds neither.
+        look(&tree, &processes);
+        let (cancelled, stopping) = {
+            let core = self.core();
+            let cancelled = core.running.get(&id).is_some_and(|r| r.cancelled);
+            (cancelled, core.stopping)
+        };
+        // When stopping, `stop_tasks` has kept them.
+        if !stopping {
+            self.keep_processes(id, &processes, cancelled);
+        }
         let running = self.core().running.remove(&id);
         let cancelled = running.is_some_and(|r| r.cancelled);
         if let Ok(tree) = Arc::try_unwrap(tree) {
