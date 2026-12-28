@@ -114,6 +114,10 @@ it, run the checks and say what you did not verify.
   pull requests, issues, comments or docs.
 - Agents do not merge unless the owner asks.
 
+## Conduct
+
+Everyone who takes part follows the [code of conduct](CODE_OF_CONDUCT.md).
+
 ## License
 
 Contributions are under the [GPL-3.0](LICENSE), the license of the project. Add
