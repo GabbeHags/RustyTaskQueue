@@ -298,6 +298,10 @@ impl Store {
                 .context("cannot find your home folder; set RTQ_HOME")?
                 .join(".rtq"),
         };
+        // The background process is started inside the folder, where a relative
+        // path to it would lead somewhere else.
+        let home = std::path::absolute(&home)
+            .with_context(|| format!("cannot use {:?} as the rtq folder", home))?;
         fs::create_dir_all(home.join("tasks"))
             .with_context(|| format!("cannot create {}", home.display()))?;
         platform::keep_private(&home)?;
