@@ -17,12 +17,13 @@ pub fn warnings() -> impl Iterator<Item = Duration> {
     std::iter::once(Duration::from_secs(10)).chain(minutes)
 }
 
-/// Runs `file` in the task's folder and environment, with the task's command as
-/// its arguments, and reads the number of seconds it prints. None when it prints
+/// Runs `file` in the task's folder and environment, with `args` and then the
+/// task's command as its arguments, and reads the number of seconds it prints. None when it prints
 /// nothing, which says that it does not know. `waiting` is called with each of
 /// the times in `warn_at` that passes before it ends.
 pub fn ask(
     file: &Path,
+    args: &[String],
     command_line: &[String],
     cwd: &Path,
     env: &BTreeMap<String, String>,
@@ -31,6 +32,7 @@ pub fn ask(
 ) -> Result<Option<u64>> {
     let mut command = Command::new(file);
     command
+        .args(args)
         .args(command_line)
         .current_dir(cwd)
         .env_clear()
@@ -132,6 +134,7 @@ mod tests {
         let secs = ask(
             &program,
             &args,
+            &[],
             &std::env::temp_dir(),
             &env,
             warn_at,

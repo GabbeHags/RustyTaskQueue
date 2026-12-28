@@ -59,7 +59,8 @@ Options for `submit` and `run`:
 | --- | --- |
 | `--name` | A short title for the queue |
 | `--estimate 5m` | Your guess of the run time |
-| `--estimator <path>` | A program that prints the run time in seconds, instead of `--estimate`; see [asking a program](docs/guide.md#asking-a-program-for-the-estimate) |
+| `--estimator <program>` | A program that prints the run time in seconds, instead of `--estimate`; see [asking a program](docs/guide.md#asking-a-program-for-the-estimate) |
+| `--estimator-arg <arg>` | An argument for that program; repeatable |
 | `--needs cpu,gpu,disk` | What the task is heavy on. Shown now; separate locks may use it later |
 | `--priority low` | Start it only when no normal task is waiting |
 | `--cwd <dir>` | Folder to run in |

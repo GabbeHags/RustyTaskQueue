@@ -2060,6 +2060,62 @@ fn an_estimator_is_asked_when_the_task_is_added() {
 }
 
 #[test]
+fn an_estimator_is_found_on_path_and_gets_its_own_arguments_first() {
+    let rtq = Rtq::new("estimator-args");
+    let status = |id: &str| -> serde_json::Value {
+        serde_json::from_str(&rtq.ok(&["status", id, "--json"])).unwrap()
+    };
+    script(
+        &rtq,
+        "rtq-test-estimate",
+        "if \"%~1 %~2 %~3\"==\"--fast two words echo\" echo 90",
+        "[ \"$1|$2|$3\" = \"--fast|two words|echo\" ] && echo 90",
+    );
+    let folder = rtq.home.display().to_string();
+    let path = std::env::join_paths(
+        std::iter::once(rtq.home.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let path = format!("PATH={}", path.to_str().unwrap());
+
+    // Only the task's PATH has it, so that is the one searched.
+    let first = rtq.ok(&[
+        "submit",
+        "--env",
+        &path,
+        "--estimator",
+        "rtq-test-estimate",
+        "--estimator-arg",
+        "--fast",
+        "--estimator-arg=two words",
+        "--shell",
+        "echo",
+    ]);
+    assert_eq!(status(&first)["expected_secs"], 90, "{folder}");
+    rtq.ok(&["wait", &first]);
+
+    // The arguments are kept with the estimator.
+    let again = rtq.ok(&["resubmit", &first, "--env", &path]);
+    assert_eq!(status(&again)["expected_secs"], 90);
+    rtq.ok(&["wait", &again]);
+
+    // A new estimator does not take over the old one's arguments.
+    let other = rtq.ok(&[
+        "resubmit",
+        &again,
+        "--env",
+        &path,
+        "--estimator",
+        "rtq-test-estimate",
+    ]);
+    assert!(status(&other)["own_estimates"]["estimator_secs"].is_null());
+
+    let alone = rtq.run(&["submit", "--estimator-arg", "x", "--shell", "echo"]);
+    assert!(!alone.status.success());
+}
+
+#[test]
 fn a_task_is_added_when_its_estimator_does_not_help() {
     let rtq = Rtq::new("bad-estimator");
     let silent = script(&rtq, "silent", "exit /b 0", "exit 0");

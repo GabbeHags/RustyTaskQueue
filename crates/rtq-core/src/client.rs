@@ -86,6 +86,8 @@ pub struct SubmitOptions {
     pub estimate_secs: Option<u64>,
     /// A program to ask how long the task will take, instead of `estimate_secs`.
     pub estimator: Option<PathBuf>,
+    /// Arguments the estimator gets before the task's command.
+    pub estimator_args: Vec<String>,
     /// Normal for a new task when not given.
     pub priority: Option<Priority>,
     pub key: Option<String>,
@@ -214,11 +216,17 @@ fn inherit(given: SubmitOptions, old: &Spec) -> SubmitOptions {
     let old_cwd = PathBuf::from(&old.cwd);
     let made = project::history_key(&project::detect(&old_cwd), &old_cwd, &old.command_line());
     // Two ways to say how long it takes, so giving either one replaces both.
-    let (estimate_secs, estimator) = if given.estimate_secs.is_some() || given.estimator.is_some() {
-        (given.estimate_secs, given.estimator)
-    } else {
-        (old.estimate_secs, old.estimator.as_ref().map(PathBuf::from))
-    };
+    // The arguments belong to the estimator, and go where it goes.
+    let (estimate_secs, estimator, estimator_args) =
+        if given.estimate_secs.is_some() || given.estimator.is_some() {
+            (given.estimate_secs, given.estimator, given.estimator_args)
+        } else {
+            (
+                old.estimate_secs,
+                old.estimator.as_ref().map(PathBuf::from),
+                old.estimator_args.clone(),
+            )
+        };
     SubmitOptions {
         command,
         shell,
@@ -231,6 +239,7 @@ fn inherit(given: SubmitOptions, old: &Spec) -> SubmitOptions {
         },
         estimate_secs,
         estimator,
+        estimator_args,
         priority: given.priority.or(Some(old.priority)),
         after: given.after.or(old.after),
         key: given
@@ -325,6 +334,26 @@ fn changed_secrets(old: &Spec, new: &Spec) -> Option<Vec<String>> {
     Some(changed.map(|(name, _)| name.clone()).collect())
 }
 
+/// Whether it is only a name, to look up on `PATH`, with no folder in it.
+fn is_bare_name(program: &Path) -> bool {
+    program.file_name() == Some(program.as_os_str())
+}
+
+/// The estimator as it is kept. A bare name is left to be looked up on the
+/// task's `PATH`; a path is from where the person is, like the other files they
+/// name.
+fn estimator_program(given: PathBuf) -> Result<String> {
+    let program = if is_bare_name(&given) {
+        given
+    } else {
+        std::path::absolute(&given)?
+    };
+    program
+        .into_os_string()
+        .into_string()
+        .map_err(|program| anyhow!("{} is not UTF-8", program.to_string_lossy()))
+}
+
 /// `environment` gives the task's variables, before `--env` and `--secret-env`,
 /// for the folder it will run in. `deny_setting` is the setting `deny_file`.
 fn build_spec(
@@ -393,17 +422,8 @@ fn build_spec(
         name: options.name,
         needs: options.needs,
         estimate_secs: options.estimate_secs,
-        // From where the person is, like the other files they name.
-        estimator: match options.estimator {
-            Some(path) => Some(
-                std::path::absolute(&path)?
-                    .into_os_string()
-                    .into_string()
-                    .ok()
-                    .with_context(|| format!("{} is not UTF-8", path.display()))?,
-            ),
-            None => None,
-        },
+        estimator: options.estimator.map(estimator_program).transpose()?,
+        estimator_args: options.estimator_args,
         estimator_secs: None,
         priority: options.priority.unwrap_or_default(),
         key,
@@ -499,14 +519,24 @@ fn ask_estimator(spec: &mut Spec) {
             passed.as_secs()
         ));
     };
-    match estimator::ask(
-        file,
-        &spec.command,
-        Path::new(&spec.cwd),
-        env,
-        estimator::warnings(),
-        waiting,
-    ) {
+    let asked = if is_bare_name(file) {
+        which::which_in(file, spec.search_path(), &spec.cwd)
+            .context("cannot find the program on PATH")
+    } else {
+        Ok(file.to_path_buf())
+    }
+    .and_then(|program| {
+        estimator::ask(
+            &program,
+            &spec.estimator_args,
+            &spec.command,
+            Path::new(&spec.cwd),
+            env,
+            estimator::warnings(),
+            waiting,
+        )
+    });
+    match asked {
         Ok(secs) => spec.estimator_secs = secs,
         Err(e) => warn(format!("no estimate from {}: {e:#}", file.display())),
     }
@@ -621,6 +651,7 @@ fn for_the_rest(old: &Spec, given: &SubmitOptions) -> SubmitOptions {
         needs: Vec::new(),
         estimate_secs: None,
         estimator: None,
+        estimator_args: Vec::new(),
         priority: None,
         key: None,
         after: None,
@@ -871,6 +902,7 @@ mod tests {
             needs: Vec::new(),
             estimate_secs: None,
             estimator: None,
+            estimator_args: Vec::new(),
             priority: None,
             key: None,
             after: None,
