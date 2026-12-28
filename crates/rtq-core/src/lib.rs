@@ -15,6 +15,7 @@ mod envfile;
 mod estimate;
 mod estimator;
 pub mod events;
+mod exitcode;
 pub mod graph;
 mod ipc;
 pub mod lookup;

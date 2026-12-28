@@ -172,12 +172,14 @@ fn task(daemon: &Daemon, id: &str) -> ResponseBox {
         view: &'a View,
         env: Vec<(String, Option<String>)>,
         variables: Vec<Variable>,
+        exit_text: Option<String>,
     }
     match daemon.snapshot(Some(id), 0).find(id) {
         Some(view) => json(&Detail {
             view,
             env: daemon.environment(id).unwrap_or_default(),
             variables: daemon.variables(id),
+            exit_text: daemon.exit_text(id),
         }),
         None => text(404, format!("There is no task {id}.")),
     }

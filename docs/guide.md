@@ -654,6 +654,13 @@ Open it with `rtq web` or from the tray icon. It is normally at
   [how far its scripts have got](#how-far-the-scripts-have-got),
   [the processes it started](#the-processes-of-a-task) and
   [what it used of the computer](#what-a-task-used).
+
+  Next to a task's exit code, the view says what it usually means, when `rtq`
+  knows, such as `101: usually a Rust panic, or a cargo build or test that
+  failed`. This goes by the habits of programs, and some codes by which program
+  the command runs. It is the task's own code, not one of the
+  [exit codes](#exit-codes) of `run` and `wait`. Windows crash codes are shown in
+  hex too.
 - **Settings** changes the settings.
 - **Restart** and **Stop** act on `rtq` itself, and ask first when tasks are
   running or waiting. After a restart the page reconnects by itself. After a

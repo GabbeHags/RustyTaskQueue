@@ -69,6 +69,7 @@ run the real program are in `tests/cli.rs`.
 | `usage.rs` | What a task used of the CPU, memory and GPUs over time |
 | `graph.rs` | How far a task has got through its scripts. No side effects |
 | `compare.rs` | What differs between a resubmitted task and the old one. No side effects |
+| `exitcode.rs` | What a task's exit code usually means. No side effects |
 | `estimate.rs` | What scripts are expected to take, and what a run teaches. No side effects |
 | `ipc.rs` | Messages to and from the background process |
 | `testing.rs` | Generated input for the property tests |

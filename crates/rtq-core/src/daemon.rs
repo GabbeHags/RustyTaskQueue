@@ -16,6 +16,7 @@ use crate::compare::{self, Comparison};
 use crate::deny::Refusal;
 use crate::estimate;
 use crate::events::{Event, Events, Kind, Next, Subscription};
+use crate::exitcode;
 use crate::graph::{self, Graph};
 use crate::ipc::{self, Request, Response};
 use crate::lookup::FileCopy;
@@ -293,6 +294,13 @@ impl Daemon {
     /// send with every list.
     pub fn environment(&self, id: u64) -> Option<Vec<(String, Option<String>)>> {
         Some(self.core().tasks.get(&id)?.spec.environment())
+    }
+
+    /// The exit code of one task, with what it usually means.
+    pub fn exit_text(&self, id: u64) -> Option<String> {
+        let core = self.core();
+        let task = core.tasks.get(&id)?;
+        Some(exitcode::shown(&task.spec, task.state, task.exit_code?))
     }
 
     /// Apart from the view of the task: these change after it has ended.

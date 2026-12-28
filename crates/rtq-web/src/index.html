@@ -1152,7 +1152,7 @@ function facts(t) {
   const saved = t.own_estimates && t.finished_ms !== null;
   return [
     ['State', stateValue(t)],
-    ['Exit code', t.exit_code],
+    ['Exit code', t.exit_text],
     ['Waits for', t.after === null ? null : 'task #' + t.after],
     ['Note', t.note],
     ['Command', t.command],
