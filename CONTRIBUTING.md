@@ -93,6 +93,30 @@ A running `rtq` locks its program file. Before `cargo install --path .`, check
 with `rtq list` that no task is running, then run `rtq stop`, which would
 otherwise end that task.
 
+### Mutation testing
+
+This is optional and no pull request has to pass it.
+[cargo-mutants](https://mutants.rs/) changes the code on purpose, one place at a
+time, and reports the changes that no test notices. Install it once:
+
+```powershell
+cargo install cargo-mutants --locked
+```
+
+Run it through the script, not as plain `cargo mutants`: the script gives the
+changed program a home folder of its own, so a change to it cannot reach your
+queue or settings.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/mutants.ps1 -j 4
+```
+
+A whole run takes hours. `-j` sets how many changes are tried at once, and
+`--file crates/rtq-core/src/sched.rs` tries one file only. To let other tasks in
+between, queue it in parts: `--shard 0/8`, then `1/8` and so on, each with an
+`--output` folder outside the repository. The results are in
+`mutants.out/`. The script is for Windows.
+
 ## Open a pull request
 
 Say what changed and why, what you tried by hand, and what you did not check.
