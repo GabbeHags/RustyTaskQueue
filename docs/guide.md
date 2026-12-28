@@ -330,6 +330,7 @@ little below that limit, and call `rtq wait` again after exit code 124.
 | `rtq status <number> [--json]` | One task |
 | `rtq logs <number> [--tail 50]` | A task's output, all of it unless `--tail` is given |
 | `rtq cancel <number>...` | Remove waiting tasks, or stop the running one |
+| `rtq events` | [Print what happens to the queue](#events), as it happens |
 | `rtq web [--print]` | Open the queue page, or only print its address |
 | `rtq start` | Start the background process |
 | `rtq stop [--yes]` | Stop the background process and the running task |
@@ -340,8 +341,8 @@ little below that limit, and call `rtq wait` again after exit code 124.
 `rtq help <command>` lists the options of a command.
 
 `list`, `status`, `logs`, `wait` and `config` do not start `rtq`. When it is not
-running they read what is on disk. `submit`, `run`, `resubmit`, `web` and `start`
-start it.
+running they read what is on disk. `events` does not start it either, and waits
+for it. `submit`, `run`, `resubmit`, `web` and `start` start it.
 
 `--json` gives the same information for programs to read. There, `command` is
 what ran and `rtq_command` is the `rtq` command that added the task.
@@ -431,6 +432,44 @@ when an agent runs it, `rtq config set` changes nothing unless given `--yes`.
 
 The settings are kept in `config.toml` in the [`rtq` folder](#logs-history-and-files).
 
+## Events
+
+`rtq events` prints one line of JSON for each thing that happens to the queue,
+until you stop it, so that another program can react:
+
+```json
+{"event":"finished","at_ms":1767000000000,"id":7,"state":"failed"}
+```
+
+`at_ms` is the time in milliseconds since 1970 (UTC). `id` and `state` are there
+when the event is about one task. An event holds nothing else, so ask
+`rtq status <id> --json` or `rtq list --json` for the rest.
+
+| `event` | When |
+| --- | --- |
+| `added` | A task joined the waiting list |
+| `started` | A task started running |
+| `finished` | A task succeeded or failed, which `state` says. Also when it could not start |
+| `cancelled` | A waiting or running task was cancelled |
+| `interrupted` | A task was cut off, because `rtq` stopped, restarted or had ended without cleaning up |
+| `late` | A running task passed its expected time |
+| `reordered` | Waiting tasks changed places |
+| `deleted` | A finished task was deleted to stay within `keep_logs_gb` |
+| `settings_changed` | A setting changed |
+| `rtq_started`, `rtq_stopping`, `rtq_restarting` | `rtq` itself |
+| `queue_empty` | Nothing runs and nothing waits any more |
+| `missed` | The reader was too slow and events were left out. Read the queue again |
+
+`late`, `reordered` and a change to `config.toml` are noticed within a few
+seconds; the rest are sent at once.
+
+Listening does not start `rtq`. While it is not running, `rtq events` waits for
+it, and it goes on listening after a stop or a restart. When it was waiting, it
+also prints what happened between the start of `rtq` and the moment it connected.
+Otherwise nothing from before it started listening is sent. Cancelling a task
+while `rtq` is stopped sends no event. A reader that falls behind never slows the queue: it gets `missed`,
+and `rtq events` then carries on.
+
 ## The web page
 
 Open it with `rtq web` or from the tray icon. It is normally at
@@ -451,6 +490,10 @@ Next to the heading is the version of the `rtq` that serves the page, followed b
 the git commit it was built from, as in `0.1.0 (a1b2c3d)`. The commit shows
 whether an update took effect. A build from sources without git information shows
 the version alone.
+
+The page updates as soon as a task is added, starts or ends, and reads everything
+again every 30 seconds. Times and progress bars move in between. A tab that is
+hidden reads nothing, and catches up when you return to it.
 
 The page cannot add, cancel or reorder tasks.
 

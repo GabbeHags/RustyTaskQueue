@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -428,6 +429,47 @@ fn add(store: &Store, spec: Spec) -> Result<u64> {
     match ipc::call(&info, Request::Submit(Box::new(spec)))? {
         Response::Submitted(id) => Ok(id),
         _ => bail!("unexpected answer from the background process"),
+    }
+}
+
+/// Calls `each` with every event as a line of JSON, until it returns false.
+/// While rtq is not running this waits for it, without starting it, and goes
+/// on after a restart.
+pub fn events(store: &Store, mut each: impl FnMut(&str) -> bool) -> Result<()> {
+    // Since when there has been no rtq to listen to.
+    let mut waiting_since = None;
+    let mut refused = 0;
+    loop {
+        let Some(info) = running_daemon(store) else {
+            waiting_since.get_or_insert_with(now_ms);
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        };
+        let mut reader = match ipc::listen(&info, waiting_since) {
+            Ok(reader) => reader,
+            // It may be stopping. One that keeps refusing is too old.
+            Err(_) if refused < 3 => {
+                refused += 1;
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            Err(e) => {
+                return Err(e).context(
+                    "the running rtq does not send events; an older version needs `rtq stop` \
+                     and `rtq start`",
+                );
+            }
+        };
+        refused = 0;
+        let mut line = String::new();
+        while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line.ends_with('\n') {
+            let event = line.trim_end();
+            if !event.is_empty() && !each(event) {
+                return Ok(());
+            }
+            line.clear();
+        }
+        waiting_since = Some(now_ms());
     }
 }
 

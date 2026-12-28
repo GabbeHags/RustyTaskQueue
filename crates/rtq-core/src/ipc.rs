@@ -25,6 +25,11 @@ pub enum Request {
         finished: usize,
     },
     Shutdown,
+    /// Answered with `Ok`, and then one line for each event. See
+    /// `Events::subscribe` for `since_ms`.
+    Events {
+        since_ms: Option<u64>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,7 +56,7 @@ fn read_line(stream: &TcpStream) -> Result<String> {
     Ok(line)
 }
 
-pub fn call(info: &DaemonInfo, request: Request) -> Result<Response> {
+fn send(info: &DaemonInfo, request: Request) -> Result<TcpStream> {
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, info.port));
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))
         .context("cannot reach the background process")?;
@@ -63,11 +68,35 @@ pub fn call(info: &DaemonInfo, request: Request) -> Result<Response> {
     let mut message = serde_json::to_string(&envelope)?;
     message.push('\n');
     stream.write_all(message.as_bytes())?;
-    let response = serde_json::from_str(&read_line(&stream)?)?;
+    Ok(stream)
+}
+
+fn answer(line: &str) -> Result<Response> {
+    let response = serde_json::from_str(line)?;
     if let Response::Error(message) = response {
         bail!(message);
     }
     Ok(response)
+}
+
+pub fn call(info: &DaemonInfo, request: Request) -> Result<Response> {
+    let stream = send(info, request)?;
+    answer(&read_line(&stream)?)
+}
+
+/// The events as they come, one JSON line each. An empty line says only that
+/// the background process is still there.
+pub fn listen(info: &DaemonInfo, since_ms: Option<u64>) -> Result<BufReader<TcpStream>> {
+    let mut reader = BufReader::new(send(info, Request::Events { since_ms })?);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    answer(&line)?;
+    Ok(reader)
+}
+
+/// Writes one line of what `listen` reads.
+pub fn line(mut stream: &TcpStream, line: &str) -> std::io::Result<()> {
+    stream.write_all(format!("{line}\n").as_bytes())
 }
 
 /// Reads one request. Fails when the token is wrong.

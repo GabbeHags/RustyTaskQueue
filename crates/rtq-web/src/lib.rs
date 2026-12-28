@@ -3,7 +3,7 @@
 //! or reorder tasks.
 
 use std::fs::File;
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,9 +14,12 @@ use tiny_http::{Header, Method, Request, Response, ResponseBox, Server, StatusCo
 
 use rtq_core::client;
 use rtq_core::daemon::Daemon;
+use rtq_core::events::Next;
 use rtq_core::sched::View;
 
 const PAGE: &str = include_str!("index.html");
+/// How often a quiet event stream is written to.
+const STILL_HERE: Duration = Duration::from_secs(10);
 
 /// The version of this program, with the commit it was built from when the
 /// sources had git information.
@@ -41,6 +44,11 @@ pub fn start(daemon: Arc<Daemon>, wanted: u16) -> Result<u16> {
     std::thread::spawn(move || {
         let hosts = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
         for mut request in server.incoming_requests() {
+            // Stays open, so it is answered apart from the rest.
+            if *request.method() == Method::Get && request.url() == "/api/events" {
+                events(&daemon, &hosts, request);
+                continue;
+            }
             let (mut response, then) = match (request.method(), request.url()) {
                 (Method::Post, "/api/control") => control(&daemon, &hosts, &mut request),
                 _ => (answer(&daemon, &hosts, &mut request), None),
@@ -68,6 +76,44 @@ pub fn start(daemon: Arc<Daemon>, wanted: u16) -> Result<u16> {
         }
     });
     Ok(port)
+}
+
+/// Sends the events to one page, as server-sent events, on a thread of its own.
+fn events(daemon: &Daemon, hosts: &[String; 2], request: Request) {
+    // Another site could not read them, but is not to hold connections either.
+    let own_origin = header(&request, "Origin").is_none_or(|origin| {
+        hosts
+            .iter()
+            .any(|host| origin.strip_prefix("http://") == Some(host))
+    });
+    if !own_host(hosts, &request) || !own_origin {
+        let _ = request.respond(text(403, "forbidden"));
+        return;
+    }
+    let events = daemon.subscribe(None);
+    let mut page = request.into_writer();
+    std::thread::spawn(move || {
+        let mut send = |text: &str| {
+            page.write_all(text.as_bytes())
+                .and_then(|()| page.flush())
+                .is_ok()
+        };
+        // Without a length: it ends when the connection does. A page that lost
+        // it asks again after `retry` milliseconds.
+        let mut open = send(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\
+             X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\nretry: 2000\n\n",
+        );
+        while open {
+            open = match events.next(STILL_HERE) {
+                Next::Event(event) => serde_json::to_string(&event)
+                    .is_ok_and(|json| send(&format!("data: {json}\n\n"))),
+                // A comment, which also finds out that the page is gone.
+                Next::Idle => send(":\n\n"),
+                Next::Closed => false,
+            };
+        }
+    });
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -230,7 +276,7 @@ fn settings(daemon: &Daemon) -> ResponseBox {
 fn answer(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> ResponseBox {
     // Refusing other host names stops a website from reading the queue by
     // pointing its own domain at 127.0.0.1.
-    if !header(request, "Host").is_some_and(|host| hosts.iter().any(|x| x == host)) {
+    if !own_host(hosts, request) {
         return text(403, "forbidden");
     }
     match (request.method(), request.url()) {
@@ -259,6 +305,10 @@ fn answer(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> Respon
         (Method::Get, _) => text(404, "not found"),
         _ => text(403, "forbidden"),
     }
+}
+
+fn own_host(hosts: &[String; 2], request: &Request) -> bool {
+    header(request, "Host").is_some_and(|host| hosts.iter().any(|x| x == host))
 }
 
 /// Whether a change asked for comes from the page itself.
@@ -327,7 +377,10 @@ fn change(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> Respon
         }
     }
     match daemon.store.set_config(&change.key, &change.value) {
-        Ok(()) => settings(daemon),
+        Ok(()) => {
+            daemon.notice();
+            settings(daemon)
+        }
         Err(e) => text(400, format!("{e:#}")),
     }
 }
