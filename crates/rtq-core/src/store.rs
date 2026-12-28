@@ -38,6 +38,8 @@ pub struct Config {
     pub web_port: u16,
     /// Seconds between the web page's full refreshes; 0 leaves it to the events.
     pub web_refresh_secs: u64,
+    /// How many MB from the end of a task's log the web page shows; 0 shows all.
+    pub web_log_mb: f64,
     /// How many GB of finished tasks and their logs to keep; 0 keeps all.
     pub keep_logs_gb: f64,
     /// How many kinds of task to keep run times for; 0 keeps all.
@@ -63,6 +65,7 @@ impl Default for Config {
             aging: 1.0,
             web_port: 7878,
             web_refresh_secs: 30,
+            web_log_mb: 5.0,
             keep_logs_gb: 0.0,
             keep_history: 0,
             env_file: String::new(),
@@ -112,6 +115,7 @@ impl Config {
             "aging" => self.aging.to_string(),
             "web_port" => self.web_port.to_string(),
             "web_refresh_secs" => self.web_refresh_secs.to_string(),
+            "web_log_mb" => self.web_log_mb.to_string(),
             "keep_logs_gb" => self.keep_logs_gb.to_string(),
             "keep_history" => self.keep_history.to_string(),
             "env_file" => self.env_file.clone(),
@@ -127,6 +131,11 @@ impl Config {
             0 => 0,
             secs => secs.max(MIN_REFRESH_SECS),
         }
+    }
+
+    /// `web_log_mb` in bytes; `None` when the page is to show the whole log.
+    pub fn page_log_bytes(&self) -> Option<u64> {
+        (self.web_log_mb > 0.0).then(|| ((self.web_log_mb * f64::from(1u32 << 20)) as u64).max(1))
     }
 
     /// The values of the settings that are only read when rtq starts.
@@ -184,6 +193,14 @@ impl Config {
                 "How many seconds pass between the times this page reads everything again. It also \
                  updates as soon as something happens to a task, and 0 leaves it to that alone. The \
                  lowest value above 0 is 2.",
+            ),
+            setting(
+                "web_log_mb",
+                "number",
+                "How many MB (1024 KB) from the end of a task's log this page shows. A long log \
+                 makes the browser use much more memory than the log's own size. Decimals such as \
+                 0.5 work, and 0 shows the whole log. Opening the log on its own always shows all \
+                 of it.",
             ),
             setting(
                 "keep_logs_gb",
@@ -569,6 +586,12 @@ impl Store {
                     bail!("web_refresh_secs is 0, or {MIN_REFRESH_SECS} or more");
                 }
             }
+            "web_log_mb" => {
+                config.web_log_mb = value.parse().context("web_log_mb is a number")?;
+                if !(config.web_log_mb >= 0.0 && config.web_log_mb.is_finite()) {
+                    bail!("web_log_mb must be zero or more");
+                }
+            }
             "keep_logs_gb" => {
                 config.keep_logs_gb = value.parse().context("keep_logs_gb is a number")?;
                 if !(config.keep_logs_gb >= 0.0 && config.keep_logs_gb.is_finite()) {
@@ -592,8 +615,8 @@ impl Store {
             }
             _ => bail!(
                 "unknown setting '{key}' \
-                 (order, aging, web_port, web_refresh_secs, keep_logs_gb, keep_history, env_file, \
-                 deny_file)"
+                 (order, aging, web_port, web_refresh_secs, web_log_mb, keep_logs_gb, keep_history, \
+                 env_file, deny_file)"
             ),
         }
         Ok(config)
@@ -806,6 +829,22 @@ mod tests {
         config.web_port = 8000;
         assert_eq!(config.restart_pending(&in_use), ["web_port"]);
         assert_eq!(config.restart_pending(&BTreeMap::new()), ["web_port"]);
+    }
+
+    #[test]
+    fn the_log_limit_of_the_page_takes_any_size_from_zero() {
+        let home = std::env::temp_dir().join(format!("rtq-log-limit-{}", std::process::id()));
+        fs::create_dir_all(&home).unwrap();
+        let store = Store { home: home.clone() };
+        assert_eq!(store.config().unwrap().page_log_bytes(), Some(5 << 20));
+        for (value, bytes) in [("25", Some(25 << 20)), ("0.5", Some(1 << 19)), ("0", None)] {
+            store.set_config("web_log_mb", value).unwrap();
+            assert_eq!(store.config().unwrap().page_log_bytes(), bytes);
+        }
+        for bad in ["-1", "inf", "NaN", "big"] {
+            assert!(store.set_config("web_log_mb", bad).is_err(), "{bad}");
+        }
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

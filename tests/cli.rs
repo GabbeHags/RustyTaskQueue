@@ -513,6 +513,49 @@ fn the_web_page_keeps_every_finished_task_and_its_log() {
 }
 
 #[test]
+fn the_web_page_gets_only_the_end_of_a_long_log() {
+    let rtq = Rtq::new("log-end");
+    let file = rtq.home.join("long.txt");
+    let long: String = (1..=2000).map(|n| format!("line-{n:05}\n")).collect();
+    std::fs::write(&file, long).unwrap();
+    let show = if cfg!(windows) { "type" } else { "cat" };
+    rtq.ok(&["run", "--shell", &format!("{show} long.txt")]);
+    let url = rtq.ok(&["web", "--print"]);
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let get = |path: &str| {
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let page = "/log/1?from=0&end=1";
+    // The default limit is far above this log.
+    let whole = get(page);
+    assert!(whole.contains("X-Log-Start: 0"), "{whole}");
+    assert!(whole.contains("X-Log-Limit: 5242880"), "{whole}");
+    assert!(whole.contains("line-00001"), "{whole}");
+
+    rtq.ok(&["config", "set", "web_log_mb", "0.001"]);
+    let end = get(page);
+    assert!(end.contains("X-Log-Limit: 1048"), "{end}");
+    assert!(end.contains("line-02000"), "{end}");
+    assert!(!end.contains("line-00001"), "{end}");
+    let body = end.split_once("\r\n\r\n").unwrap().1;
+    assert!(body.len() <= 1048 && body.starts_with("line-"), "{body}");
+    // Opening the log on its own and `rtq logs` still give all of it.
+    assert!(get("/log/1").contains("line-00001"));
+    assert!(rtq.ok(&["logs", "1"]).contains("line-00001"));
+
+    rtq.ok(&["config", "set", "web_log_mb", "0"]);
+    assert!(get(page).contains("line-00001"));
+}
+
+#[test]
 fn the_script_of_a_task_is_kept_as_it_was_when_it_started() {
     let rtq = Rtq::new("script");
     let (name, command) = if cfg!(windows) {
