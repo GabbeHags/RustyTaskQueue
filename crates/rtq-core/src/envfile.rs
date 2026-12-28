@@ -158,3 +158,72 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::{Change, parse};
+
+    const PIECES: &[&str] = &[
+        "A", "TOKEN", "=", " ", "\t", "\n", "\r\n", "#", "\"", "'", "export ", "prepend ", ";",
+        ":", "\0", "\u{feff}",
+    ];
+
+    /// A value as a line can hold it, and the line's text for it.
+    fn value() -> impl Strategy<Value = (String, String)> {
+        let any = || "[^\\n\\x00]{0,20}";
+        let quoted = (any(), prop_oneof![Just('"'), Just('\'')])
+            .prop_filter("the quote ends the value", |(value, quote)| {
+                !value.contains(*quote)
+            })
+            .prop_map(|(value, quote)| (value.clone(), format!("{quote}{value}{quote}")));
+        let bare = any()
+            .prop_filter("has to be quoted", |value: &String| {
+                let comment = value
+                    .match_indices('#')
+                    .any(|(at, _)| value[..at].ends_with(char::is_whitespace));
+                value.trim() == value && !value.starts_with(['"', '\'']) && !comment
+            })
+            .prop_map(|value| (value.clone(), value));
+        prop_oneof![quoted, bare]
+    }
+
+    proptest! {
+        #[test]
+        fn a_written_line_reads_back(
+            // A `#` in front makes the line a comment.
+            name in "[\\p{L}_][^\\s=\\x00]{0,12}",
+            (value, written) in value(),
+            export in prop_oneof![Just(""), Just("export ")],
+        ) {
+            let line = format!("{export}{name}={written}");
+            let read = parse(&line);
+            prop_assert!(read.is_ok(), "{line:?}: {read:?}");
+            prop_assert_eq!(
+                read.unwrap(),
+                vec![(name.as_str(), Change::Set(value.as_str()))]
+            );
+        }
+
+        /// The text of a line may hold a secret, so an error is one of these
+        /// and nothing else.
+        #[test]
+        fn an_error_never_repeats_the_line(text in crate::testing::text(PIECES)) {
+            let Err(error) = parse(&text) else {
+                return Ok(());
+            };
+            let said = error.to_string();
+            let known = (1..=text.lines().count()).any(|line| {
+                [
+                    "is not NAME=VALUE",
+                    "needs one folder",
+                    "adds to a variable that is hidden as a secret",
+                ]
+                .iter()
+                .any(|what| said == format!("line {line} {what}"))
+            });
+            prop_assert!(known, "{said}");
+        }
+    }
+}

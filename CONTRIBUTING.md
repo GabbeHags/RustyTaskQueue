@@ -48,7 +48,10 @@ it to `main`.
    the repository.
 2. Keep the branch to one thing.
 3. Add a test for each fix or feature. Unit tests sit next to the code; tests
-   that run the real program are in `tests/cli.rs`.
+   that run the real program are in `tests/cli.rs`. Parsers and the queue logic
+   also have property tests, in a `properties` module of the same file, which try
+   generated input. When one fails, proptest saves the case under
+   `proptest-regressions/`: commit that file with the fix.
 4. Keep each part in its crate (see `AGENTS.md`), and keep the README and
    `AGENTS.md` true.
 5. Write comments that say why, not what.

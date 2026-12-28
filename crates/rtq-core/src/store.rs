@@ -792,3 +792,28 @@ mod tests {
         fs::remove_dir_all(store.home).unwrap();
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::History;
+
+    proptest! {
+        #[test]
+        fn an_estimate_is_one_of_the_last_five_runs(
+            runs in proptest::collection::vec(any::<u64>(), 0..20),
+        ) {
+            let history = |runs: &[u64]| {
+                History::from_runs(runs.iter().map(|&secs| ("key".to_string(), secs)))
+            };
+            let last = &runs[runs.len().saturating_sub(5)..];
+            let estimate = history(&runs).estimate("key");
+            prop_assert_eq!(estimate, history(last).estimate("key"));
+            match estimate {
+                Some(secs) => prop_assert!(last.contains(&secs), "{} of {:?}", secs, last),
+                None => prop_assert!(runs.is_empty()),
+            }
+        }
+    }
+}

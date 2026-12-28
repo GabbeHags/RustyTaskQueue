@@ -97,3 +97,65 @@ mod tests {
         assert!(format!("{error:#}").contains("line 2"), "{error:#}");
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+    use regex_lite::Regex;
+
+    use super::*;
+
+    const PIECES: &[&str] = &[
+        "cargo", "build", " ", "\n", "\r\n", "#", "^", "$", ".", "*", "+", "(", ")", "[", "]", "{",
+        "}", "|", "\\", "?", "\u{feff}",
+    ];
+
+    /// Lines that are good patterns, comments or empty, so that some match.
+    const LINES: &[&str] = &[
+        "cargo",
+        "^cargo",
+        "build$",
+        "  --release  ",
+        ".*",
+        "a|b",
+        "# cargo",
+        "",
+        "\t",
+    ];
+
+    fn check(text: &str, command: &str) -> Result<Option<(usize, String)>> {
+        let file = Found {
+            path: "refused".into(),
+            text: text.into(),
+        };
+        matching(&file, command)
+    }
+
+    proptest! {
+        #[test]
+        fn any_file_and_command_are_checked_or_refused(
+            text in crate::testing::text(PIECES),
+            command in crate::testing::text(PIECES),
+        ) {
+            let _ = check(&text, &command);
+        }
+
+        #[test]
+        fn the_line_number_points_at_the_first_pattern_that_matches(
+            lines in proptest::collection::vec(proptest::sample::select(LINES), 0..8),
+            end in prop_oneof![Just("\n"), Just("\r\n")],
+            mark in prop_oneof![Just(""), Just("\u{feff}")],
+            command in "(cargo|build| |a|b|--release|x){0,6}",
+        ) {
+            let found = check(&format!("{mark}{}", lines.join(end)), &command).unwrap();
+            let first = lines.iter().position(|line| {
+                let pattern = line.trim();
+                !pattern.is_empty()
+                    && !pattern.starts_with('#')
+                    && Regex::new(pattern).unwrap().is_match(&command)
+            });
+            let expected = first.map(|at| (at + 1, lines[at].trim().to_string()));
+            prop_assert_eq!(found, expected);
+        }
+    }
+}

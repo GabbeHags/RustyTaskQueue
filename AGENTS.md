@@ -70,6 +70,7 @@ run the real program are in `tests/cli.rs`.
 | `compare.rs` | What differs between a resubmitted task and the old one. No side effects |
 | `estimate.rs` | What scripts are expected to take, and what a run teaches. No side effects |
 | `ipc.rs` | Messages to and from the background process |
+| `testing.rs` | Generated input for the property tests |
 
 ## Rules the design depends on
 

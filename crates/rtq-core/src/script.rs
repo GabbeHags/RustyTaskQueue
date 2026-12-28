@@ -775,3 +775,25 @@ mod tests {
         assert_eq!(note(), "There is no such file.");
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::{Dialect, split};
+
+    const PIECES: &[&str] = &[
+        "a", "start", "/d", "if", "==", " ", "\t", "\n", "\"", "'", "\\", "#", "&", "|", "(", ")",
+        "{", "}", "$", "<", ">", ";", "@", "^", "`", "%",
+    ];
+
+    proptest! {
+        #[test]
+        fn any_line_splits_in_every_dialect(line in crate::testing::text(PIECES)) {
+            for dialect in [Dialect::Direct, Dialect::Cmd, Dialect::PowerShell, Dialect::Sh] {
+                let commands = split(&line, dialect);
+                prop_assert!(commands.iter().all(|words| !words.is_empty()), "{commands:?}");
+            }
+        }
+    }
+}
