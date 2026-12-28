@@ -1,8 +1,11 @@
-//! The system calls rtq needs, behind a safe interface: process trees, starting
-//! the background process and the Windows message loop.
+//! The system calls rtq needs, behind a safe interface: process trees and what
+//! they use, starting the background process and the Windows message loop.
 //!
 //! All unsafe code of the project is in this crate. Nothing it offers is unsafe
 //! to call.
+
+mod usage;
+pub use usage::{GpuUse, Meter, Reading};
 
 /// A process of a task, as it was at one look.
 #[derive(Debug)]
@@ -65,8 +68,9 @@ mod windows {
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
-        JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectAssociateCompletionPortInformation, JobObjectBasicProcessIdList,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectAssociateCompletionPortInformation,
+        JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
         JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
         TerminateJobObject,
     };
@@ -227,6 +231,31 @@ mod windows {
                 .filter_map(|pid| self.process(pid))
                 .filter(|p| p.ended_ms.is_none())
                 .collect()
+        }
+
+        /// The CPU time that the processes of the tree have had, also those
+        /// that have ended. `_known` is for other systems.
+        pub fn cpu_time(&self, _known: &[(u32, u64)]) -> Option<Duration> {
+            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            // SAFETY: the job is open, and the pointer and size describe `info`.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.job.as_raw_handle(),
+                    JobObjectBasicAccountingInformation,
+                    (&raw mut info).cast(),
+                    size_of_val(&info) as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            // Counted in steps of 100 ns.
+            let steps = u64::try_from(info.TotalUserTime + info.TotalKernelTime).ok()?;
+            (ok != 0).then(|| Duration::from_nanos(steps.saturating_mul(100)))
+        }
+
+        /// The id and stamp of each process that has not ended. No stamp is
+        /// needed here.
+        pub fn members_now(&self, _known: &[(u32, u64)]) -> Vec<(u32, u64)> {
+            self.ids().into_iter().map(|pid| (pid, 0)).collect()
         }
 
         /// One process of the tree, which may have just ended. `None` if it can
@@ -624,10 +653,39 @@ mod unix {
         /// process that leaves the group is found through its parent, so it is
         /// missed if that ends before the first look. Empty without `/proc`.
         pub fn processes(&self, known: &[(u32, u64)]) -> Vec<Process> {
+            self.members(known)
+                .into_iter()
+                .filter(|seen| !seen.ended)
+                .map(|seen| seen.process)
+                .collect()
+        }
+
+        /// The id and stamp of each process that has not ended.
+        pub fn members_now(&self, known: &[(u32, u64)]) -> Vec<(u32, u64)> {
+            self.processes(known)
+                .iter()
+                .map(|p| (p.pid, p.stamp))
+                .collect()
+        }
+
+        /// The CPU time that the processes of the task have had. That of an
+        /// ended one is in its parent's once it has been waited for, and is
+        /// lost if something outside the task does that. `None` when there is
+        /// no process to ask.
+        pub fn cpu_time(&self, known: &[(u32, u64)]) -> Option<Duration> {
+            let members = self.members(known);
+            let ticks: u64 = members.iter().map(|seen| seen.cpu_ticks).sum();
+            (!members.is_empty())
+                .then(|| Duration::from_millis(ticks.saturating_mul(1000) / ticks_per_sec()))
+        }
+
+        /// The processes of the task, also those that have ended and are not
+        /// yet collected.
+        fn members(&self, known: &[(u32, u64)]) -> Vec<Seen> {
             let all = all_processes();
             let known: HashSet<(u32, u64)> = known.iter().copied().collect();
             let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-            for (process, _) in all.values() {
+            for Seen { process, .. } in all.values() {
                 children
                     .entry(process.parent)
                     .or_default()
@@ -635,8 +693,11 @@ mod unix {
             }
             let mut next: Vec<u32> = all
                 .values()
-                .filter(|(p, group)| *group == self.group || known.contains(&(p.pid, p.stamp)))
-                .map(|(p, _)| p.pid)
+                .filter(|seen| {
+                    let key = (seen.process.pid, seen.process.stamp);
+                    seen.group == self.group || known.contains(&key)
+                })
+                .map(|seen| seen.process.pid)
                 .collect();
             let mut members = HashSet::new();
             while let Some(pid) = next.pop() {
@@ -645,20 +706,33 @@ mod unix {
                 }
             }
             all.into_values()
-                .filter(|(p, _)| members.contains(&p.pid))
-                .map(|(p, _)| p)
+                .filter(|seen| members.contains(&seen.process.pid))
                 .collect()
         }
     }
 
-    /// Every process that has not ended, with its group, by id.
-    fn all_processes() -> HashMap<u32, (Process, i32)> {
+    /// A process as `/proc` tells of it.
+    struct Seen {
+        process: Process,
+        group: i32,
+        /// Ended, and only waiting to be collected.
+        ended: bool,
+        /// Its own CPU time and that of the children it has waited for.
+        cpu_ticks: u64,
+    }
+
+    fn ticks_per_sec() -> u64 {
         // SAFETY: only reads a system value.
         let per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        let per_sec = u64::try_from(per_sec)
+        u64::try_from(per_sec)
             .ok()
             .filter(|&n| n > 0)
-            .unwrap_or(100);
+            .unwrap_or(100)
+    }
+
+    /// Every process there is, by id.
+    fn all_processes() -> HashMap<u32, Seen> {
+        let per_sec = ticks_per_sec();
         let boot_secs: u64 = fs::read_to_string("/proc/stat")
             .ok()
             .and_then(|text| {
@@ -680,10 +754,13 @@ mod unix {
                 let (head, tail) = stat.rsplit_once(')')?;
                 let name = head.split_once('(')?.1.to_string();
                 let fields: Vec<&str> = tail.split_whitespace().collect();
-                // Ended, and only waiting to be collected.
-                if matches!(*fields.first()?, "Z" | "X") {
-                    return None;
-                }
+                let ended = matches!(*fields.first()?, "Z" | "X");
+                // `utime`, `stime`, `cutime` and `cstime`.
+                let cpu_ticks = fields
+                    .get(11..15)?
+                    .iter()
+                    .filter_map(|n| n.parse::<u64>().ok())
+                    .sum();
                 let parent = fields.get(1)?.parse().ok()?;
                 let group = fields.get(2)?.parse().ok()?;
                 let stamp: u64 = fields.get(19)?.parse().ok()?;
@@ -695,7 +772,13 @@ mod unix {
                     ended_ms: None,
                     name,
                 };
-                Some((pid, (process, group)))
+                let seen = Seen {
+                    process,
+                    group,
+                    ended,
+                    cpu_ticks,
+                };
+                Some((pid, seen))
             })
             .collect()
     }

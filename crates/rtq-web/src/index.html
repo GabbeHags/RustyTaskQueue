@@ -74,6 +74,17 @@
   /* Lines up a process without children with those that can be closed. */
   #task-processes li > div { padding-left: 1.1em; }
   #task-processes code { display: block; font-size: .8rem; padding-left: 1.1rem; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+  #task-usage > .graphs { margin-bottom: 1.2rem; display: grid; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); gap: 1rem 1.5rem; }
+  #task-usage figure { margin: 0; min-width: 0; --series: light-dark(#2a78d6, #3987e5); }
+  #task-usage figcaption { display: flex; flex-wrap: wrap; gap: 0 .8rem; align-items: baseline; font-variant-numeric: tabular-nums; }
+  #task-usage figcaption b { margin-right: auto; }
+  #task-usage svg { display: block; width: 100%; height: 6rem; overflow: visible; touch-action: pan-y; }
+  #task-usage .grid { stroke: var(--line); }
+  #task-usage .line { fill: none; stroke: var(--series); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  #task-usage .area { fill: var(--series); opacity: .12; }
+  #task-usage .cross { stroke: var(--muted); }
+  #task-usage line, #task-usage path { vector-effect: non-scaling-stroke; }
+  #task-usage .axis { display: flex; justify-content: space-between; }
   nav { display: flex; gap: 1.2rem; border-bottom: 1px solid var(--line); margin-top: 1rem; }
   nav a { color: var(--muted); text-decoration: none; padding: .35rem 0; border-bottom: 2px solid transparent; }
   nav a[aria-current] { color: inherit; border-bottom-color: currentColor; font-weight: 600; }
@@ -115,6 +126,11 @@
 <div id="task-head"></div>
 <p id="task-resubmit" hidden></p>
 <dl id="task-facts"></dl>
+<section id="task-usage" hidden>
+  <h2>Resource use</h2>
+  <p class="meta"></p>
+  <div class="graphs"></div>
+</section>
 <details id="task-touched" hidden>
   <summary></summary>
   <p class="meta">A guess from what the task was given, what its command and scripts name, what differs in its processes and what its programs are known to read. rtq cannot see what a program reads, so some may be missing.</p>
@@ -905,6 +921,134 @@ function fillRefusal(refusal) {
   }));
 }
 
+const bytes = n => n >= 1024 ** 3 ? (n / 1024 ** 3).toFixed(1) + ' GB' : Math.round(n / 1024 ** 2) + ' MB';
+const percent = n => Math.round(n) + '%';
+const cores = n => n.toFixed(n < 10 ? 1 : 0);
+
+// What the graphs show, as far as it was measured.
+function measures(usage) {
+  const of = usage.cores ? ' of ' + usage.cores : '';
+  const list = [
+    { key: 'cpu', name: 'CPU, cores in use' + of, series: usage.cpu, format: cores, least: 1 },
+    { key: 'memory', name: 'Memory', series: usage.memory, format: bytes, least: 1024 ** 2 },
+  ];
+  const gpus = [
+    ['busy', 'GPU', percent, usage.busy_measured, 100],
+    ['memory', 'VRAM', bytes, usage.gpu_memory_measured, 1024 ** 2],
+  ];
+  for (const [kind, name, format, measured, least] of gpus) {
+    if (!measured || !usage.gpus.length) {
+      list.push({ key: kind + '-none', name, none: measured ? 'Not used.' : 'Not available.' });
+    }
+    if (!measured) continue;
+    usage.gpus.forEach((gpu, i) => list.push({
+      key: kind + i, name: usage.gpus.length > 1 ? name + ', GPU ' + (i + 1) : name,
+      // A percentage is always shown against the whole GPU.
+      series: gpu[kind], format, least, top: kind === 'busy' ? 100 : undefined,
+    }));
+  }
+  return list;
+}
+
+const WIDE = 300, HIGH = 80;
+
+// One graph. The pointer's place is kept in `view`, as it is redrawn under it.
+function graphOf(view, times, m) {
+  const figure = el('figure');
+  figure.dataset.key = m.key;
+  const caption = el('figcaption');
+  caption.append(el('b', '', m.name));
+  figure.append(caption);
+  const series = m.series;
+  if (!series || series.max === null) {
+    caption.append(el('span', 'meta', m.none ?? 'Not available.'));
+    return figure;
+  }
+  const end = times[times.length - 1];
+  const top = m.top ?? Math.max(series.max, m.least);
+  caption.append(el('span', 'meta', 'average ' + m.format(series.average)), el('span', 'meta', 'max ' + m.format(series.max)));
+  const x = ms => ms / end * WIDE;
+  const y = value => HIGH - Math.min(value / top, 1) * HIGH;
+  const picture = svg('svg', { viewBox: `0 0 ${WIDE} ${HIGH}`, preserveAspectRatio: 'none', role: 'img',
+    'aria-label': `${m.name} over ${span(Math.round(end / 1000))}: average ${m.format(series.average)}, max ${m.format(series.max)}` });
+  for (const at of [0, HIGH / 2, HIGH]) picture.append(svg('line', { class: 'grid', x1: 0, x2: WIDE, y1: at, y2: at }));
+  // Each value holds for the time up to its point. Gaps break the line.
+  let line = '', area = '', from = null, last = 0;
+  const close = () => {
+    if (from !== null) area += `V${HIGH}H${from}Z`;
+    from = null;
+  };
+  series.points.forEach((value, i) => {
+    const left = x(last), right = x(times[i]);
+    last = times[i];
+    if (value === null) return close();
+    const step = `${from === null ? 'M' : 'L'}${left} ${y(value)}H${right}`;
+    line += step;
+    area += step;
+    from ??= left;
+  });
+  close();
+  picture.append(svg('path', { class: 'area', d: area }), svg('path', { class: 'line', d: line }));
+  const axis = el('div', 'axis meta');
+  const read = el('span', '', 'top of graph: ' + m.format(top));
+  axis.append(el('span', '', '0s'), read, el('span', '', span(Math.round(end / 1000))));
+  const at = view.pointed;
+  if (at?.key === m.key) {
+    const ms = at.share * end;
+    let i = times.findIndex(t => t >= ms);
+    if (i < 0) i = times.length - 1;
+    const value = series.points[i];
+    picture.append(svg('line', { class: 'cross', x1: at.share * WIDE, x2: at.share * WIDE, y1: 0, y2: HIGH }));
+    read.textContent = (value === null ? 'not measured' : m.format(value)) + ' at ' + span(Math.round(ms / 1000));
+  }
+  const point = event => {
+    const box = picture.getBoundingClientRect();
+    view.pointed = { key: m.key, share: Math.min(1, Math.max(0, (event.clientX - box.left) / box.width)) };
+    drawUsage(view);
+  };
+  picture.addEventListener('pointermove', point);
+  picture.addEventListener('pointerdown', point);
+  picture.addEventListener('pointerleave', () => { view.pointed = null; drawUsage(view); });
+  figure.append(picture, axis);
+  return figure;
+}
+
+// Each graph is replaced whole when it changes: a picture cannot be patched
+// like text, and there is nothing in it to select.
+function drawUsage(view) {
+  const usage = view.usage;
+  const box = $('task-usage').querySelector('.graphs');
+  const fresh = usage?.times.length ? measures(usage).map(m => graphOf(view, usage.times, m)) : [];
+  fresh.forEach((figure, i) => {
+    const old = box.children[i];
+    if (!old) return box.append(figure);
+    if (old.dataset.key !== figure.dataset.key) return old.replaceWith(figure);
+    if (old.innerHTML === figure.innerHTML) return;
+    // The picture that the pointer is in must stay, or it would be left.
+    const [was, is] = [old, figure].map(f => f.querySelector('svg'));
+    if (!was || !is) return old.replaceWith(figure);
+    old.querySelector('figcaption').replaceWith(figure.querySelector('figcaption'));
+    old.querySelector('.axis').replaceWith(figure.querySelector('.axis'));
+    was.setAttribute('aria-label', is.getAttribute('aria-label'));
+    was.replaceChildren(...is.childNodes);
+  });
+  while (box.children.length > fresh.length) box.lastChild.remove();
+}
+
+function fillUsage(view, usage, state) {
+  view.usage = usage;
+  const box = $('task-usage');
+  box.hidden = state === 'queued';
+  const note = usage === null ? 'Not recorded for this task.'
+    : !usage.times.length ? (state === 'running' ? 'Nothing measured yet.' : 'The task ran too briefly to be measured.')
+    : `All processes of the task together. rtq looks every ${usage.look_ms / 1000}s, so a shorter peak can be missed. `
+      + (usage.memory_with_shared ? 'Memory is what is in RAM; shared memory counts once for each process.'
+        : 'Memory is the RAM that each process has to itself, without shared memory.')
+      + (usage.gpus.length ? ' GPU is its busiest engine; VRAM is the GPU\'s own memory.' : '');
+  box.querySelector('p').textContent = note;
+  drawUsage(view);
+}
+
 // The tree of processes. A branch keeps being open or closed, as `update`
 // leaves the attributes of the nodes it keeps alone.
 function fillProcesses(view, tree) {
@@ -1209,9 +1353,12 @@ async function refreshTask() {
     const graphAnswer = await fetch('/api/graph/' + view.id, { cache: 'no-store' });
     if (graphAnswer.ok) graph = await graphAnswer.json();
     let processes;
+    let usage;
     if (t.started_ms !== null) {
       const answer = await fetch('/api/processes/' + view.id, { cache: 'no-store' });
       if (answer.ok) processes = await answer.json();
+      const used = await fetch('/api/usage/' + view.id, { cache: 'no-store' });
+      if (used.ok) usage = await used.json();
     }
     if (view !== openTask) return;
     if (envFile !== undefined) {
@@ -1223,6 +1370,7 @@ async function refreshTask() {
       view.refusalRead = true;
     }
     if (processes !== undefined) fillProcesses(view, processes);
+    if (usage !== undefined) fillUsage(view, usage, t.state);
     if (script !== undefined) {
       view.scripts = script;
       fillScript(view, script);
@@ -1273,6 +1421,8 @@ function show(id) {
     $(part).hidden = true;
     $(part).open = false;
   }
+  $('task-usage').hidden = true;
+  $('task-usage').querySelector('.graphs').replaceChildren();
   // Or a script of the last task could stay open in this one.
   $('task-script').querySelector('div').replaceChildren();
   for (const part of ['div', 'section']) $('task-graph').querySelector(part).replaceChildren();

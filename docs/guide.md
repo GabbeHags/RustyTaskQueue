@@ -648,8 +648,9 @@ Open it with `rtq web` or from the tray icon. It is normally at
   that added it, folder, branch,
   [environment variables](#environment-variables), times, output,
   [the script it runs](#the-script-of-a-task),
-  [how far its scripts have got](#how-far-the-scripts-have-got) and
-  [the processes it started](#the-processes-of-a-task).
+  [how far its scripts have got](#how-far-the-scripts-have-got),
+  [the processes it started](#the-processes-of-a-task) and
+  [what it used of the computer](#what-a-task-used).
 - **Settings** changes the settings.
 - **Restart** and **Stop** act on `rtq` itself, and ask first when tasks are
   running or waiting. After a restart the page reconnects by itself. After a
@@ -789,6 +790,37 @@ A command line can hold passwords or tokens. It is kept on disk and shown on the
 web page. `rtq` hides the values of the task's secret environment variables, if
 they are four characters or longer, and cannot recognise any other secret.
 
+### What a task used
+
+The view of a task has graphs of the CPU, memory, GPU and VRAM that its processes
+used together, each with its average and maximum. They grow while the task runs
+and are kept with it. Point at a graph to read one moment.
+
+| Graph | What it shows |
+| --- | --- |
+| CPU | Processors in use, out of those the computer has |
+| Memory | RAM that the processes have to themselves. Memory they share is left out |
+| GPU | How busy the busiest engine of the GPU was (3D, compute, video and so on), as Task Manager shows for a process |
+| VRAM | The GPU's own memory. RAM that the GPU shares is left out |
+
+A computer with several GPUs gets a GPU and a VRAM graph for each one the task
+used, numbered in the order it began to use them.
+
+- `rtq` looks once a second, first after half a second, so a shorter peak can be
+  missed and a task of less than a quarter of a second has no graphs. The average
+  and maximum are of these looks. A task with more than 600 has its older ones
+  merged in the graph; that changes neither number.
+- On Windows the CPU time includes that of processes that have ended. On Linux,
+  time is lost when a process ends and something outside the task collects it,
+  and what a task used after the last look is missing when it ends.
+- On Windows before 10 version 22H2, the memory is all that each process has in
+  RAM, so shared memory is counted once for each.
+- On Windows, GPU and VRAM come from the same counters as Task Manager's, for any
+  brand of GPU with a driver of WDDM 2.0 or later. On Linux, they are read for
+  drivers that report them in `/proc`, such as those of AMD and Intel GPUs.
+  **NVIDIA's own driver does not, so its GPUs are not measured on Linux.** What
+  cannot be measured says `Not available`.
+
 ### The variables a task touched
 
 A task often has more than a hundred variables, and few of them matter to it. The
@@ -856,6 +888,7 @@ Everything is in the folder `.rtq` in your home folder:
 | `tasks/<number>/refusal.json` | A copy of the [refusal file](#refusing-commands) it was checked against, if there was one |
 | `tasks/<number>/script.json` | A copy of [the script it ran](#the-script-of-a-task), if it named one, and of those it calls |
 | `tasks/<number>/processes.json` | [The processes it started](#the-processes-of-a-task) |
+| `tasks/<number>/usage.json` | [What it used of the computer](#what-a-task-used) |
 
 Nothing is deleted unless you set a [limit](#settings).
 
