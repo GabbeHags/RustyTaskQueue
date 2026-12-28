@@ -366,3 +366,114 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+    use proptest::sample::select;
+
+    use super::*;
+
+    /// The wrappers, their options, and what comes near them.
+    const WORDS: &[&str] = &[
+        "start",
+        "@start",
+        "/d",
+        "/b",
+        "\"\"",
+        "",
+        "Start-Process",
+        "saps",
+        "-FilePath",
+        "-Path",
+        "-ArgumentList",
+        "-Args",
+        "-WorkingDirectory",
+        "-Verb",
+        "-Wait",
+        "-",
+        ",",
+        "@",
+        "$list",
+        "Invoke-Command",
+        "icm",
+        "nohup",
+        "/usr/bin/time",
+        "command",
+        "-v",
+        "env",
+        "X=1",
+        "-C",
+        "timeout",
+        "-k",
+        "sudo",
+        "-i",
+        "-u",
+        "nice",
+        "-n",
+        "xargs",
+        "cmd",
+        "powershell",
+        "python3.exe",
+        "a.cmd",
+        "-File,a.ps1",
+        "\"-c a b\"",
+        "a b",
+    ];
+
+    /// The words that a condition is told apart by.
+    const CONDITION: &[&str] = &[
+        "if",
+        "/i",
+        "not",
+        "errorlevel",
+        "exist",
+        "defined",
+        "cmdextversion",
+        "==",
+        "a==",
+        "==b",
+        "a==b",
+        "equ",
+        "geq",
+        "a",
+        "\"\"==\"\"",
+        "",
+    ];
+
+    const PIECES: &[&str] = &[
+        "a", "start", "-", "/", "\\", "=", "==", ",", " ", "\"", "'", "@", "$", ";", "&", "|", "{",
+        "}",
+    ];
+
+    /// Words of a command, mostly ones that mean something in `known`.
+    fn words(known: &'static [&'static str]) -> impl Strategy<Value = Vec<String>> {
+        let word = prop_oneof![
+            4 => select(known).prop_map(str::to_string),
+            1 => crate::testing::text(PIECES),
+        ];
+        proptest::collection::vec(word, 0..12)
+    }
+
+    proptest! {
+        #[test]
+        fn any_words_are_peeled_in_every_dialect(words in words(WORDS)) {
+            for dialect in [Dialect::Direct, Dialect::Cmd, Dialect::PowerShell, Dialect::Sh] {
+                inner(&words, dialect);
+            }
+        }
+
+        /// A condition that took no word, or more than there are, would stop or
+        /// break whoever skips past it.
+        #[test]
+        fn any_condition_ends_within_its_words(
+            start in select(&["if", "IF", "@if"][..]),
+            rest in words(CONDITION),
+        ) {
+            let mut words = vec![start.to_string()];
+            words.extend(rest);
+            let taken = condition(&words);
+            prop_assert!((1..=words.len()).contains(&taken), "{taken} of {words:?}");
+        }
+    }
+}
