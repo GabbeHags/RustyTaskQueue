@@ -43,6 +43,9 @@ pub struct Node {
     /// Parts of it were unknown, so it was expected to take longer than that.
     #[serde(default)]
     pub expected_at_least: bool,
+    /// No text names it: only the processes show that it ran.
+    #[serde(default)]
+    pub seen_only: bool,
 }
 
 /// The first node is the script of the task.
@@ -76,6 +79,8 @@ pub(crate) struct File {
     pub commands: HashMap<Vec<String>, u32>,
     /// Some caller starts it as a process of its own.
     spawned: bool,
+    /// Only the processes show it.
+    seen_only: bool,
 }
 
 /// When something of a script ran; no end while it still does.
@@ -294,6 +299,19 @@ fn commands(script: &Script, ctx: &Ctx) -> (HashMap<Vec<String>, u32>, HashSet<S
     (commands, spawned, readable)
 }
 
+fn node(path: &str) -> Node {
+    Node {
+        path: path.to_string(),
+        state: Progress::Unknown,
+        runs: 0,
+        ran_ms: None,
+        guessed: false,
+        expected_ms: None,
+        expected_at_least: false,
+        seen_only: false,
+    }
+}
+
 /// Every script once, with a link for each call.
 fn collect(
     script: &Script,
@@ -310,15 +328,7 @@ fn collect(
             text: script.text.clone(),
             ..File::default()
         });
-        nodes.push(Node {
-            path: script.path.clone(),
-            state: Progress::Unknown,
-            runs: 0,
-            ran_ms: None,
-            guessed: false,
-            expected_ms: None,
-            expected_at_least: false,
-        });
+        nodes.push(node(&script.path));
         files.len() - 1
     });
     let (commands, spawned, readable) = commands(script, ctx);
@@ -415,20 +425,51 @@ fn runs_script(words: &[String], ctx: &Ctx, files: &[File]) -> Option<usize> {
     only(&|file| file.ends_with(&end))
 }
 
-/// Puts each process with the script it shows to run.
-/// Also gives the processes that may be a program that a script runs.
+/// The script that a process was started to run and no text names, such as a
+/// batch file that another script writes while the task runs.
+fn unnamed(command: &str, words: &[String], ctx: &Ctx, files: &[File]) -> Option<String> {
+    let path = match programs::batch_file(command) {
+        Some(batch) => ctx.file(&batch[0]),
+        None => script::in_words(words, Dialect::Direct, ctx)?.file.ok()?,
+    };
+    // A program such as `npm` is a batch file too, and no script of the task.
+    let name = program(&path.with_extension("").display().to_string());
+    let named = files
+        .iter()
+        .any(|f| f.commands.keys().any(|c| c[0] == name));
+    (!named && !ctx.on_path(&path)).then(|| path.display().to_string())
+}
+
+/// What the processes of a task show.
+struct Observed<'a> {
+    /// For each script.
+    seen: Vec<Seen>,
+    /// The processes that may be a program that a line of a script runs.
+    ran: Vec<Ran<'a>>,
+    /// The programs run by scripts whose text is not there, each with the
+    /// script.
+    untold: Vec<(usize, Ran<'a>)>,
+}
+
+/// Puts each process with the script it shows to run. A script that only the
+/// processes show is added to `files`, and who runs it to `edges`. With `chain`
+/// the first of the files is a line of commands, and no caller of its own.
 fn observe<'a>(
     tree: &'a Tree,
     task: &Task,
     ctx: &Ctx,
-    files: &[File],
-) -> (Vec<Seen>, Vec<Ran<'a>>) {
+    files: &mut Vec<File>,
+    edges: &mut Vec<(usize, usize)>,
+    chain: bool,
+) -> Observed<'a> {
     let mut seen: Vec<Seen> = files.iter().map(|_| Seen::default()).collect();
     // For each process: whether it is a shell that runs the scripts, and the
     // script that it or a process above it was started to run.
     let mut shells = Vec::new();
     let mut inside: Vec<Option<usize>> = Vec::new();
     let mut ran = Vec::new();
+    let mut untold = Vec::new();
+    let parents: HashSet<usize> = tree.processes.iter().filter_map(|p| p.parent).collect();
     // For each process: whether it or one above it runs a script that is not
     // among these, whose programs are then no line of these.
     let mut foreign: Vec<bool> = Vec::new();
@@ -441,11 +482,54 @@ fn observe<'a>(
         let span = (process.started_ms, process.ended_ms.or(task.finished_ms));
         let words = arguments(&process.command);
         // The first process is the task itself.
-        let script = process.parent.and_then(|_| runs_script(&words, ctx, files));
+        let mut script = process.parent.and_then(|_| runs_script(&words, ctx, files));
         // The task's own process is one too, when it is no shell: `sh` may
         // become the last program of its script.
         let by_shell = process.parent.map_or(!shell, |at| shells[at]);
         let outside = process.parent.is_some_and(|at| foreign[at]);
+        let mut added = false;
+        if script.is_none()
+            && by_shell
+            && !outside
+            && process.parent.is_some()
+            && let Some(caller) = above.or((!chain && !files.is_empty()).then_some(0))
+            && let Some(path) = unnamed(process.command.as_str(), &words, ctx, files)
+        {
+            let name = key(&path);
+            let place = files.iter().position(|f| f.key == name).unwrap_or_else(|| {
+                files.push(File {
+                    key: name,
+                    path,
+                    seen_only: true,
+                    ..File::default()
+                });
+                seen.push(Seen::default());
+                files.len() - 1
+            });
+            if place != caller && !edges.contains(&(caller, place)) {
+                edges.push((caller, place));
+            }
+            script = Some(place);
+            added = true;
+        }
+        // A program of a script that has no text to find its line in.
+        let unread = process
+            .parent
+            .filter(|&at| shells[at])
+            .and(above)
+            .filter(|&at| files[at].text.is_none() && (!chain || at > 0));
+        if script.is_none()
+            && !(shell && parents.contains(&shells.len()))
+            && let Some(at) = unread
+        {
+            let program = Ran {
+                name: &process.name,
+                command: &process.command,
+                span,
+                under: above,
+            };
+            untold.push((at, program));
+        }
         foreign.push(
             outside
                 || (shell
@@ -454,7 +538,9 @@ fn observe<'a>(
                     && (script::in_words(&words, Dialect::Direct, ctx).is_some()
                         || programs::batch_file(&process.command).is_some())),
         );
-        if by_shell && !outside && script.is_none() {
+        // The line that runs a script which only the processes show is a line
+        // like any other.
+        if by_shell && !outside && (script.is_none() || added) && unread.is_none() {
             ran.push(Ran {
                 name: &process.name,
                 command: &process.command,
@@ -486,7 +572,7 @@ fn observe<'a>(
         shells.push(shell);
         inside.push(script.or(above));
     }
-    (seen, ran)
+    Observed { seen, ran, untold }
 }
 
 /// The time covered by some spans, with what they share counted once.
@@ -525,10 +611,24 @@ pub(crate) fn build_chain(
     let ctx = script::context(&task.spec);
     let (mut files, mut nodes, mut edges) = (Vec::new(), Vec::new(), Vec::new());
     collect(script, &ctx, &mut files, &mut nodes, &mut edges);
-    let (mut seen, mut ran) = match tree {
-        Some(tree) => observe(tree, task, &ctx, &files),
-        None => (files.iter().map(|_| Seen::default()).collect(), Vec::new()),
+    let Observed {
+        mut seen,
+        mut ran,
+        untold,
+    } = match tree {
+        Some(tree) => observe(tree, task, &ctx, &mut files, &mut edges, !steps.is_empty()),
+        None => Observed {
+            seen: files.iter().map(|_| Seen::default()).collect(),
+            ran: Vec::new(),
+            untold: Vec::new(),
+        },
     };
+    for file in &files[nodes.len()..] {
+        nodes.push(Node {
+            seen_only: file.seen_only,
+            ..node(&file.path)
+        });
+    }
 
     let count = nodes.len();
     let callers: Vec<Vec<usize>> = (0..count)
@@ -696,6 +796,7 @@ pub(crate) fn build_chain(
         task.state == State::Succeeded,
     );
     commands.extend(programs::boxes(&sources, &ctx, &ran, &progressed));
+    commands.extend(programs::seen_boxes(&untold, &progressed));
     for node in &mut nodes {
         let found = task.script_estimates.iter().find(|e| e.path == node.path);
         if let Some(estimate) = found.filter(|e| e.complete || e.ms > 0) {
@@ -793,7 +894,8 @@ mod tests {
             .nodes
             .iter()
             .map(|n| {
-                let name = file_name(&n.path);
+                let path = n.path.replace('\\', "/");
+                let name = file_name(&path);
                 let ran = n.ran_ms.map_or(String::new(), |ms| format!(" {ms}"));
                 format!("{name} {:?} {}{ran}", n.state, n.runs)
             })
@@ -918,6 +1020,84 @@ mod tests {
         let graph = build(&script, Some(&tree), &task, 500);
         assert_eq!(graph.nodes[1].state, Progress::Done);
         assert!(!graph.nodes[1].guessed);
+    }
+
+    /// The script of issue 199: it writes a batch file and runs it.
+    const RELTEST: &str = concat!(
+        "$plan = Join-Path $PWD 'build\\reltest-plan.cmd'\n",
+        "@\"\ncmake -S . -B build\n\"@ | Set-Content -LiteralPath $plan\n",
+        "$p = Start-Process cmd.exe -ArgumentList '/d', '/c', \"`\"$plan`\"\" -NoNewWindow -PassThru\n",
+        "& taskkill.exe /T /F /PID $p.Id | Out-Null",
+    );
+
+    /// Each box of a program as its script, what it says, and its state.
+    fn boxes(graph: &Graph) -> Vec<String> {
+        graph
+            .programs
+            .iter()
+            .map(|p| {
+                let path = graph.nodes[p.script].path.replace('\\', "/");
+                let script = file_name(&path);
+                let only = if p.seen_only { " seen" } else { "" };
+                format!("{script}: {} {:?}{only}", p.written, p.state)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shows_what_a_written_batch_file_runs_from_the_processes() {
+        let text = script("w/reltest.ps1", RELTEST, Vec::new());
+        let tree = tree(&[
+            (None, "cmd /c job.cmd", 0, None),
+            (Some(0), "powershell -File reltest.ps1", 1, None),
+            (Some(1), "cmd /d /c \"build/reltest-plan.cmd\"", 2, None),
+            (Some(2), "conhost.exe 0x4", 2, None),
+            (Some(2), "\"C:\\x\\cmake.exe\" -S . -B build", 3, Some(17)),
+            (Some(2), "powershell -File build-tests.ps1", 17, None),
+            (Some(5), "ctest -N", 18, Some(19)),
+            (Some(5), "cmd /d /c build/rtq-plan.cmd", 20, None),
+            (Some(7), "cmake --build build", 21, None),
+        ]);
+        let root = script("w/job.cmd", "powershell -File reltest.ps1", vec![text]);
+        let graph = build(&root, Some(&tree), &task(State::Running), 30);
+        assert_eq!(
+            shown(&graph),
+            [
+                "job.cmd Running 1 30",
+                "reltest.ps1 Running 1 29",
+                "reltest-plan.cmd Running 1 28",
+                "build-tests.ps1 Running 1 13",
+                "rtq-plan.cmd Running 1 10",
+            ]
+        );
+        assert_eq!(graph.edges, [(0, 1), (1, 2), (2, 3), (3, 4)]);
+        let only: Vec<bool> = graph.nodes.iter().map(|n| n.seen_only).collect();
+        assert_eq!(only, [false, false, true, true, true]);
+        assert_eq!(
+            boxes(&graph),
+            [
+                // The line of the script, with no quotes left over.
+                "reltest.ps1: cmd.exe /d /c $plan Running",
+                "reltest.ps1: taskkill.exe /T /F /PID $p.Id NotStarted",
+                "reltest-plan.cmd: cmake -S . -B build Done seen",
+                "build-tests.ps1: ctest -N Done seen",
+                "rtq-plan.cmd: cmake --build build Running seen",
+            ]
+        );
+    }
+
+    /// `npm` is a batch file, and a line that runs it is a program's.
+    #[test]
+    fn a_program_that_is_a_batch_file_is_no_script() {
+        let root = script("w/job.ps1", "npm install", Vec::new());
+        let tree = tree(&[
+            (None, "powershell -File job.ps1", 0, Some(100)),
+            (Some(0), "cmd /c C:/node/npm.cmd install", 1, Some(9)),
+            (Some(1), "node npm-cli.js install", 2, Some(8)),
+        ]);
+        let graph = build(&root, Some(&tree), &task(State::Succeeded), 500);
+        assert_eq!(graph.nodes.len(), 1);
+        assert_eq!(boxes(&graph), ["job.ps1: npm install Done"]);
     }
 
     #[test]
@@ -1646,6 +1826,84 @@ mod properties {
         ) {
             let line: Vec<String> = given.iter().map(|argument| quoted(argument)).collect();
             prop_assert_eq!(arguments(&line.join(&gap)), given);
+        }
+    }
+}
+
+/// Scripts that no text names, from the processes on to the boxes.
+#[cfg(test)]
+mod seen_only_properties {
+    use proptest::prelude::*;
+
+    use super::build;
+    use super::tests::task;
+    use crate::model::State;
+    use crate::processes::{Entry, Tree};
+    use crate::script::Script;
+
+    proptest! {
+        /// Batch files that write and start one another, none named by a text:
+        /// each gets a box under the one that started it, with every program it
+        /// was seen to run, however often.
+        #[test]
+        fn every_written_batch_file_and_its_programs_are_shown(
+            levels in proptest::collection::vec(
+                proptest::collection::vec(0..30usize, 0..8),
+                1..5,
+            ),
+        ) {
+            let entry = |parent, command: String| Entry {
+                pid: 1,
+                parent,
+                name: command.split(' ').next().unwrap_or_default().into(),
+                command,
+                started_ms: 1,
+                ended_ms: Some(2),
+                left_running: false,
+            };
+            let mut processes = vec![entry(None, "cmd /c job.cmd".into())];
+            let mut above = 0;
+            for (level, programs) in levels.iter().enumerate() {
+                processes.push(entry(Some(above), format!("cmd /d /c plan{level}.cmd")));
+                above = processes.len() - 1;
+                for program in programs {
+                    processes.push(entry(Some(above), format!("zq{program}x -v")));
+                }
+            }
+            let root = Script {
+                path: "w/job.cmd".into(),
+                text: Some("cmd /c %PLAN%".into()),
+                note: None,
+                as_now: false,
+                calls: Vec::new(),
+                line: None,
+                own_process: false,
+            };
+            let tree = Tree {
+                processes,
+                ..Tree::default()
+            };
+            let graph = build(&root, Some(&tree), &task(State::Succeeded), 500);
+
+            prop_assert_eq!(graph.nodes.len(), levels.len() + 1);
+            let chain: Vec<(usize, usize)> = (0..levels.len()).map(|at| (at, at + 1)).collect();
+            prop_assert_eq!(&graph.edges, &chain);
+            for (level, programs) in levels.iter().enumerate() {
+                let mut distinct = programs.clone();
+                distinct.sort_unstable();
+                distinct.dedup();
+                let here: Vec<_> = graph
+                    .programs
+                    .iter()
+                    .filter(|p| p.script == level + 1)
+                    .collect();
+                // The last box stands for those that do not fit.
+                let boxes: u32 = here.iter().map(|p| p.more.max(1)).sum();
+                prop_assert_eq!(boxes as usize, distinct.len());
+                let runs: u32 = here.iter().map(|p| p.runs).sum();
+                prop_assert_eq!(runs as usize, programs.len());
+                prop_assert!(here.iter().all(|p| p.seen_only));
+            }
         }
     }
 }

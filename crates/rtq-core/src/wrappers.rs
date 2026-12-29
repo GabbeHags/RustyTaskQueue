@@ -150,7 +150,7 @@ fn start_process(inner: &mut Inner) {
         .iter()
         .flat_map(|a| a.split(','))
         .filter(|a| !a.is_empty())
-        .map(str::to_string)
+        .map(|a| unquoted(a).to_string())
         .collect();
     // One word with spaces is the whole command line.
     if let [line] = &arguments[..]
@@ -165,6 +165,16 @@ fn start_process(inner: &mut Inner) {
         inner.words.push(program);
         inner.more = true;
     }
+}
+
+/// Without the quotes that a script puts around a path for the program that is
+/// started. With a space in it they stay, as they keep it one argument.
+fn unquoted(argument: &str) -> &str {
+    argument
+        .strip_prefix('"')
+        .and_then(|a| a.strip_suffix('"'))
+        .filter(|a| !a.contains(char::is_whitespace))
+        .unwrap_or(argument)
 }
 
 /// Adds the values of a list, which commas hold together, from `word` on.

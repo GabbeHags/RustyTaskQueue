@@ -189,6 +189,21 @@ pub(crate) struct Target {
     pub(crate) moved: bool,
 }
 
+impl Ctx {
+    /// Whether a file is in a folder that programs are looked for in.
+    pub(crate) fn on_path(&self, file: &Path) -> bool {
+        let folder = file.parent();
+        self.path
+            .as_ref()
+            .is_some_and(|path| std::env::split_paths(path).any(|p| Some(p.as_path()) == folder))
+    }
+
+    /// A word that names a file, as a path from the task's folder.
+    pub(crate) fn file(&self, word: &str) -> PathBuf {
+        self.cwd.join(word).components().collect()
+    }
+}
+
 pub(crate) fn context(spec: &Spec) -> Ctx {
     Ctx {
         cwd: PathBuf::from(&spec.cwd),
@@ -217,6 +232,10 @@ pub(crate) fn split(line: &str, dialect: Dialect) -> Vec<Vec<String>> {
     // Ends with the characters, however each one is read.
     while let Some(c) = chars.next() {
         match (c, quote) {
+            // The escape of PowerShell, such as a quote within quotes.
+            ('`', q) if dialect == Dialect::PowerShell && q != Some('\'') => {
+                read.word.extend(chars.next());
+            }
             (c, Some(q)) if c == q => {
                 quote = None;
                 // `""` on its own is a word too, as in `if "%X%"==""`.
@@ -706,6 +725,15 @@ fn after_sh(args: &[String], ctx: &Ctx) -> Option<Target> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backtick_of_powershell_escapes_a_quote() {
+        let words = |line| split(line, Dialect::PowerShell).concat();
+        assert_eq!(words(r#"a "`"$x`"" b"#), ["a", "\"$x\"", "b"]);
+        assert_eq!(words(r#"a `" b"#), ["a", "\"", "b"]);
+        // Within single quotes it is a letter like any other.
+        assert_eq!(words("a '`' b"), ["a", "`", "b"]);
+    }
 
     fn spec(command: &[&str], shell: bool) -> Spec {
         Spec {

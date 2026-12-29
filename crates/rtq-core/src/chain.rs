@@ -401,6 +401,7 @@ pub(crate) fn boxes(
     for (i, (step, here)) in steps.iter().zip(found).enumerate() {
         let (node, shows) = calls[i];
         let mut program = Program {
+            seen_only: false,
             script: 0,
             line: i + 1,
             written: step.written.clone(),
