@@ -152,6 +152,7 @@
 </details>
 <details id="task-graph" hidden>
   <summary></summary>
+  <p class="meta" id="task-graph-note" hidden></p>
   <p class="meta">Worked out from the programs seen to run, so it is a guess, and a time marked ~ is rough. Select a script to read it, or a program to see what ran.</p>
   <label><input type="checkbox" id="task-graph-programs" checked> Show programs</label>
   <div></div>
@@ -1003,12 +1004,17 @@ function howFar(n) {
 function fillGraph(view, graph) {
   const box = $('task-graph');
   const programs = graph?.programs ?? [];
-  // A script that calls none and runs nothing has nothing to draw.
-  box.hidden = graph === null || graph.nodes.length + programs.length < 2;
+  const chain = graph?.chain ?? false;
+  // A script that calls none and runs nothing has nothing to draw, but why a
+  // line of commands has no boxes is still said.
+  const drawn = graph !== null && graph.nodes.length + programs.length >= 2;
+  box.hidden = !drawn && !graph?.note;
   const hidden = localStorage.getItem(PROGRAMS_HIDDEN) === 'yes';
   const toggle = $('task-graph-programs');
   toggle.checked = !hidden;
-  toggle.parentElement.hidden = programs.length === 0;
+  // The commands of a chain stay: they are the graph.
+  const command = p => chain && p.script === 0;
+  toggle.parentElement.hidden = programs.every(command);
   toggle.onchange = () => {
     localStorage.setItem(PROGRAMS_HIDDEN, toggle.checked ? 'no' : 'yes');
     view.graph = undefined;
@@ -1019,13 +1025,24 @@ function fillGraph(view, graph) {
   view.graph = text;
   view.programs = programs;
   const { nodes, edges } = graph;
-  const all = [...nodes, ...programs.filter(p => !p.more)];
+  const note = $('task-graph-note');
+  note.textContent = graph.note ?? '';
+  note.hidden = !graph.note;
+  for (const other of box.querySelectorAll('p.meta:not(#task-graph-note)')) other.hidden = !drawn;
+  if (!drawn) {
+    box.querySelector('summary').textContent = 'No command graph';
+    box.querySelector('div').replaceChildren();
+    showSelected(view);
+    return;
+  }
+  // For a chain the commands are counted, and not what is below them.
+  const all = chain ? programs.filter(command) : [...nodes, ...programs.filter(p => !p.more)];
   const count = state => all.filter(n => n.state === state).length;
-  box.querySelector('summary').textContent = 'Script graph (' + count('done') + ' of ' + all.length + ' done' +
+  box.querySelector('summary').textContent = (chain ? 'Command graph (' : 'Script graph (') + count('done') + ' of ' + all.length + ' done' +
     (count('running') ? ', ' + count('running') + ' running' : '') + ')';
   const WIDTH = 210, HEIGHT = 44, ACROSS = 250, DOWN = 56, INDENT = 18;
   // Each script has its programs below it, in the order of its lines.
-  const shown = nodes.map((_, i) => hidden ? [] : programs.filter(p => p.script === i));
+  const shown = nodes.map((_, i) => programs.filter(p => p.script === i && (!hidden || command(p))));
   const bottoms = [];
   const places = columns(nodes.length, edges).map((column, i) => {
     const y = bottoms[column] ?? 2;
@@ -1034,8 +1051,13 @@ function fillGraph(view, graph) {
   });
   const size = { width: (bottoms.length - 1) * ACROSS + WIDTH + 4, height: Math.max(...bottoms) - (DOWN - HEIGHT) + 2 };
   const picture = svg('svg', size);
+  // A script that a command of a chain calls hangs from that command's box.
+  const called = new Map();
+  shown[0].forEach((p, row) => {
+    if (p.calls != null && !called.has(p.calls)) called.set(p.calls, [places[0][0] + WIDTH, places[0][1] + (row + 1) * DOWN + HEIGHT / 2]);
+  });
   for (const [a, b] of edges) {
-    const [x1, y1] = [places[a][0] + WIDTH, places[a][1] + HEIGHT / 2];
+    const [x1, y1] = a === 0 && called.get(b) || [places[a][0] + WIDTH, places[a][1] + HEIGHT / 2];
     const [x2, y2] = [places[b][0], places[b][1] + HEIGHT / 2];
     picture.append(svg('path', { class: 'edge', d: `M${x1} ${y1} C${x1 + 40} ${y1} ${x2 - 40} ${y2} ${x2} ${y2}` }));
     picture.append(svg('path', { class: 'edge', d: `M${x2 - 6} ${y2 - 4} L${x2} ${y2} L${x2 - 6} ${y2 + 4}` }));
@@ -1071,7 +1093,7 @@ function fillGraph(view, graph) {
   };
   nodes.forEach((n, i) => {
     const [x, y] = places[i];
-    draw(n.path, n.state, x, y, WIDTH, fileName(n.path), howFar(n), n.path + ': ' + howFar(n), '');
+    draw(n.path, n.state, x, y, WIDTH, chain && i === 0 ? 'Command line' : fileName(n.path), howFar(n), (chain && i === 0 ? 'Command line' : n.path) + ': ' + howFar(n), '');
     shown[i].forEach((p, row) => {
       const top = y + (row + 1) * DOWN;
       picture.append(svg('path', { class: 'edge', d: `M${x + 8} ${top - DOWN + HEIGHT} V${top + HEIGHT / 2} H${x + INDENT}` }));

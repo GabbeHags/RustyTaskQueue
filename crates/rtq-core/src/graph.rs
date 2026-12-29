@@ -9,6 +9,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::calls;
+use crate::chain;
 use crate::model::{State, Task};
 use crate::platform;
 use crate::processes::Tree;
@@ -45,7 +46,7 @@ pub struct Node {
 }
 
 /// The first node is the script of the task.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Graph {
     pub nodes: Vec<Node>,
     /// Caller and called, as places in `nodes`.
@@ -54,6 +55,13 @@ pub struct Graph {
     /// lines.
     #[serde(default)]
     pub programs: Vec<Program>,
+    /// The first node is not a script but a line of commands joined with `&&`.
+    /// Its boxes in `programs` are those commands, in order.
+    #[serde(default)]
+    pub chain: bool,
+    /// Why a line of several commands has no box for each of them.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 /// What is known of one script before looking at any process.
@@ -95,7 +103,7 @@ impl Seen {
 }
 
 /// The same path written another way.
-fn key(path: &str) -> String {
+pub(crate) fn key(path: &str) -> String {
     platform::path_key(path.replace('\\', "/"))
 }
 
@@ -502,10 +510,22 @@ fn from_first_to_last(spans: &[Span], now: u64) -> u64 {
 
 /// The graph of a task's script, from the processes seen so far.
 pub(crate) fn build(script: &Script, tree: Option<&Tree>, task: &Task, now: u64) -> Graph {
+    build_chain(script, &[], tree, task, now)
+}
+
+/// `build`, where `script` stands for a line of commands, one to each of its
+/// lines, and `steps` are those commands. With no steps it is a script.
+pub(crate) fn build_chain(
+    script: &Script,
+    steps: &[chain::Step],
+    tree: Option<&Tree>,
+    task: &Task,
+    now: u64,
+) -> Graph {
     let ctx = script::context(&task.spec);
     let (mut files, mut nodes, mut edges) = (Vec::new(), Vec::new(), Vec::new());
     collect(script, &ctx, &mut files, &mut nodes, &mut edges);
-    let (mut seen, ran) = match tree {
+    let (mut seen, mut ran) = match tree {
         Some(tree) => observe(tree, task, &ctx, &files),
         None => (files.iter().map(|_| Seen::default()).collect(), Vec::new()),
     };
@@ -651,7 +671,11 @@ pub(crate) fn build(script: &Script, tree: Option<&Tree>, task: &Task, now: u64)
         .zip(&nodes)
         .map(|(file, node)| Source {
             path: &file.path,
-            text: file.text.as_deref(),
+            // The commands of a chain get their boxes apart from these.
+            text: file
+                .text
+                .as_deref()
+                .filter(|_| steps.is_empty() || Some(&file.key) != files.first().map(|f| &f.key)),
             state: node.state,
         })
         .collect();
@@ -662,7 +686,16 @@ pub(crate) fn build(script: &Script, tree: Option<&Tree>, task: &Task, now: u64)
         gaps,
         now,
     };
-    let programs = programs::boxes(&sources, &ctx, &ran, &progressed);
+    let mut commands = chain::boxes(
+        steps,
+        &mut nodes,
+        &sources,
+        &ctx,
+        &mut ran,
+        &progressed,
+        task.state == State::Succeeded,
+    );
+    commands.extend(programs::boxes(&sources, &ctx, &ran, &progressed));
     for node in &mut nodes {
         let found = task.script_estimates.iter().find(|e| e.path == node.path);
         if let Some(estimate) = found.filter(|e| e.complete || e.ms > 0) {
@@ -673,7 +706,9 @@ pub(crate) fn build(script: &Script, tree: Option<&Tree>, task: &Task, now: u64)
     Graph {
         nodes,
         edges,
-        programs,
+        programs: commands,
+        chain: !steps.is_empty(),
+        note: None,
     }
 }
 

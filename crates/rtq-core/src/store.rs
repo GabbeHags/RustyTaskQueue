@@ -402,6 +402,20 @@ impl Store {
         serde_json::from_slice(&bytes).ok()
     }
 
+    fn chain_path(&self, id: u64) -> PathBuf {
+        self.task_dir(id).join("chain.json")
+    }
+
+    /// Keeps the scripts that the commands of a chain call, as they were.
+    pub fn save_chain(&self, id: u64, script: &Script) -> Result<()> {
+        write_replace(&self.chain_path(id), &serde_json::to_vec(script)?)
+    }
+
+    pub fn load_chain(&self, id: u64) -> Option<Script> {
+        let bytes = fs::read(self.chain_path(id)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
     fn env_file_path(&self, id: u64) -> PathBuf {
         self.task_dir(id).join("env_file.json")
     }

@@ -42,11 +42,15 @@ pub struct Program {
     /// one of its own.
     #[serde(default)]
     pub more: u32,
+    /// For a command of a chain that calls a script, that script's place in the
+    /// nodes of the graph.
+    #[serde(default)]
+    pub calls: Option<usize>,
 }
 
 /// One argument as a script has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Word {
+pub(crate) enum Word {
     Is(String),
     /// Holds a variable among other text, so it is some one argument.
     One,
@@ -56,14 +60,14 @@ enum Word {
 
 /// One line of a script that runs a program.
 #[derive(Clone, Debug)]
-struct Line {
+pub(crate) struct Line {
     number: usize,
     written: String,
     /// `None` when a variable says which program it is.
-    name: Option<String>,
-    args: Vec<Word>,
+    pub(crate) name: Option<String>,
+    pub(crate) args: Vec<Word>,
     /// Where its processes are not seen.
-    elsewhere: bool,
+    pub(crate) elsewhere: bool,
 }
 
 /// What of one process matters here.
@@ -590,7 +594,7 @@ fn written(words: &[String], folder: &str) -> String {
 }
 
 /// The lines of one script that run a program.
-fn read(source: &Source, ctx: &Ctx, functions: &HashSet<String>) -> Vec<Line> {
+pub(crate) fn read(source: &Source, ctx: &Ctx, functions: &HashSet<String>) -> Vec<Line> {
     let mut found = Vec::new();
     let path = Path::new(source.path);
     let Some(text) = source.text else {
@@ -687,7 +691,7 @@ fn read(source: &Source, ctx: &Ctx, functions: &HashSet<String>) -> Vec<Line> {
 }
 
 /// Whether some arguments can be what a line says.
-fn matches(pattern: &[Word], args: &[String]) -> bool {
+pub(crate) fn matches(pattern: &[Word], args: &[String]) -> bool {
     let same = |a: &str, b: &str| a == b || a.replace('\\', "/") == b.replace('\\', "/");
     // For each number of arguments: whether the words so far can be those.
     let mut can = vec![false; args.len() + 1];
@@ -735,7 +739,7 @@ pub(crate) fn batch_file(line: &str) -> Option<Vec<String>> {
 
 /// A command line as the program's name and arguments. A program that is a batch
 /// file, such as `npm`, is run by a `cmd` of its own, and counts as itself.
-fn command(line: &str) -> Vec<String> {
+pub(crate) fn command(line: &str) -> Vec<String> {
     let batch = batch_file(line);
     let is_batch = batch.is_some();
     let mut words = batch.unwrap_or_else(|| graph::arguments(line));
@@ -896,6 +900,7 @@ pub(crate) fn boxes(
                 ran_ms,
                 guessed: here.guessed,
                 more: 0,
+                calls: None,
             };
             (program, here.spans)
         })
@@ -952,6 +957,7 @@ fn fold(programs: Vec<(Program, Vec<Span>)>, now: u64) -> Vec<Program> {
             ran_ms: (!spans.is_empty()).then(|| graph::covered(spans, now)),
             guessed: folded.iter().any(|p| p.0.guessed),
             more: folded.len() as u32,
+            calls: None,
         });
     }
     shown

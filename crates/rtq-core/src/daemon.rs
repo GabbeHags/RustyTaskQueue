@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
+use crate::chain;
 use crate::client;
 use crate::compare::{self, Comparison};
 use crate::deny::Refusal;
@@ -659,9 +660,25 @@ impl Daemon {
     /// The scripts of a task as a graph, with how far it has got.
     pub fn graph(&self, id: u64) -> Option<Graph> {
         let task = self.core().tasks.get(&id)?.clone();
-        let script = self.script(id)?;
         let processes = self.processes(id);
-        Some(graph::build(&script, processes.as_ref(), &task, now_ms()))
+        let note = match chain::of_task(&task.spec) {
+            Some((chain::Parsed::Steps(steps), dialect)) => {
+                let kept = self.store.load_chain(id);
+                let live = matches!(task.state, State::Queued | State::Running);
+                let (script, steps) = chain::read(&task.spec, &steps, dialect, kept, live);
+                let tree = processes.as_ref();
+                return Some(graph::build_chain(&script, &steps, tree, &task, now_ms()));
+            }
+            Some((chain::Parsed::Unsupported(why), _)) => Some(why.to_string()),
+            None => None,
+        };
+        let mut graph = match self.script(id) {
+            Some(script) => graph::build(&script, processes.as_ref(), &task, now_ms()),
+            None if note.is_some() => Graph::default(),
+            None => return None,
+        };
+        graph.note = note;
+        Some(graph)
     }
 
     /// Ends the record of a task's processes and writes it to disk.
@@ -676,6 +693,12 @@ impl Daemon {
     /// Copies the task's script and those it calls, before they can change or
     /// disappear.
     fn keep_script(&self, id: u64, spec: &Spec) {
+        if let Some((chain::Parsed::Steps(steps), dialect)) = chain::of_task(spec) {
+            let (script, _) = chain::read(spec, &steps, dialect, None, true);
+            if let Err(e) = self.store.save_chain(id, &script) {
+                self.warn(&format!("cannot keep the scripts of task {id}: {e:#}"));
+            }
+        }
         let Some(copy) = script::read(spec, false) else {
             return;
         };

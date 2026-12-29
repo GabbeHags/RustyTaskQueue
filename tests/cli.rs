@@ -1237,6 +1237,60 @@ fn the_graph_of_a_task_shows_which_scripts_ran() {
     }
 }
 
+/// A real shell runs the chain, as the graph goes by what it starts.
+#[test]
+fn a_chain_of_commands_has_a_box_for_each() {
+    let rtq = Rtq::new("chain");
+    let (line, script, text) = if cfg!(windows) {
+        (
+            "ping -n 2 127.0.0.1 >nul && echo x && call .\\sub.cmd && cmd /d /c exit 3 \
+             && ping -n 4 127.0.0.1 >nul",
+            "sub.cmd",
+            "@ping -n 3 127.0.0.1 >nul\n",
+        )
+    } else {
+        (
+            "sleep 1 && echo x && sh ./sub.sh && sh -c 'exit 3' && sleep 4",
+            "sub.sh",
+            "sleep 2\n:\n",
+        )
+    };
+    std::fs::write(rtq.home.join(script), text).unwrap();
+    let id = rtq.ok(&["submit", "--shell", line]);
+    rtq.run(&["wait", &id]);
+    let url = rtq.ok(&["web", "--print"]);
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let mut stream = TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "GET /api/graph/{id} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let graph: serde_json::Value =
+        serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(graph["chain"], true, "{graph}");
+    let boxes: Vec<_> = graph["programs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["script"] == 0)
+        .collect();
+    let states: Vec<_> = boxes.iter().map(|p| p["state"].as_str().unwrap()).collect();
+    assert_eq!(
+        states,
+        ["done", "done", "done", "done", "skipped"],
+        "{graph}"
+    );
+    // The one that is built into the shell has no time, the others do.
+    let timed: Vec<_> = boxes.iter().map(|p| !p["ran_ms"].is_null()).collect();
+    assert_eq!(timed, [true, false, true, true, false], "{graph}");
+    let called = boxes[2]["calls"].as_u64().unwrap() as usize;
+    let path = graph["nodes"][called]["path"].as_str().unwrap();
+    assert!(path.ends_with(script), "{graph}");
+}
+
 /// Processes that are over long before the next look at them all.
 #[cfg(windows)]
 #[test]
