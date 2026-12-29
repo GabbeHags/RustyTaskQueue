@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{OwnEstimates, Priority, Resource, State, Stopping, Task};
+use crate::model::{OwnEstimates, Priority, Resource, State, Stopping, Task, date_text};
 use crate::store::{Config, History, Order};
 
 /// Assumed for a task of unknown length when no waiting task has an estimate.
@@ -247,6 +247,13 @@ pub struct View {
     pub submitted_ms: u64,
     pub started_ms: Option<u64>,
     pub finished_ms: Option<u64>,
+    /// The three times as they are saved and shown, in local time.
+    #[serde(default)]
+    pub added_at: String,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub finished_at: Option<String>,
     pub exit_code: Option<i32>,
     pub note: Option<String>,
     pub waited_secs: u64,
@@ -268,6 +275,9 @@ pub struct View {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     pub generated_ms: u64,
+    /// That time as the page shows it.
+    #[serde(default)]
+    pub generated_at: String,
     pub daemon_running: bool,
     /// Set while rtq waits for the running task to end before it stops.
     #[serde(default)]
@@ -320,6 +330,9 @@ pub fn view(task: &Task, history: &History, log: String, now: u64) -> View {
         submitted_ms: task.submitted_ms,
         started_ms: task.started_ms,
         finished_ms: task.finished_ms,
+        added_at: task.added_text(),
+        started_at: task.started_text(),
+        finished_at: task.finished_text(),
         exit_code: task.exit_code,
         note: task.note.clone(),
         waited_secs: waited_until.saturating_sub(task.submitted_ms) / 1000,
@@ -415,6 +428,7 @@ pub fn snapshot<'a>(
 
     let mut snapshot = Snapshot {
         generated_ms: now,
+        generated_at: date_text(now),
         daemon_running: false,
         stopping: None,
         order: config.order,
@@ -436,6 +450,28 @@ pub fn snapshot<'a>(
 mod tests {
     use super::*;
     use crate::model::Spec;
+
+    #[test]
+    fn a_view_and_a_snapshot_carry_their_times_as_text() {
+        let mut task = Task::new(1, Default::default());
+        task.set_started(Some(1000));
+        task.set_finished(2000);
+        let view = view(&task, &History::default(), String::new(), 3000);
+        assert_eq!(view.added_at, task.added_text());
+        assert_eq!(view.started_at, task.started_text());
+        assert_eq!(view.finished_at, task.finished_text());
+        let log = |_| String::new();
+        let shot = snapshot(
+            [&task],
+            &History::default(),
+            &Config::default(),
+            log,
+            3000,
+            0,
+            &[],
+        );
+        assert_eq!(shot.generated_at, date_text(3000));
+    }
 
     #[test]
     fn only_tasks_that_change_places_are_a_new_order() {

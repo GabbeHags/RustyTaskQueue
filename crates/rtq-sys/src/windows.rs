@@ -4,13 +4,14 @@ use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use crate::{Change, Process};
+use crate::{Change, LocalTime, Process};
 
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_MORE_DATA, FILETIME, HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING, WAIT_TIMEOUT,
+    ERROR_MORE_DATA, FILETIME, HANDLE, INVALID_HANDLE_VALUE, SYSTEMTIME, UNICODE_STRING,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Console::{
     STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
@@ -38,6 +39,7 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
     ResumeThread, THREAD_SUSPEND_RESUME, WaitForSingleObject,
 };
+use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, KillTimer, MSG, SetTimer, TranslateMessage,
 };
@@ -476,6 +478,37 @@ pub fn run_message_loop(every_millis: u32, mut after: impl FnMut()) {
     }
     // SAFETY: stops the timer started above.
     unsafe { KillTimer(std::ptr::null_mut(), timer) };
+}
+
+/// The local time at `ms` since the Unix epoch, by the zone's rules for that
+/// moment, so that summer time is right for old times too. `None` for a time
+/// too far off to have one.
+pub fn local_time(ms: u64) -> Option<LocalTime> {
+    // A file time counts tenths of microseconds from 1601.
+    const BEFORE_1970_MS: u64 = 11_644_473_600_000;
+    let ticks = ms.checked_add(BEFORE_1970_MS)?.checked_mul(10_000)?;
+    let file = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    // SAFETY: both point to values that live through the call.
+    if unsafe { FileTimeToSystemTime(&file, &mut utc) } == 0 {
+        return None;
+    }
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: as above, and no zone means the one that is in use.
+    if unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) } == 0 {
+        return None;
+    }
+    Some(LocalTime {
+        year: local.wYear.into(),
+        month: local.wMonth.into(),
+        day: local.wDay.into(),
+        hour: local.wHour.into(),
+        minute: local.wMinute.into(),
+        second: local.wSecond.into(),
+    })
 }
 
 #[cfg(test)]

@@ -127,6 +127,9 @@ struct Core {
     parts: History,
     /// The disk use of finished tasks, filled in when there is a limit.
     sizes: BTreeMap<u64, u64>,
+    /// What a search read of finished tasks, which no longer changes. Empty
+    /// until something is searched for.
+    kept: BTreeMap<u64, Arc<search::Kept>>,
     next_id: u64,
     running: BTreeMap<u64, Running>,
     /// Cancelled while their process was being started, so there was nothing
@@ -492,6 +495,7 @@ impl Daemon {
                     Ok(()) => {
                         core.tasks.remove(&id);
                         core.sizes.remove(&id);
+                        core.kept.remove(&id);
                         self.info(&format!("task {id} deleted to stay within keep_logs_gb"));
                         self.events.send(Event {
                             id: Some(id),
@@ -545,7 +549,38 @@ impl Daemon {
     /// The tasks that match `query`, the closest first: at most `limit` of
     /// them, and how many there are in all.
     pub fn search(&self, query: &str, limit: usize) -> (Vec<sched::View>, usize) {
-        let mut ids = search::find(query, self.core().tasks.values());
+        let unread: Vec<(u64, bool)> = {
+            let core = self.core();
+            let unread = core
+                .tasks
+                .values()
+                .filter(|t| !core.kept.contains_key(&t.id));
+            unread.map(|t| (t.id, t.state.is_finished())).collect()
+        };
+        // Read while the queue is not held.
+        let read: Vec<(u64, bool, Arc<search::Kept>)> = unread
+            .into_iter()
+            .map(|(id, finished)| {
+                let kept = search::Kept::new(self.store.kept_texts(id));
+                (id, finished, Arc::new(kept))
+            })
+            .collect();
+        let mut ids = {
+            let mut core = self.core();
+            let core = &mut *core;
+            let mut unfinished = BTreeMap::new();
+            for (id, finished, kept) in read {
+                if !finished {
+                    unfinished.insert(id, kept);
+                } else if core.tasks.contains_key(&id) {
+                    core.kept.insert(id, kept);
+                }
+            }
+            search::find(query, core.tasks.values(), |id| {
+                let kept = core.kept.get(&id).or_else(|| unfinished.get(&id));
+                kept.map(Arc::as_ref)
+            })
+        };
         let total = ids.len();
         ids.truncate(limit);
         let snapshot = self.snapshot(&ids, 0);
@@ -972,7 +1007,7 @@ impl Daemon {
                 && task.state == State::Running
             {
                 task.state = State::Queued;
-                task.started_ms = None;
+                task.set_started(None);
                 task.first = true;
                 task.note = Some("killed to stop rtq; runs again first".into());
                 self.save(task);
@@ -1051,7 +1086,7 @@ impl Daemon {
             .id;
         let task = core.tasks.get_mut(&id)?;
         task.state = State::Running;
-        task.started_ms = Some(now_ms());
+        task.set_started(Some(now_ms()));
         task.first = false;
         task.note = None;
         self.save(task);
@@ -1205,7 +1240,7 @@ pub(crate) fn remove_by_clear(task: &mut Task) {
 fn finish(task: &mut Task, state: State, code: Option<i32>) {
     task.state = state;
     task.exit_code = code;
-    task.finished_ms = Some(now_ms());
+    task.set_finished(now_ms());
     task.spec.forget_env();
 }
 
@@ -1467,6 +1502,7 @@ fn start_daemon(
         history: store.history(),
         parts: store.parts(),
         sizes: BTreeMap::new(),
+        kept: BTreeMap::new(),
         next_id: store.last_id() + 1,
         tasks,
         running: BTreeMap::new(),
@@ -1580,6 +1616,7 @@ mod tests {
                     history: History::default(),
                     parts: History::default(),
                     sizes: BTreeMap::new(),
+                    kept: BTreeMap::new(),
                     next_id: 1,
                     running: BTreeMap::new(),
                     cancel_early: BTreeSet::new(),
@@ -1937,6 +1974,33 @@ mod tests {
     }
 
     /// A finished task with a log that is over a tiny limit.
+    #[test]
+    fn a_search_reads_what_is_kept_of_an_ended_task_once() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        add(&daemon, 1, State::Succeeded, home.spec("a"));
+        add(&daemon, 2, State::Queued, home.spec("b"));
+        let keep = |id, text: &str| {
+            let file = FileCopy {
+                path: "x.env".into(),
+                text: text.into(),
+            };
+            daemon.store.save_env_file(id, &file).unwrap();
+        };
+        let found = |word: &str| -> Vec<u64> {
+            let (views, _) = daemon.search(word, 9);
+            views.iter().map(|v| v.id).collect()
+        };
+        keep(1, "walrus");
+        keep(2, "walrus");
+        assert_eq!(found("walrus"), [2, 1]);
+        keep(1, "narwhal");
+        keep(2, "narwhal");
+        // Only what can still change is read again.
+        assert_eq!(found("walrus"), [1]);
+        assert_eq!(found("narwhal"), [2]);
+    }
+
     fn finished(home: &Home, daemon: &Daemon, id: u64, finished_ms: u64) {
         add(daemon, id, State::Succeeded, home.spec("a"));
         change(daemon, id, |task| task.finished_ms = Some(finished_ms));
@@ -2899,6 +2963,7 @@ mod tests {
                 history: History::default(),
                 parts: History::default(),
                 sizes: BTreeMap::new(),
+                kept: BTreeMap::new(),
                 next_id: 1,
                 running: BTreeMap::new(),
                 cancel_early: BTreeSet::new(),

@@ -564,7 +564,8 @@ mod tests {
         let text = journal.read(None, 1 << 20).unwrap().text;
         text.lines()
             .filter_map(|line| {
-                let (level, message) = line.split_once(' ')?.1.split_once(' ')?;
+                // After the date and the time.
+                let (level, message) = line.get(20..)?.split_once(' ')?;
                 Some(format!("{level} {}", message.strip_prefix(LOGGED)?))
             })
             .collect()

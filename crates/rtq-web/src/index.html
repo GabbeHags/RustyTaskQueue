@@ -270,7 +270,7 @@ function card(t, position) {
   } else {
     time.textContent = t.state + (t.exit_code ? ' (exit ' + t.exit_code + ')' : '') +
       (t.run_secs === null ? '' : ' after ' + span(t.run_secs)) +
-      ', ' + new Date(t.finished_ms).toLocaleString();
+      ', ' + t.finished_at;
   }
   top.append(time);
   c.append(top);
@@ -540,7 +540,7 @@ async function refresh() {
     if ($('search').value.trim()) await search();
     $('status').textContent = (q.stopping ? pendingText(q.stopping) + ' ' : '') +
       'Order: ' + (q.order === 'fifo' ? 'first in, first out' : 'shortest first') +
-      '. Updated ' + new Date(q.generated_ms).toLocaleTimeString() + '.';
+      '. Updated ' + q.generated_at + '.';
     document.title = (q.running.length ? '▶ ' : '') + (q.waiting.length ? '(' + q.waiting.length + ') ' : '') + 'Rusty Task Queue';
   } catch {
     // Without rtq nothing moves on.
@@ -757,7 +757,7 @@ let logShown = 1 << 20;
 // A piece of the log as text, which knows where it starts so that what comes
 // before it can be asked for.
 function logPiece(log) {
-  const piece = document.createTextNode(localTimes(log.text));
+  const piece = document.createTextNode(log.text);
   piece.from = 'before_file=' + log.start_file + '&before_offset=' + log.start_offset;
   piece.older = log.older;
   return piece;
@@ -794,11 +794,6 @@ $('rtq-log-older').addEventListener('click', async () => {
     $('rtq-log-older').disabled = false;
   }
 });
-
-// Each line starts with its time in UTC, shown here as the time it was here.
-function localTimes(text) {
-  return text.replace(/^\S+Z(?= )/gm, at => new Date(at).toLocaleString());
-}
 
 async function refreshLog() {
   if (logBusy) return;
@@ -1575,7 +1570,6 @@ function stateValue(t) {
 }
 
 function facts(t) {
-  const when = ms => ms === null ? null : new Date(ms).toLocaleString();
   // History has moved on once a task is finished, and may include its own run,
   // so what was saved is shown then.
   const saved = t.own_estimates && t.finished_ms !== null;
@@ -1592,9 +1586,9 @@ function facts(t) {
     ['Branch', t.branch],
     ['Needs', t.needs.join(', ')],
     ['Priority', t.priority === 'low' ? 'low' : null],
-    ['Added', when(t.submitted_ms)],
-    ['Started', when(t.started_ms)],
-    ['Finished', when(t.finished_ms)],
+    ['Added', t.added_at],
+    ['Started', t.started_at],
+    ['Finished', t.finished_at],
     ['Waited', span(t.waited_secs)],
     ['Ran', t.run_secs === null ? null : span(t.run_secs)],
     ['--estimate', saved && t.source === 'guess' ? span(t.expected_secs) : null],

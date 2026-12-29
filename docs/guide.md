@@ -1189,7 +1189,8 @@ rtq writes what it did and what went wrong in it to `logs/rtq.log` in its
 folder: starting and stopping, tasks added, started and ended, changed settings,
 deletions made to stay within a limit, and warnings such as a file that could not
 be saved or a tray icon that could not be shown. Tasks are named by their number.
-Command lines, variables and task output are left out. The times are in UTC.
+Command lines, variables and task output are left out. The times are local, as
+`2026-12-29 14:30:00`.
 
 An update writes there too, in lines that start with `update:`, described under
 [what an update writes to the log](#what-an-update-writes-to-the-log).

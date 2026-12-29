@@ -2801,8 +2801,10 @@ fn rtqs_own_log_says_what_rtq_did_and_survives_a_restart() {
     }
     assert_eq!(log.matches("info rtq started").count(), 2, "{log}");
     for line in log.lines() {
-        let (time, rest) = line.split_once(' ').unwrap();
-        assert!(time.len() == 20 && time.ends_with('Z'), "{line}");
+        // A date, a time, and then what happened.
+        let (date, rest) = line.split_once(' ').unwrap();
+        let (time, rest) = rest.split_once(' ').unwrap();
+        assert!(date.len() == 10 && time.len() == 8, "{line}");
         assert!(
             ["info ", "warning ", "error "]
                 .iter()
@@ -3726,6 +3728,128 @@ fn the_web_page_searches_every_task_as_the_command_does() {
     assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
     let bad = post(&own, "{}");
     assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+}
+
+/// The ids of the tasks that the search box of the page finds for `query`.
+fn page_searched(address: &str, query: &str) -> Vec<String> {
+    let body = serde_json::json!({ "query": query }).to_string();
+    let mut stream = TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "POST /api/search HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+    let found: serde_json::Value = serde_json::from_str(body).unwrap();
+    let tasks = found["tasks"].as_array().unwrap().iter();
+    tasks.map(|task| task["id"].to_string()).collect()
+}
+
+/// A task is found by whatever is known about it: its number, outcome, times,
+/// variables, env file and script. A hidden value finds nothing, and the page
+/// finds what the command does.
+#[test]
+fn a_task_is_found_by_everything_known_about_it() {
+    let rtq = Rtq::new("search-all");
+    write_env(&rtq.home.join("build.env"), "FROM_FILE=quicksilver\n");
+    let script = if cfg!(windows) { "job.cmd" } else { "job.sh" };
+    let remark = if cfg!(windows) { "@rem" } else { "#" };
+    let text = format!("{remark} marmalade\necho done\n");
+    std::fs::write(rtq.home.join(script), text).unwrap();
+    let run = if cfg!(windows) {
+        ".\\job.cmd"
+    } else {
+        "sh job.sh"
+    };
+    let secret = "ωψχφυτσρ";
+    let hush = format!("HUSH={secret}");
+    let good = rtq.ok(&[
+        "submit",
+        "--env-file",
+        "build.env",
+        "--env",
+        "COLOUR=vermilion",
+        "--secret-env",
+        &hush,
+        "--shell",
+        run,
+    ]);
+    rtq.ok(&["wait", &good]);
+    let bad = rtq.ok(&["submit", "--shell", "exit 3"]);
+    assert_eq!(rtq.run(&["wait", &bad]).status.code(), Some(3));
+
+    let status: serde_json::Value =
+        serde_json::from_str(&rtq.ok(&["status", &good, "--json"])).unwrap();
+    let times = ["added_at", "started_at", "finished_at"]
+        .map(|key| status[key].as_str().unwrap().to_string());
+    let url = rtq.ok(&["web", "--print"]);
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+
+    for typed in [
+        "vermilion",
+        "COLOUR",
+        "quicksilver",
+        "FROM_FILE",
+        "HUSH",
+        "marmalade",
+        "succeeded",
+    ] {
+        assert_eq!(
+            searched(&rtq, &[typed]),
+            std::slice::from_ref(&good),
+            "{typed}"
+        );
+        assert_eq!(
+            page_searched(address, typed),
+            std::slice::from_ref(&good),
+            "{typed}"
+        );
+    }
+    assert_eq!(searched(&rtq, &["failed"]), std::slice::from_ref(&bad));
+    assert_eq!(searched(&rtq, &[&bad]).first(), Some(&bad));
+
+    let parts = (
+        0..times.len(),
+        select(vec![
+            (0, 7),
+            (0, 10),
+            (5, 7),
+            (5, 10),
+            (11, 16),
+            (11, 19),
+            (0, 19),
+        ]),
+        0..secret.chars().count(),
+        1..5usize,
+    );
+    let config = ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(32)
+    };
+    TestRunner::new(config)
+        .run(&parts, |(time, (from, to), at, letters)| {
+            let typed = &times[time][from..to];
+            let found = searched(&rtq, &[typed]);
+            prop_assert!(found.contains(&good), "{}: {:?}", typed, found);
+            prop_assert_eq!(page_searched(address, typed), found, "{}", typed);
+
+            let hidden: String = secret.chars().skip(at).take(letters).collect();
+            prop_assert!(searched(&rtq, &[&hidden]).is_empty(), "{}", hidden);
+            prop_assert!(page_searched(address, &hidden).is_empty(), "{}", hidden);
+            Ok(())
+        })
+        .unwrap();
+
+    // Also without rtq running, from the files.
+    rtq.ok(&["stop", "--force"]);
+    for typed in ["vermilion", "marmalade", &times[2]] {
+        assert!(searched(&rtq, &[typed]).contains(&good), "{typed}");
+    }
 }
 
 #[test]

@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-use crate::{Change, Process};
+use crate::{Change, LocalTime, Process};
 
 /// A process group. Unlike a Windows job, it survives if rtq dies.
 pub struct ProcessTree {
@@ -223,6 +223,32 @@ pub fn spawn_detached(mut command: Command) -> io::Result<Child> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
+}
+
+/// The local time at `ms` since the Unix epoch, by the zone's rules for that
+/// moment, so that summer time is right for old times too. `None` for a time
+/// too far off to have one.
+pub fn local_time(ms: u64) -> Option<LocalTime> {
+    let secs = libc::time_t::try_from(ms / 1000).ok()?;
+    // SAFETY: a `tm` of zeroes is a valid value, its pointer included.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both point to values that live through the call, and the
+    // reentrant form writes nothing else.
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+        return None;
+    }
+    // It counts further than any date is written, unlike Windows.
+    if tm.tm_year > 9999 - 1900 {
+        return None;
+    }
+    Some(LocalTime {
+        year: tm.tm_year + 1900,
+        month: tm.tm_mon as u32 + 1,
+        day: tm.tm_mday as u32,
+        hour: tm.tm_hour as u32,
+        minute: tm.tm_min as u32,
+        second: tm.tm_sec as u32,
+    })
 }
 
 // These read `/proc`, which other Unix systems do not have. `test` stands alone

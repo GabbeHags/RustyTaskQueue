@@ -164,11 +164,12 @@ fn end_process(child: &mut Child) {
 /// failed.
 fn last_error(store: &Store) -> Option<String> {
     let chunk = Journal::new(store.log_dir()).read(None, 64 * 1024).ok()?;
-    // The level follows the time, so a message cannot pass for one.
+    // The level follows the date and time, which are always as long, so a
+    // message cannot pass for one.
     let mut errors = chunk
         .text
         .lines()
-        .filter_map(|line| line.split_once(' ')?.1.strip_prefix("error "))
+        .filter_map(|line| line.get(19..)?.strip_prefix(" error "))
         // How an earlier update went is not why this start failed.
         .filter(|message| !message.starts_with(crate::upgrade::LOGGED));
     errors.next_back().map(str::to_string)
@@ -1006,7 +1007,11 @@ pub fn snapshot(store: &Store, ids: &[u64], finished: usize) -> Result<Snapshot>
 /// that a long history does not have to be sent over at once.
 pub fn search(store: &Store, query: &str, limit: usize) -> Result<(Snapshot, Vec<u64>)> {
     let tasks = store.load_tasks();
-    let mut ids = search::find(query, &tasks);
+    let kept: BTreeMap<u64, search::Kept> = tasks
+        .iter()
+        .map(|t| (t.id, search::Kept::new(store.kept_texts(t.id))))
+        .collect();
+    let mut ids = search::find(query, &tasks, |id| kept.get(&id));
     ids.truncate(limit);
     let snapshot = snapshot(store, &ids, 0)?;
     // One may have been deleted in between.
@@ -1051,7 +1056,7 @@ fn cancel_stopped(store: &Store, id: u64) -> Result<String> {
         return Ok(format!("task {id} is not waiting or running"));
     }
     task.state = State::Cancelled;
-    task.finished_ms = Some(now_ms());
+    task.set_finished(now_ms());
     task.spec.forget_env();
     store.save_task(task)?;
     let ended = daemon::end_blocked(&mut tasks);
