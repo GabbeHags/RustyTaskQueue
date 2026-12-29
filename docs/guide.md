@@ -886,6 +886,9 @@ The tree starts closed where it splits. Opening a process shows the processes it
 started, closed. Where there is only one, that one is open as well, and so on down
 to where there are more. A branch stays as it is while the tree grows.
 
+Where one process started more than 200, they are shown 200 at a time, with
+buttons for the earlier and later ones.
+
 On Windows, the system tells `rtq` of each process as it starts, so short-lived
 ones are caught too. On Linux, `rtq` looks at the processes often in the first
 second and then once a second. Either way **the tree may not be complete**:
@@ -899,8 +902,11 @@ second and then once a second. Either way **the tree may not be complete**:
   second too long.
 - On Linux, a process that leaves the task's process group is missed if its
   parent ends before `rtq` has seen it.
-- Only the first 2000 processes are kept, and 2000 characters of each command
-  line.
+- Only the first 100,000 processes are kept. Shells started after that are kept
+  too, up to 110,000 processes in all, so that the graph still counts the runs of
+  scripts. The view says when some were left out.
+- Of each command line 2000 characters are kept. Once a task's command lines take
+  32 MB, later ones are cut to 300, and the view says so.
 - If `rtq` ends unexpectedly, the tree of the running task is lost.
 
 A helper that a task leaves running, such as a compiler server, is marked

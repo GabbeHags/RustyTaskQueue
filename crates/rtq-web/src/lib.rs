@@ -16,6 +16,7 @@ use rtq_core::client;
 use rtq_core::daemon::Daemon;
 use rtq_core::events::Next;
 use rtq_core::journal::Cursor as LogCursor;
+use rtq_core::processes::Ask;
 use rtq_core::sched::View;
 use rtq_core::store::Setting;
 use rtq_core::variables::Variable;
@@ -242,12 +243,37 @@ fn refusal(daemon: &Daemon, id: &str) -> ResponseBox {
     }
 }
 
-/// The processes a task has started; `null` if none were recorded.
-fn processes(daemon: &Daemon, id: &str) -> ResponseBox {
-    match id.parse::<u64>() {
-        Ok(id) => json(&daemon.processes(id)),
-        Err(_) => text(404, "not found"),
+/// The processes a task has started; `null` if none were recorded. With
+/// `?show=` only the parts that the page shows.
+fn processes(daemon: &Daemon, path: &str) -> ResponseBox {
+    let (id, query) = match path.split_once('?') {
+        Some((id, query)) => (id, Some(query)),
+        None => (path, None),
+    };
+    let Ok(id) = id.parse::<u64>() else {
+        return text(404, "not found");
+    };
+    match query.and_then(|q| q.strip_prefix("show=")) {
+        Some(show) => json(&daemon.process_view(id, &asked(show))),
+        None => json(&daemon.processes(id)),
     }
+}
+
+/// Reads `r.0,12.200`: from each process, or from the top for `r`, how many
+/// of those it started come before the ones wanted. What makes no sense is
+/// passed over.
+fn asked(show: &str) -> Vec<Ask> {
+    show.split(',')
+        .filter_map(|part| {
+            let (under, from) = part.split_once('.')?;
+            let under = match under {
+                "r" => None,
+                at => Some(at.parse().ok()?),
+            };
+            let from = from.parse().ok()?;
+            Some(Ask { under, from })
+        })
+        .collect()
 }
 
 /// What a task used over time; `null` if it was not recorded.
@@ -562,7 +588,18 @@ fn change(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> Respon
 mod tests {
     use rtq_core::model::State;
 
-    use super::PAGE;
+    use rtq_core::processes::Ask;
+
+    use super::{PAGE, asked};
+
+    #[test]
+    fn the_parts_of_a_process_tree_are_read_from_the_address() {
+        let ask = |under, from| Ask { under, from };
+        assert_eq!(
+            asked("r.0,12.200,x.1,3,4.y,"),
+            [ask(None, 0), ask(Some(12), 200)]
+        );
+    }
 
     /// A state without a color would leave its card with no left edge.
     #[test]

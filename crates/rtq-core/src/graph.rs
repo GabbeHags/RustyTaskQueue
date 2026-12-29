@@ -361,7 +361,7 @@ pub(crate) fn outline(script: &Script, ctx: &Ctx) -> Outline {
     Outline { files, edges }
 }
 
-fn is_shell(name: &str) -> bool {
+pub(crate) fn is_shell(name: &str) -> bool {
     ["cmd", "powershell", "pwsh", "sh", "bash", "dash"].contains(&program(name).as_str())
 }
 
@@ -1984,6 +1984,41 @@ mod properties {
         tracker.update(200, Vec::new(), |_| None);
         let graph = build(&job(), Some(&tracker.tree), &task(State::Failed), 500);
         shown(&graph)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        /// A build before a script leaves no room for doubt about how often
+        /// the script ran after it.
+        #[test]
+        fn runs_after_thousands_of_other_processes_are_counted(
+            others in 2000u32..5000,
+            runs in 1u32..5,
+        ) {
+            let mut tracker = Tracker::new(&Spec::default());
+            let process = |pid, parent, name: &str, ended_ms| Process {
+                pid,
+                parent,
+                stamp: u64::from(pid),
+                started_ms: u64::from(pid),
+                ended_ms,
+                name: name.into(),
+            };
+            tracker.add(process(1, 0, "cmd.exe", None), |_| Some("cmd /c job.cmd".into()));
+            for pid in 2..2 + others {
+                tracker.add(process(pid, 1, "cargo.exe", Some(u64::from(pid))), |_| None);
+            }
+            for pid in 2 + others..2 + others + runs {
+                tracker.add(process(pid, 1, "powershell.exe", None), |_| {
+                    Some("powershell -File tool.ps1".into())
+                });
+                tracker.ended(u64::from(pid) + 1, pid);
+            }
+            let graph = build(&job(), Some(&tracker.tree), &task(State::Failed), 9000);
+            let tool = graph.nodes.iter().find(|n| n.path.ends_with("tool.ps1")).unwrap();
+            prop_assert_eq!(tool.runs, runs);
+        }
     }
 
     proptest! {

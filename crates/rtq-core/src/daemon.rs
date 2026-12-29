@@ -23,7 +23,7 @@ use crate::journal::{self, Chunk, Cursor, Journal, Level};
 use crate::launch;
 use crate::lookup::FileCopy;
 use crate::model::{OwnEstimates, Spec, State, Task, now_ms};
-use crate::processes::{Tracker, Tree};
+use crate::processes::{Ask, Tracker, Tree, View};
 use crate::sched::{self, Snapshot};
 use crate::script::{self, Script};
 use crate::store::{self, Config, DaemonInfo, History, Store, write_replace};
@@ -646,6 +646,21 @@ impl Daemon {
                     .clone(),
             ),
             None => self.store.load_processes(id),
+        }
+    }
+
+    /// Parts of the tree of those processes, without a copy of all of it.
+    pub fn process_view(&self, id: u64, asked: &[Ask]) -> Option<View> {
+        let running = self.core().running.get(&id).map(|r| r.processes.clone());
+        match running {
+            Some(tracker) => Some(
+                tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .tree
+                    .view(asked),
+            ),
+            None => Some(self.store.load_processes(id)?.view(asked)),
         }
     }
 
