@@ -234,6 +234,10 @@ pub(crate) fn measure(tree: &ProcessTree, usage: &Mutex<Usage>, ended: &Receiver
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc::channel;
+
     use super::*;
 
     fn sample(at_ms: u64, cpu: f64, gpus: &[(&str, f64)]) -> Sample {
@@ -311,5 +315,255 @@ mod tests {
             })
             .sum();
         assert!((area - (count as f64 + 8.0)).abs() < 1e-6, "{area}");
+    }
+
+    fn look(at_ms: u64, cpu: f64, reading: Reading) -> Sample {
+        Sample {
+            at_ms,
+            cpu: Some(cpu),
+            reading,
+        }
+    }
+
+    #[test]
+    fn a_longer_time_counts_for_more_in_the_average() {
+        let mut series = Series::default();
+        series.add(Some(4.0), 2.0);
+        series.add(Some(1.0), 1.0);
+        assert_eq!(series.average, Some(3.0));
+    }
+
+    #[test]
+    fn the_time_of_a_look_is_counted_in_seconds() {
+        let mut usage = Usage::default();
+        usage.add(sample(4000, 1.0, &[]));
+        assert_eq!(usage.cpu.secs, 4.0);
+    }
+
+    #[test]
+    fn what_could_be_measured_once_is_said_to_be_measured() {
+        let mut usage = Usage::default();
+        let all = Reading {
+            memory_with_shared: true,
+            busy_measured: true,
+            gpu_memory_measured: true,
+            ..Reading::default()
+        };
+        usage.add(look(1000, 1.0, all));
+        usage.add(look(2000, 1.0, Reading::default()));
+        assert!(usage.memory_with_shared);
+        assert!(usage.busy_measured);
+        assert!(usage.gpu_memory_measured);
+    }
+
+    #[test]
+    fn a_gpu_is_not_measured_without_processes_or_counters() {
+        let gpu = |memory, measured| Reading {
+            memory,
+            busy_measured: measured,
+            gpu_memory_measured: measured,
+            gpus: vec![GpuUse {
+                id: "a".into(),
+                busy: 50.0,
+                memory: 10,
+            }],
+            ..Reading::default()
+        };
+        let mut usage = Usage::default();
+        // No counters, and then no process left to ask them about.
+        usage.add(look(1000, 1.0, gpu(Some(100), false)));
+        usage.add(look(2000, 1.0, gpu(None, true)));
+        assert_eq!(usage.gpus[0].busy.points, [None, None]);
+        assert_eq!(usage.gpus[0].memory.points, [None, None]);
+    }
+
+    #[test]
+    fn only_a_point_shorter_than_the_others_takes_in_the_next_look() {
+        let mut usage = Usage {
+            point_ms: 1000,
+            ..Usage::default()
+        };
+        for at_ms in [1000, 2000, 3000] {
+            usage.add(sample(at_ms, 1.0, &[]));
+        }
+        assert_eq!(usage.times, [1000, 2000, 3000]);
+        usage.add(sample(3250, 1.0, &[]));
+        usage.add(sample(4000, 4.0, &[]));
+        assert_eq!(usage.times, [1000, 2000, 3000, 4000]);
+        assert_eq!(usage.cpu.points[3], Some(3.25));
+    }
+
+    #[test]
+    fn points_are_merged_in_pairs_when_there_are_too_many() {
+        let mut usage = Usage::default();
+        for i in 1..=MAX_POINTS as u64 {
+            usage.add(sample(i * 1000, 1.0, &[]));
+        }
+        assert_eq!(usage.times.len(), MAX_POINTS);
+        usage.add(sample(601_000, 1.0, &[]));
+        assert_eq!(usage.times.len(), MAX_POINTS / 2 + 1);
+        // Twice what each of the most points would cover.
+        assert_eq!(usage.point_ms, 2003);
+    }
+
+    /// Runs in a process of its own, to be measured: it uses some CPU time,
+    /// says so and then rests.
+    #[test]
+    fn measured_helper() {
+        if std::env::var_os("RTQ_TEST_MEASURED").is_none() {
+            return;
+        }
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(200) {
+            std::hint::spin_loop();
+        }
+        let _ = writeln!(std::io::stdout(), "\nresting");
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    /// The helper above, after it has come to rest.
+    struct Resting {
+        child: Child,
+        tree: ProcessTree,
+    }
+
+    impl Resting {
+        fn new() -> Resting {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", "usage::tests::measured_helper", "--nocapture"])
+                .env("RTQ_TEST_MEASURED", "1")
+                .stdout(Stdio::piped());
+            let (mut child, tree) = ProcessTree::spawn(&mut command).unwrap();
+            let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            assert!(lines.map_while(Result::ok).any(|line| line == "resting"));
+            Resting { child, tree }
+        }
+    }
+
+    impl Drop for Resting {
+        fn drop(&mut self) {
+            self.tree.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// Measures `tree` for as long as `meanwhile` runs. The whole test run is
+    /// ended if the measuring then goes on, as a test that hangs says nothing.
+    fn measured(tree: &ProcessTree, meanwhile: impl FnOnce(&Mutex<Usage>)) -> Usage {
+        let usage = Mutex::new(Usage::new());
+        std::thread::scope(|scope| {
+            let (end, ended) = channel();
+            let (done, returned) = channel();
+            let usage = &usage;
+            scope.spawn(move || {
+                measure(tree, usage, &ended);
+                let _ = done.send(());
+            });
+            meanwhile(usage);
+            drop(end);
+            let wait = Duration::from_secs(20);
+            if returned.recv_timeout(wait) == Err(RecvTimeoutError::Timeout) {
+                let _ = writeln!(std::io::stderr(), "measure did not return");
+                std::process::abort();
+            }
+        });
+        usage.into_inner().unwrap()
+    }
+
+    #[test]
+    fn a_task_that_is_over_at_once_is_not_looked_at() {
+        let task = Resting::new();
+        let usage = measured(&task.tree, |_| {});
+        assert!(usage.times.is_empty());
+    }
+
+    #[test]
+    fn a_task_that_ends_before_the_first_look_is_due_is_looked_at_then() {
+        let task = Resting::new();
+        let usage = measured(&task.tree, |_| {
+            std::thread::sleep(SHORTEST + Duration::from_millis(100));
+        });
+        assert_eq!(usage.times.len(), 1);
+    }
+
+    #[test]
+    fn a_running_task_is_looked_at_now_and_then_and_when_it_ends() {
+        let task = Resting::new();
+        let usage = measured(&task.tree, |usage| {
+            let started = Instant::now();
+            while usage.lock().unwrap().times.is_empty() {
+                if started.elapsed() > Duration::from_secs(10) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(SHORTEST + Duration::from_millis(150));
+        });
+        let times = &usage.times;
+        assert!(times.len() >= 2, "{times:?}");
+        assert!(times[0] >= FIRST_LOOK.as_millis() as u64, "{times:?}");
+        let shortest = SHORTEST.as_millis() as u64 - 1;
+        assert!(
+            times.windows(2).all(|pair| pair[1] - pair[0] >= shortest),
+            "{times:?}"
+        );
+        // The task rests, so the area under the graph is all the time it had.
+        let mut before = 0;
+        let area: f64 = times
+            .iter()
+            .zip(&usage.cpu.points)
+            .map(|(&at, cpu)| {
+                let width = (at - before) as f64 / 1000.0;
+                before = at;
+                width * cpu.unwrap()
+            })
+            .sum();
+        let had = task.tree.cpu_time(&[]).unwrap().as_secs_f64();
+        assert!(had > 0.0);
+        assert!((area - had).abs() < had / 10.0, "{area} of {had}");
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// The time since the look before, in ms, and the CPU in use then.
+    fn looks() -> impl Strategy<Value = Vec<(u64, f64)>> {
+        prop::collection::vec((250u64..5000, 0.0..64.0f64), 1..1500)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn merging_points_keeps_what_the_task_used(looks in looks()) {
+            let mut usage = Usage::default();
+            let (mut at_ms, mut area, mut max) = (0, 0.0, 0.0f64);
+            for (passed, cpu) in looks {
+                at_ms += passed;
+                area += passed as f64 / 1000.0 * cpu;
+                max = max.max(cpu);
+                usage.add(Sample { at_ms, cpu: Some(cpu), reading: Reading::default() });
+            }
+            prop_assert!(usage.times.len() <= MAX_POINTS);
+            prop_assert_eq!(usage.times.len(), usage.cpu.points.len());
+            prop_assert_eq!(usage.times.last(), Some(&at_ms));
+            prop_assert!(usage.times.is_sorted());
+            prop_assert_eq!(usage.cpu.max, Some(max));
+            let mut before = 0;
+            let mut drawn = 0.0;
+            for (&at, cpu) in usage.times.iter().zip(&usage.cpu.points) {
+                drawn += (at - before) as f64 / 1000.0 * cpu.unwrap();
+                before = at;
+            }
+            let near = 1e-9 * area.max(1.0);
+            prop_assert!((drawn - area).abs() < near, "{} of {}", drawn, area);
+            let average = usage.cpu.average.unwrap() * (at_ms as f64 / 1000.0);
+            prop_assert!((average - area).abs() < near, "{} of {}", average, area);
+        }
     }
 }
