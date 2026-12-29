@@ -1,6 +1,7 @@
 //! What tests of several modules need.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -41,6 +42,28 @@ impl Drop for Folder {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// A web server on this computer that gives one answer, and says where it is.
+pub(crate) fn serve(status: &str, body: &str) -> String {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", server.local_addr().unwrap());
+    let answer = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    thread::spawn(move || {
+        let (stream, _) = server.accept().unwrap();
+        // All of the question, as closing with some of it unread may lose the
+        // answer.
+        let mut asked = BufReader::new(&stream);
+        let mut line = String::new();
+        while asked.read_line(&mut line).unwrap() > 2 {
+            line.clear();
+        }
+        (&stream).write_all(answer.as_bytes()).unwrap();
+    });
+    url
 }
 
 /// Any text, mostly built from `pieces` that mean something to the parser under

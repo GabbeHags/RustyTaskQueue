@@ -7,8 +7,17 @@
 
 ## Install from a GitHub release
 
-Not available yet: there are no releases to download. The steps will be described
-here when there are. Until then, [build from source](#build-from-source).
+A release has no program to download: it is built on your computer, so you need
+what [building from source](#build-from-source) needs, but no copy of the code.
+Take the tag of the release you want from the
+[releases](https://github.com/GabbeHags/RustyTaskQueue/releases), and put it in
+place of `v0.1.0`:
+
+```powershell
+cargo install --git https://github.com/GabbeHags/RustyTaskQueue --tag v0.1.0 --locked rtq
+```
+
+If no release is listed there, [build from source](#build-from-source).
 
 ## Build from source
 
@@ -40,12 +49,19 @@ rtq --version
 ## Update
 
 ```powershell
+rtq update
+```
+
+This builds the latest release, waits for the running task to finish, replaces
+the program and starts it. For the newest code on `main`, released or not:
+
+```powershell
 rtq update --dev
 ```
 
-This builds the newest code on `main`, waits for the running task to finish,
-replaces the program and starts it. Waiting tasks, settings, history and logs are
-kept. See [Updating rtq](guide.md#updating-rtq).
+Waiting tasks, settings, history and logs are kept. Looking up the latest release
+takes `curl`, which Windows and most other systems come with. See
+[Updating rtq](guide.md#updating-rtq).
 
 ## Update from a copy of the repository
 

@@ -487,7 +487,7 @@ which has all the numbers.
 | `rtq events` | [Print what happens to the queue](#events), as it happens |
 | `rtq web [--print]` | Open the queue page, or only print its address |
 | `rtq start [--end-update]` | Start the background process |
-| `rtq update --dev` | [Install the newest code on `main`](#updating-rtq) once the running task has ended |
+| `rtq update [--dev]` | [Install the latest release](#updating-rtq), or the newest code on `main`, once the running task has ended |
 | `rtq stop [--force] [--clear] [--yes] [--for-update]` | [Stop the background process](#stopping-restarting-and-crashes) once the running task has ended |
 | `rtq config` | Show the settings, each with a description |
 | `rtq config set <key> <value> [--yes]` | Change a setting |
@@ -1049,12 +1049,25 @@ running, so look for them before you add the task again.
 
 ## Updating rtq
 
-`rtq update --dev` installs the newest code on `main`, released or not, and
-starts it:
+`rtq update` installs the latest
+[release](https://github.com/GabbeHags/RustyTaskQueue/releases) and starts it:
+
+```powershell
+rtq update
+```
+
+`rtq update --dev` installs the newest code on `main` instead, released or not:
 
 ```powershell
 rtq update --dev
 ```
+
+While there is no release, `rtq update` says so and changes nothing. It looks the
+latest release up with `curl`, and drafts and prereleases do not count. It
+installs that release also when what you run is newer, such as an earlier
+`--dev` update.
+
+Both update in the same way:
 
 1. It builds the new version with `cargo install --git`, so it needs
    [Rust and a linker](install.md#build-from-source) but no copy of the
@@ -1066,7 +1079,8 @@ rtq update --dev
 4. It puts the new program in place of the one you ran, and starts it. Once it
    answers as the new version, the waiting tasks run.
 
-When the program is already built from the newest commit, nothing is built. A
+When the program is already built from the commit of the release, or with `--dev`
+from the newest one, nothing is built. A
 replacement that fails leaves the old version in place and running. The old
 program is left beside the new one, as `rtq.old.exe` on Windows and `rtq.old`
 elsewhere, and the next update removes it.
