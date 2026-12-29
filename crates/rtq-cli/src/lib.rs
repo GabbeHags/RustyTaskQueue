@@ -14,6 +14,7 @@ use clap::parser::ValueSource;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use rtq_core::client::{self, Listened, Stopped, SubmitOptions};
 use rtq_core::daemon;
+use rtq_core::journal::Level;
 use rtq_core::model::{
     HIDDEN, Priority, Resource, State, Stopping, is_secret_name, parse_duration,
 };
@@ -473,9 +474,19 @@ fn waiting_to_update(ids: &[u64]) {
 
 fn update(store: &Store, dev: bool) -> Result<i32> {
     // Looked up first: without a release there is nothing to do.
+    let version = rtq_core::VERSION;
+    let asked = match dev {
+        true => "the newest code on main",
+        false => "the latest release",
+    };
+    let begun = format!("started by `rtq update`, from rtq {version} to {asked}");
+    upgrade::note(store, Level::Info, &begun);
     let release = match dev {
         true => None,
-        false => Some(release::latest(&GitHub::new())?),
+        false => Some(
+            release::latest(&GitHub::new())
+                .inspect_err(|e| upgrade::note_failure(store, version, e))?,
+        ),
     };
     let (source, newest) = match &release {
         None => (upgrade::Source::main(), "the newest on main".to_string()),
@@ -487,7 +498,9 @@ fn update(store: &Store, dev: bool) -> Result<i32> {
     // Asked for before the program is moved aside, which changes the answer on
     // Linux.
     let installed = std::env::current_exe()?;
-    let version = rtq_core::VERSION;
+    if let Some(tag) = &release {
+        upgrade::note(store, Level::Info, &format!("the latest release is {tag}"));
+    }
     let updated = upgrade::run(&source, store, &installed, version, &mut waiting_to_update)?;
     match updated {
         Updated::AlreadyNewest => say!("rtq {version} is {newest}; it is running"),
@@ -502,11 +515,15 @@ fn update(store: &Store, dev: bool) -> Result<i32> {
 fn stop(store: &Store, force: bool, clear: bool, for_update: bool) -> Result<i32> {
     if for_update {
         client::begin_update(store)?;
+        let begun = "by hand: stopping, to stay stopped until `rtq start --end-update`";
+        upgrade::note(store, Level::Info, begun);
     }
     let stopped = client::stop(store, force, clear, waiting_to_stop);
     // Nothing is left to update around if it could not be asked to stop.
     if stopped.is_err() && for_update {
         client::end_update(store)?;
+        let given_up = "by hand: given up, as rtq could not be stopped";
+        upgrade::note(store, Level::Warning, given_up);
     }
     match stopped? {
         Stopped::Stopped => say!("rtq stopped"),
@@ -712,7 +729,12 @@ fn execute(command: Commands) -> Result<i32> {
         }
         Commands::Start { end_update } => {
             if end_update {
+                let was_updating = client::updating(&store);
                 client::end_update(&store)?;
+                if was_updating {
+                    let ended = "ended by `rtq start --end-update`";
+                    upgrade::note(&store, Level::Info, ended);
+                }
             }
             if client::is_running(&store) {
                 // A stop that waits for an update is not taken back by the way.

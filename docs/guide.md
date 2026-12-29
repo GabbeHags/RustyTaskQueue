@@ -1097,6 +1097,20 @@ While `rtq` waits for the running task, the update is
 run `rtq start --end-update`. Do not run `rtq update` from inside a task: it
 would wait for itself.
 
+### What an update writes to the log
+
+[rtq's own log](#rtqs-own-log) says what each update did: the version it started
+from, the release and commit it was to install, the build and how long it took,
+the tasks it waited for, stopping, trying the new program, putting it in place,
+and starting it. The last line of an update says that it `succeeded`, was
+`not needed`, or `failed` and why. When the old version had to be put back, the
+lines before say so.
+
+The lines quote versions, commits, task numbers, the program's path and error
+messages. What `cargo` says while it builds is only on the screen. An update that
+was killed, or given up with Ctrl+C, has no last line: its last one shows how far
+it got. Stopping for an update by hand and ending it are noted too.
+
 ### When the new version does not start
 
 The update goes back to the old version when the new one cannot be run, ends or
@@ -1176,6 +1190,9 @@ folder: starting and stopping, tasks added, started and ended, changed settings,
 deletions made to stay within a limit, and warnings such as a file that could not
 be saved or a tray icon that could not be shown. Tasks are named by their number.
 Command lines, variables and task output are left out. The times are in UTC.
+
+An update writes there too, in lines that start with `update:`, described under
+[what an update writes to the log](#what-an-update-writes-to-the-log).
 
 The `Logs` tab of the web page shows it, in local time, with new lines as they
 come, and says which folder it is in. The old and new logs are read as one. The

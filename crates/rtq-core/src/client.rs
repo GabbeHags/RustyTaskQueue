@@ -168,7 +168,9 @@ fn last_error(store: &Store) -> Option<String> {
     let mut errors = chunk
         .text
         .lines()
-        .filter_map(|line| line.split_once(' ')?.1.strip_prefix("error "));
+        .filter_map(|line| line.split_once(' ')?.1.strip_prefix("error "))
+        // How an earlier update went is not why this start failed.
+        .filter(|message| !message.starts_with(crate::upgrade::LOGGED));
     errors.next_back().map(str::to_string)
 }
 
@@ -756,7 +758,11 @@ fn add_stopped(store: &Store, mut spec: Spec) -> Result<u64> {
         // Not `eprintln!`, which panics when nobody reads it.
         let _ = writeln!(std::io::stderr(), "rtq: {warning}");
     });
-    note(store, &format!("task {id} added during an update"));
+    note(
+        store,
+        Level::Info,
+        &format!("task {id} added during an update"),
+    );
     // What it waits for may have failed before it was added.
     tasks.insert(id, task);
     for ended in daemon::end_blocked(&mut tasks) {
@@ -766,10 +772,11 @@ fn add_stopped(store: &Store, mut spec: Spec) -> Result<u64> {
 }
 
 /// Puts a line in rtq's own log, which the background process writes otherwise.
-fn note(store: &Store, message: &str) {
+/// Command lines, variables and task output must not be in `message`.
+pub fn note(store: &Store, level: Level, message: &str) {
     let limits = store.config().unwrap_or_default().log_limits();
-    // A task is added whether or not this can be said.
-    let _ = Journal::new(store.log_dir()).write(Level::Info, message, limits, now_ms());
+    // What is done is done whether or not this can be said.
+    let _ = Journal::new(store.log_dir()).write(level, message, limits, now_ms());
 }
 
 /// Why `events` returned.
@@ -1473,6 +1480,10 @@ mod tests {
         for (level, said) in [
             (Level::Error, "first"),
             (Level::Error, "rtq could not start: no port"),
+            (
+                Level::Error,
+                "update: failed, from rtq 0.1.0: an earlier one",
+            ),
             (Level::Info, "no error here"),
         ] {
             journal.write(level, said, limits, 0).unwrap();
