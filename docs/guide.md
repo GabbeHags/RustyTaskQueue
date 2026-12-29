@@ -487,6 +487,7 @@ which has all the numbers.
 | `rtq events` | [Print what happens to the queue](#events), as it happens |
 | `rtq web [--print]` | Open the queue page, or only print its address |
 | `rtq start [--end-update]` | Start the background process |
+| `rtq update --dev` | [Install the newest code on `main`](#updating-rtq) once the running task has ended |
 | `rtq stop [--force] [--clear] [--yes] [--for-update]` | [Stop the background process](#stopping-restarting-and-crashes) once the running task has ended |
 | `rtq config` | Show the settings, each with a description |
 | `rtq config set <key> <value> [--yes]` | Change a setting |
@@ -1048,7 +1049,38 @@ running, so look for them before you add the task again.
 
 ## Updating rtq
 
-To replace the program, `rtq` has to be stopped, and it must stay stopped:
+`rtq update --dev` installs the newest code on `main`, released or not, and
+starts it:
+
+```powershell
+rtq update --dev
+```
+
+1. It builds the new version with `cargo install --git`, so it needs
+   [Rust and a linker](install.md#build-from-source) but no copy of the
+   repository. The queue keeps running meanwhile, and a build that fails changes
+   nothing.
+2. It waits for the running task to finish. No other task starts, and `rtq` then
+   stops.
+3. It puts the new program in place of the one you ran, and starts it. The
+   waiting tasks run.
+
+When the program is already built from the newest commit, nothing is built. A
+replacement that fails leaves the old version in place and running. The old
+program is left beside the new one, as `rtq.old.exe` on Windows and `rtq.old`
+elsewhere, and the next update removes it.
+
+While `rtq` waits for the running task, the update is
+[recorded as below](#while-rtq-is-being-updated). To give it up, press Ctrl+C and
+run `rtq start --end-update`. Do not run `rtq update` from inside a task: it
+would wait for itself.
+
+If `rtq` says that the new version was installed but did not start, run
+`rtq daemon` to see why. The old program is still beside it.
+
+### While rtq is being updated
+
+To replace the program by hand, `rtq` has to be stopped, and it must stay stopped:
 others may add a task at any time, which would start it again.
 `rtq stop --for-update` stops it like `rtq stop` does, and records that it is
 being updated until `rtq start --end-update` starts it again.

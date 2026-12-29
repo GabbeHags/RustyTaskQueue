@@ -935,6 +935,29 @@ mod tests {
     use super::*;
     use crate::model::{Spec, State};
 
+    /// `rtq update` hands the queue of one version to the next, which leaves
+    /// out a task it cannot read without a word. So a field that is added to
+    /// a task needs a default: do not change this text to make the test pass.
+    #[test]
+    fn a_task_saved_by_an_earlier_version_is_still_read() {
+        let folder = crate::testing::Folder::new();
+        folder.write(
+            "tasks/3/task.json",
+            r#"{"id":3,"spec":{"command":["cargo","test"],"shell":false,"cwd":"/w",
+            "name":null,"needs":["cpu"],"estimate_secs":60,"priority":"low","key":"k",
+            "worktree":null,"branch":"main","env":{"A":"b"},"after":2},
+            "state":"queued","submitted_ms":1,"started_ms":null,"finished_ms":null,
+            "exit_code":null,"note":null}"#,
+        );
+        let store = Store {
+            home: folder.path().to_path_buf(),
+        };
+        let task = store.load_tasks().pop().expect("the task is read");
+        assert_eq!((task.id, task.state), (3, State::Queued));
+        assert_eq!(task.spec.command, ["cargo", "test"]);
+        assert_eq!(task.spec.after, Some(2));
+    }
+
     #[test]
     fn every_setting_is_listed_and_its_value_can_be_set() {
         let config = Config::default();

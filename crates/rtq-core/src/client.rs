@@ -69,6 +69,12 @@ pub fn set_config(store: &Store, key: &str, value: &str) -> Result<()> {
 
 /// Returns the background process, starting it if needed.
 pub fn ensure_daemon(store: &Store) -> Result<DaemonInfo> {
+    ensure_daemon_of(store, &std::env::current_exe()?)
+}
+
+/// The same, with the program to start. An update starts the one it has put in
+/// place, which on Linux is not what `current_exe` says any more.
+pub(crate) fn ensure_daemon_of(store: &Store, program: &Path) -> Result<DaemonInfo> {
     if let Some(info) = running_daemon(store) {
         return Ok(info);
     }
@@ -76,7 +82,7 @@ pub fn ensure_daemon(store: &Store) -> Result<DaemonInfo> {
         bail!(update::NOT_STARTED);
     }
     store.config()?;
-    spawn_daemon(store, &[])?;
+    spawn_daemon_of(program, store, &[])?;
     let deadline = Instant::now() + Duration::from_secs(15);
     while deadline.checked_duration_since(Instant::now()).is_some() {
         std::thread::sleep(Duration::from_millis(100));
@@ -157,7 +163,11 @@ pub fn wait_for_others(store: &Store) -> Result<bool> {
 
 /// Starts a background process without waiting for it.
 pub(crate) fn spawn_daemon(store: &Store, more: &[&str]) -> Result<()> {
-    let mut command = Command::new(std::env::current_exe()?);
+    spawn_daemon_of(&std::env::current_exe()?, store, more)
+}
+
+fn spawn_daemon_of(program: &Path, store: &Store, more: &[&str]) -> Result<()> {
+    let mut command = Command::new(program);
     command
         .args(["daemon", "--background"])
         .args(more)
@@ -1503,6 +1513,18 @@ mod tests {
         // It did not say which port it uses, so that one is not applied.
         assert_eq!(restart_pending(store).unwrap(), ["web_port"]);
         assert_eq!(web_url(store).unwrap(), "http://127.0.0.1:4321/");
+    }
+
+    #[test]
+    fn an_update_finds_a_running_rtq_and_does_not_start_another() {
+        use crate::upgrade::{Main, System};
+        let queue = Queue::new("update-finds");
+        let store = &queue.0;
+        serve(store, CONFIG_VERSION, |_| Act::HangUp);
+        assert!(Main::new().running(store));
+        // Nothing has to be started, so the program is not looked at.
+        let none = store.home.join("none");
+        Main::new().start(store, &none).unwrap();
     }
 
     #[test]

@@ -2,7 +2,8 @@
 
 - [Install from a GitHub release](#install-from-a-github-release)
 - [Build from source](#build-from-source)
-- [Update from source](#update-from-source)
+- [Update](#update)
+- [Update from a copy of the repository](#update-from-a-copy-of-the-repository)
 
 ## Install from a GitHub release
 
@@ -36,7 +37,20 @@ that it works:
 rtq --version
 ```
 
-## Update from source
+## Update
+
+```powershell
+rtq update --dev
+```
+
+This builds the newest code on `main`, waits for the running task to finish,
+replaces the program and starts it. Waiting tasks, settings, history and logs are
+kept. See [Updating rtq](guide.md#updating-rtq).
+
+## Update from a copy of the repository
+
+Use these steps to install your own changes, or to update an `rtq` that has no
+`update` command yet.
 
 A running `rtq` keeps its program file locked, so it has to be stopped first.
 `rtq stop --for-update` waits for the running task to finish, and no other task

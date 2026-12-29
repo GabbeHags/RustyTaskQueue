@@ -18,8 +18,8 @@ The [user guide](docs/guide.md) describes everything you need to use it.
 cargo install --path .
 ```
 
-Run `rtq stop --for-update` before installing a new version, because a running
-`rtq` keeps its program file locked, and `rtq start --end-update` after it.
+`rtq update --dev` then installs the newest code on `main`, once the running task
+has ended; see [updating](docs/guide.md#updating-rtq).
 
 [Installing](docs/install.md) has the requirements and each step of building and
 updating.
@@ -50,6 +50,7 @@ rtq list
 | `rtq web` | Open the queue page |
 | `rtq start [--end-update]` | Start the background process |
 | `rtq stop [--force] [--clear] [--yes] [--for-update]` | Stop the background process once the running task has ended |
+| `rtq update --dev` | Install the newest code on `main`, once the running task has ended |
 | `rtq config [set <key> <value>]` | Show or change settings |
 
 Options for `submit` and `run`:

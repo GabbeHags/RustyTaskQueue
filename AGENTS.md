@@ -57,6 +57,7 @@ run the real program are in `tests/cli.rs`.
 | `events.rs` | What happens to the queue, sent to whoever listens |
 | `journal.rs` | rtq's own log: writing, rotating and reading it |
 | `update.rs` | The record that rtq is being updated, and who still runs its program |
+| `upgrade.rs` | `rtq update`: the build, and putting the new program in place of the installed one |
 | `sched.rs` | Which task goes next, and the queue as shown. No side effects |
 | `store.rs` | Files under `~/.rtq`, settings and run time history |
 | `config_version.rs` | The version of the config file's format, migration and backup |
