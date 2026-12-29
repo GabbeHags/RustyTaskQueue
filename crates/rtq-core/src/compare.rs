@@ -399,6 +399,113 @@ mod tests {
         assert!(diff.lines.is_empty());
         assert_eq!(diff.old.unwrap().note, "no copy");
     }
+
+    fn spec(command: &[&str]) -> Spec {
+        Spec {
+            command: command.iter().map(|a| a.to_string()).collect(),
+            ..Spec::default()
+        }
+    }
+
+    fn compared<'a>(task: &'a Task, run_secs: Option<u64>) -> Compared<'a> {
+        Compared {
+            task,
+            waited_secs: 0,
+            run_secs,
+            script: None,
+        }
+    }
+
+    /// The row of that name, as what each task has.
+    fn values<'a>(rows: &'a [Row], name: &str) -> Option<(Option<&'a str>, Option<&'a str>)> {
+        rows.iter()
+            .find(|r| r.name == name)
+            .map(|r| (r.old.as_deref(), r.new.as_deref()))
+    }
+
+    #[test]
+    fn a_comparison_keeps_what_only_one_task_has() {
+        let old = Task::new(
+            1,
+            Spec {
+                branch: Some("main".into()),
+                ..spec(&["make", "test"])
+            },
+        );
+        let mut new = Task::new(
+            2,
+            Spec {
+                shell: true,
+                estimate_secs: Some(60),
+                ..spec(&["make", "all"])
+            },
+        );
+        new.exit_code = Some(3);
+        let comparison = compare(&compared(&old, Some(5)), &compared(&new, None), false);
+
+        let asked = &comparison.asked;
+        assert_eq!(
+            values(asked, "Command"),
+            Some((Some("make test"), Some("--shell make all")))
+        );
+        assert_eq!(values(asked, "Branch"), Some((Some("main"), None)));
+        let estimate = format_secs(60);
+        assert_eq!(
+            values(asked, "--estimate"),
+            Some((None, Some(estimate.as_str())))
+        );
+        assert_eq!(values(asked, "Needs"), None);
+
+        let went = &comparison.went;
+        assert_eq!(values(went, "Exit code"), Some((None, Some("3"))));
+        let ran = format_secs(5);
+        assert_eq!(values(went, "Ran"), Some((Some(ran.as_str()), None)));
+    }
+
+    #[test]
+    fn a_command_split_another_way_is_shown_one_argument_a_line() {
+        let command = |old: &[&str], new: &[&str]| asked(&spec(old), &spec(new), false).remove(0);
+        let split = command(&["a b"], &["a", "b"]);
+        assert_eq!(split.name, "Command, one argument a line");
+        assert_eq!(
+            (split.old.as_deref(), split.new.as_deref(), split.differs),
+            (Some("a b"), Some("a\nb"), true)
+        );
+        assert_eq!(command(&["a b"], &["a b"]).name, "Command");
+        assert_eq!(command(&["a"], &["b"]).name, "Command");
+    }
+
+    #[test]
+    fn a_script_says_which_text_of_it_is_shown() {
+        let mut shown = script(Some("one\n"));
+        assert_eq!(side(&shown).note, "The copy from when the task started.");
+        shown.as_now = true;
+        assert_eq!(
+            side(&shown).note,
+            "The file as it is now, as the task has not started."
+        );
+    }
+
+    #[test]
+    fn called_scripts_are_compared_when_only_one_task_has_them() {
+        let mut caller = script(Some(""));
+        caller.calls = vec![Script {
+            path: "b.sh".into(),
+            ..script(Some(""))
+        }];
+        for (old, new) in [(Some(&caller), None), (None, Some(&caller))] {
+            let diffs = scripts(old, new);
+            let paths: Vec<&str> = diffs
+                .iter()
+                .filter_map(|d| d.old.as_ref().or(d.new.as_ref()))
+                .map(|side| side.path.as_str())
+                .collect();
+            assert_eq!(paths, ["a.sh", "b.sh"]);
+            // Even an empty script differs from none.
+            assert!(diffs.iter().all(|d| d.differs && d.lines.is_empty()));
+        }
+        assert!(scripts(None, None).is_empty());
+    }
 }
 
 #[cfg(test)]
