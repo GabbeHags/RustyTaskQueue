@@ -973,6 +973,8 @@ const programKey = p => '\n' + p.script + ':' + p.line + ':' + p.written;
 
 // Said of what no script names, and shown in italics.
 const SEEN_ONLY = 'Seen in the processes, not in the text of a script.';
+// Said of what the text names only by a variable or from an unknown folder.
+const FOUND = 'The text does not say which this is: found in the processes.';
 
 // The script or program of the selected box, below the graph.
 function showSelected(view) {
@@ -982,6 +984,7 @@ function showSelected(view) {
     const seen = program.seen === null ? 'Not seen to run.' : 'Seen to run:';
     const where = program.seen_only ? program.written + '. ' + SEEN_ONLY : 'Line ' + program.line + ': ' + program.written;
     const parts = [el('p', 'meta', where), el('p', 'meta', seen)];
+    if (program.found) parts.unshift(el('p', 'meta', FOUND));
     if (program.seen !== null) parts.push(el('pre', '', program.seen));
     update({}, panel, parts);
     return;
@@ -990,6 +993,7 @@ function showSelected(view) {
   const parts = script === null ? [] : scriptContents({ ...script, calls: [] });
   const node = view.nodes?.find(n => n.path === view.selected);
   if (node?.seen_only) parts.push(el('p', 'meta', node.path), el('p', 'meta', SEEN_ONLY));
+  if (node?.found != null) parts.push(el('p', 'meta', 'Seen to run: ' + node.found), el('p', 'meta', FOUND));
   update({}, panel, parts);
 }
 
@@ -1101,17 +1105,28 @@ function fillGraph(view, graph) {
   };
   nodes.forEach((n, i) => {
     const [x, y] = places[i];
-    const only = n.seen_only ? '\n' + SEEN_ONLY : '';
-    draw(n.path, n.state, x, y, WIDTH, chain && i === 0 ? 'Command line' : fileName(n.path), howFar(n), (chain && i === 0 ? 'Command line' : n.path) + ': ' + howFar(n) + only, n.seen_only ? ' seen-only' : '');
+    const only = n.seen_only ? '\n' + SEEN_ONLY : n.found != null ? '\n' + FOUND : '';
+    const file = n.found ?? n.path;
+    draw(n.path, n.state, x, y, WIDTH, chain && i === 0 ? 'Command line' : fileName(file), howFar(n), (chain && i === 0 ? 'Command line' : file) + ': ' + howFar(n) + only, n.seen_only || n.found != null ? ' seen-only' : '');
     shown[i].forEach((p, row) => {
       const top = y + (row + 1) * DOWN;
       picture.append(svg('path', { class: 'edge', d: `M${x + 8} ${top - DOWN + HEIGHT} V${top + HEIGHT / 2} H${x + INDENT}` }));
       const how = howFar(p);
-      const title = p.written + ': ' + how + (p.seen === null ? '' : '\nSeen to run: ' + p.seen) + (p.seen_only ? '\n' + SEEN_ONLY : '');
-      draw(programKey(p), p.state, x + INDENT, top, WIDTH - INDENT, p.written, how, title, p.seen_only ? ' program seen-only' : ' program');
+      const title = p.written + ': ' + how + (p.seen === null ? '' : '\nSeen to run: ' + p.seen) + (p.seen_only ? '\n' + SEEN_ONLY : p.found ? '\n' + FOUND : '');
+      draw(programKey(p), p.state, x + INDENT, top, WIDTH - INDENT, p.written, how, title, p.seen_only || p.found ? ' program seen-only' : ' program');
     });
   });
-  box.querySelector('div').replaceChildren(picture);
+  // Boxes added above the selected one would push it away from where it was
+  // being looked at, so the view moves along with it.
+  const area = box.querySelector('div');
+  const pressed = within => within.querySelector('.node[aria-pressed=true] rect');
+  const was = pressed(area);
+  const [left, top] = [area.scrollLeft, area.scrollTop];
+  area.replaceChildren(picture);
+  const is = pressed(area);
+  const moved = side => was && is ? is.getAttribute(side) - was.getAttribute(side) : 0;
+  area.scrollLeft = left + moved('x');
+  area.scrollTop = top + moved('y');
   refocus?.focus({ preventScroll: true });
   showSelected(view);
 }

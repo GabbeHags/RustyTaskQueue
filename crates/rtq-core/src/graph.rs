@@ -46,6 +46,10 @@ pub struct Node {
     /// No text names it: only the processes show that it ran.
     #[serde(default)]
     pub seen_only: bool,
+    /// The file that the processes show a call ran, where the text does not
+    /// say which it is. `path` stays what the text has.
+    #[serde(default)]
+    pub found: Option<String>,
 }
 
 /// The first node is the script of the task.
@@ -81,6 +85,10 @@ pub(crate) struct File {
     spawned: bool,
     /// Only the processes show it.
     seen_only: bool,
+    /// The text does not say which file it is.
+    unresolved: bool,
+    /// What a process shows the file to be, then.
+    found: Option<String>,
 }
 
 /// When something of a script ran; no end while it still does.
@@ -114,6 +122,11 @@ pub(crate) fn key(path: &str) -> String {
 
 fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The last part of a path, as it is compared.
+pub(crate) fn file_name_key(path: &str) -> String {
+    file_name(&key(path)).to_string()
 }
 
 /// A program by its name alone: a script may give it without the folder.
@@ -309,6 +322,7 @@ fn node(path: &str) -> Node {
         expected_ms: None,
         expected_at_least: false,
         seen_only: false,
+        found: None,
     }
 }
 
@@ -326,6 +340,9 @@ fn collect(
             key: name,
             path: script.path.clone(),
             text: script.text.clone(),
+            unresolved: script.unresolved(),
+            // Filled in from the processes once the task had ended.
+            found: (script.note.as_deref() == Some(script::FOUND)).then(|| script.path.clone()),
             ..File::default()
         });
         nodes.push(node(&script.path));
@@ -487,6 +504,45 @@ pub(crate) fn can_name(written: &str, file: &str) -> bool {
     true
 }
 
+/// Fills in the calls whose file the text does not tell: each for which the
+/// processes show just one file that it can have named. Where two could be
+/// meant, neither is taken.
+fn resolve(tree: &Tree, ctx: &Ctx, files: &mut [File]) {
+    let mut fitting: Vec<HashMap<String, String>> = vec![HashMap::new(); files.len()];
+    for process in &tree.processes {
+        let by_shell = process.parent.is_some_and(|at| {
+            let name = &tree.processes[at].name;
+            is_shell(name) || is_wrapper(name)
+        });
+        let words = arguments(&process.command);
+        if !by_shell || runs_script(&words, ctx, files).is_some() {
+            continue;
+        }
+        let Some(word) = script_word(&process.command, &words, ctx) else {
+            continue;
+        };
+        let file = key(&word);
+        let mut can =
+            (0..files.len()).filter(|&i| files[i].unresolved && can_name(&files[i].key, &file));
+        if let (Some(one), None) = (can.next(), can.next()) {
+            fitting[one].insert(file, word);
+        }
+    }
+    for (file, words) in files.iter_mut().zip(fitting) {
+        if words.len() == 1 {
+            file.found = words.into_values().next();
+        }
+    }
+}
+
+/// The call that was filled in with what a process runs.
+fn runs_found(command: &str, words: &[String], ctx: &Ctx, files: &[File]) -> Option<usize> {
+    let file = key(&script_word(command, words, ctx)?);
+    files
+        .iter()
+        .position(|f| f.found.as_deref().map(key).as_ref() == Some(&file))
+}
+
 /// What the processes of a task show.
 struct Observed<'a> {
     /// For each script.
@@ -529,7 +585,10 @@ fn observe<'a>(
         let span = (process.started_ms, process.ended_ms.or(task.finished_ms));
         let words = arguments(&process.command);
         // The first process is the task itself.
-        let mut script = process.parent.and_then(|_| runs_script(&words, ctx, files));
+        let mut script = process.parent.and_then(|_| {
+            runs_script(&words, ctx, files)
+                .or_else(|| runs_found(&process.command, &words, ctx, files))
+        });
         // The task's own process is one too, when it is no shell: `sh` may
         // become the last program of its script.
         let by_shell = process.parent.map_or(!shell, |at| shells[at]);
@@ -574,6 +633,8 @@ fn observe<'a>(
                 command: &process.command,
                 span,
                 under: above,
+                stray: false,
+                script: None,
             };
             untold.push((at, program));
         }
@@ -585,14 +646,25 @@ fn observe<'a>(
                     && (script::in_words(&words, Dialect::Direct, ctx).is_some()
                         || programs::batch_file(&process.command).is_some())),
         );
-        // The line that runs a script which only the processes show is a line
-        // like any other.
-        if by_shell && !outside && (script.is_none() || added) && unread.is_none() {
+        // The line that runs a script may not say which one, and is then filled
+        // in like a line that runs a program.
+        if by_shell && !outside && unread.is_none() {
             ran.push(Ran {
                 name: &process.name,
                 command: &process.command,
                 span,
                 under: above,
+                // A program of its own, which may get a box though no line
+                // is it. Shells are not: what they run is shown.
+                stray: process.parent.is_some()
+                    && script.is_none()
+                    && !is_shell(&process.name)
+                    && !(is_wrapper(&process.name) && parents.contains(&shells.len()))
+                    && script_word(&process.command, &words, ctx).is_none(),
+                script: script
+                    .filter(|_| !added)
+                    .and_then(|_| script_word(&process.command, &words, ctx))
+                    .map(|word| file_name_key(&word)),
             });
         }
         if let Some(script) = script {
@@ -663,13 +735,19 @@ pub(crate) fn build_chain(
         mut ran,
         untold,
     } = match tree {
-        Some(tree) => observe(tree, task, &ctx, &mut files, &mut edges, !steps.is_empty()),
+        Some(tree) => {
+            resolve(tree, &ctx, &mut files);
+            observe(tree, task, &ctx, &mut files, &mut edges, !steps.is_empty())
+        }
         None => Observed {
             seen: files.iter().map(|_| Seen::default()).collect(),
             ran: Vec::new(),
             untold: Vec::new(),
         },
     };
+    for (node, file) in nodes.iter_mut().zip(&files) {
+        node.found = file.found.clone();
+    }
     for file in &files[nodes.len()..] {
         nodes.push(Node {
             seen_only: file.seen_only,
@@ -842,8 +920,7 @@ pub(crate) fn build_chain(
         &progressed,
         task.state == State::Succeeded,
     );
-    commands.extend(programs::boxes(&sources, &ctx, &ran, &progressed));
-    commands.extend(programs::seen_boxes(&untold, &progressed));
+    commands.extend(programs::boxes(&sources, &ctx, &ran, &untold, &progressed));
     for node in &mut nodes {
         let found = task.script_estimates.iter().find(|e| e.path == node.path);
         if let Some(estimate) = found.filter(|e| e.complete || e.ms > 0) {
@@ -980,6 +1057,206 @@ mod tests {
                 format!("{name} {:?} {}{ran}", n.state, n.runs)
             })
             .collect()
+    }
+
+    #[test]
+    fn a_name_with_a_variable_or_an_unknown_folder_can_be_several_files() {
+        for (written, file, can) in [
+            ("scripts/build.ps1", "w/sub/scripts/build.ps1", true),
+            ("scripts/build.ps1", "w/scripts/test.ps1", false),
+            ("scripts/build.ps1", "w/other/build.ps1", false),
+            ("scripts/build.ps1", "build.ps1", false),
+            ("./build.ps1", "w/build.ps1", true),
+            ("../x/build.ps1", "w/x/build.ps1", true),
+            ("$dir/build.ps1", "w/build.ps1", true),
+            ("%dir%/build.ps1", "w/build.ps1", true),
+            ("w/$name.ps1", "w/build.ps1", true),
+            ("w/$name.ps1", "w/build.cmd", false),
+            ("!name!.cmd", "w/build.cmd", true),
+            ("~/build.sh", "home/me/build.sh", true),
+        ] {
+            assert_eq!(can_name(written, file), can, "{written} {file}");
+        }
+    }
+
+    fn unresolved(path: &str) -> File {
+        File {
+            key: key(path),
+            path: path.into(),
+            unresolved: true,
+            ..File::default()
+        }
+    }
+
+    /// What is filled in for each of these calls, with these processes below a
+    /// shell.
+    fn filled(calls: &[&str], processes: &[&str]) -> Vec<Option<String>> {
+        let mut files: Vec<File> = calls.iter().map(|path| unresolved(path)).collect();
+        let mut list = vec![(None, "cmd /c job.cmd", 0, None)];
+        list.extend(processes.iter().map(|&p| (Some(0), p, 1, None)));
+        let ctx = script::context(&task(State::Running).spec);
+        resolve(&tree(&list), &ctx, &mut files);
+        files.into_iter().map(|f| f.found).collect()
+    }
+
+    #[test]
+    fn a_call_is_filled_in_only_when_one_file_can_be_meant() {
+        let run = "powershell -File sub/a.ps1";
+        let found = Some("sub/a.ps1".to_string());
+        assert_eq!(filled(&["$x/a.ps1"], &[run]), std::slice::from_ref(&found));
+        // Run twice, it is still one file.
+        assert_eq!(
+            filled(&["$x/a.ps1"], &[run, run]),
+            std::slice::from_ref(&found)
+        );
+        // Two calls that could be it, or two files that it could be.
+        assert_eq!(filled(&["$x/a.ps1", "$y/a.ps1"], &[run]), [None, None]);
+        let other = "powershell -File other/a.ps1";
+        assert_eq!(filled(&["$x/a.ps1"], &[run, other]), [None]);
+        // A process that runs no script fills in nothing.
+        assert_eq!(filled(&["$x/a.ps1"], &["cargo build"]), [None]);
+        // A batch file is known by what `cmd` was started to run.
+        assert_eq!(
+            filled(&["$x/b.cmd"], &["cmd /c sub\\b.cmd"]),
+            [Some("sub\\b.cmd".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_wrapper_fills_in_a_call_and_only_an_unknown_one() {
+        let ctx = script::context(&task(State::Running).spec);
+        let tree = tree(&[
+            (None, "cmd /c job.cmd", 0, None),
+            (Some(0), "timeout 5", 1, None),
+            (Some(1), "powershell -File sub/a.ps1", 2, None),
+        ]);
+        let mut files = vec![unresolved("$x/a.ps1")];
+        resolve(&tree, &ctx, &mut files);
+        assert_eq!(files[0].found.as_deref(), Some("sub/a.ps1"));
+        // A file that the text does name is never taken for another.
+        files[0].unresolved = false;
+        files[0].found = None;
+        resolve(&tree, &ctx, &mut files);
+        assert_eq!(files[0].found, None);
+    }
+
+    #[test]
+    fn only_a_program_of_its_own_may_get_a_box_without_a_line() {
+        let tree = tree(&[
+            (None, "cargo test", 0, None),
+            (Some(0), "cmd /c build", 1, None),
+        ]);
+        let ctx = script::context(&task(State::Running).spec);
+        let strays = |tree: &Tree| {
+            let mut files = vec![File::default()];
+            let observed = observe(
+                tree,
+                &task(State::Running),
+                &ctx,
+                &mut files,
+                &mut Vec::new(),
+                false,
+            );
+            let ran = observed.ran.iter();
+            ran.map(|p| (p.command.to_string(), p.stray))
+                .collect::<Vec<_>>()
+        };
+        // Neither the task's own process nor a shell below it.
+        assert!(strays(&tree).iter().all(|(_, stray)| !stray));
+        let below = self::tree(&[
+            (None, "cmd /c job.cmd", 0, None),
+            (Some(0), "make all", 1, None),
+            (Some(0), "cmd", 1, None),
+            (Some(0), "timeout 5", 1, None),
+            (Some(0), "env", 1, None),
+            (Some(4), "make", 2, None),
+            (Some(0), "powershell -File x.ps1", 3, None),
+        ]);
+        let stray: Vec<String> = strays(&below)
+            .into_iter()
+            .filter_map(|(command, stray)| stray.then_some(command))
+            .collect();
+        // `timeout` with nothing below it is a program, `env` with something
+        // below is only its wrapper.
+        assert_eq!(stray, ["make all", "timeout 5", "make"]);
+    }
+
+    #[test]
+    fn a_path_is_compared_by_its_last_part() {
+        assert_eq!(file_name_key("w\\sub/a.ps1"), "a.ps1");
+        assert_eq!(file_name_key("a.ps1"), "a.ps1");
+    }
+
+    #[test]
+    fn a_script_found_once_the_task_ended_is_marked_as_from_the_processes() {
+        let mut found = script("w/sub/a.ps1", "zq", Vec::new());
+        found.note = Some(script::FOUND.into());
+        let other = script("w/b.ps1", "zr", Vec::new());
+        let job = script("w/job.ps1", "", vec![found, other]);
+        let graph = build(&job, None, &task(State::Succeeded), 500);
+        let marked: Vec<Option<&str>> = graph.nodes.iter().map(|n| n.found.as_deref()).collect();
+        assert_eq!(marked, [None, Some("w/sub/a.ps1"), None]);
+    }
+
+    #[test]
+    fn only_what_a_shell_started_fills_in_a_call() {
+        let mut files = vec![unresolved("$x/$name.ps1")];
+        let tree = tree(&[
+            (None, "cmd /c job.cmd", 0, None),
+            (Some(0), "make", 1, None),
+            (Some(1), "powershell -File a.ps1", 2, None),
+        ]);
+        let ctx = script::context(&task(State::Running).spec);
+        resolve(&tree, &ctx, &mut files);
+        assert_eq!(files[0].found, None);
+    }
+
+    #[test]
+    fn a_call_after_a_change_of_folder_is_filled_in_while_the_task_runs() {
+        let folder = Folder::new(
+            "moved",
+            &[("job.ps1", "Set-Location sub\npowershell -File deep.ps1\n")],
+        );
+        let mut task = task(State::Running);
+        task.spec.command = ["powershell", "-File", "job.ps1"]
+            .map(String::from)
+            .to_vec();
+        task.spec.cwd = folder.0.display().to_string();
+        let script = script::read(&task.spec, false).unwrap();
+        let root = (None, "powershell -File job.ps1", 0, None);
+        let child = (Some(0), "powershell -File deep.ps1", 10, None);
+
+        let graph = build(&script, Some(&tree(&[root])), &task, 500);
+        assert_eq!(graph.nodes[1].found, None);
+        assert_eq!(graph.nodes[1].state, Progress::NotStarted);
+
+        let graph = build(&script, Some(&tree(&[root, child])), &task, 500);
+        assert_eq!(graph.nodes.len(), 2);
+        assert_eq!(graph.nodes[1].found.as_deref(), Some("deep.ps1"));
+        assert_eq!(graph.nodes[1].path, "deep.ps1");
+        assert_eq!(graph.nodes[1].state, Progress::Running);
+    }
+
+    #[test]
+    fn a_line_that_does_not_name_its_script_is_done_once_the_script_ran() {
+        let job = script(
+            "w/job.ps1",
+            "powershell -File $env:NEXT\npowershell -File other.ps1",
+            vec![script("w/other.ps1", "zq", Vec::new())],
+        );
+        let ran = tree(&[
+            (None, "powershell -File job.ps1", 0, Some(100)),
+            (Some(0), "powershell -File other.ps1", 1, Some(2)),
+        ]);
+        let graph = build(&job, Some(&ran), &task(State::Succeeded), 500);
+        // The line that names it is its arrow, and no box of the other line.
+        assert_eq!(graph.programs[0].state, Progress::Skipped);
+        let ran = tree(&[
+            (None, "powershell -File job.ps1", 0, Some(100)),
+            (Some(0), "powershell -File next.ps1", 1, Some(2)),
+        ]);
+        let graph = build(&job, Some(&ran), &task(State::Succeeded), 500);
+        assert_eq!(graph.programs[0].state, Progress::Done);
     }
 
     #[test]
@@ -2010,6 +2287,135 @@ mod properties {
         ) {
             let line: Vec<String> = given.iter().map(|argument| quoted(argument)).collect();
             prop_assert_eq!(arguments(&line.join(&gap)), given);
+        }
+    }
+}
+
+/// What the processes add to the graph of a running task.
+#[cfg(test)]
+mod live_properties {
+    use proptest::prelude::*;
+
+    use super::tests::task;
+    use super::{Graph, Progress, build};
+    use crate::model::State;
+    use crate::processes::{Entry, Tree};
+    use crate::script;
+
+    /// One line of a PowerShell script whose text does not tell what runs.
+    #[derive(Clone, Copy, Debug)]
+    enum Line {
+        /// A script, from a folder the text does not tell.
+        Moved,
+        /// A program whose name is in a variable.
+        Variable,
+        /// Nothing in the script: what some other thing made it start.
+        Unlisted,
+    }
+
+    fn line() -> impl Strategy<Value = Line> {
+        prop_oneof![
+            Just(Line::Moved),
+            Just(Line::Variable),
+            Just(Line::Unlisted)
+        ]
+    }
+
+    fn entry(parent: Option<usize>, command: &str, start: u64) -> Entry {
+        Entry {
+            pid: 1,
+            parent,
+            name: command.split(' ').next().unwrap_or_default().into(),
+            command: command.into(),
+            started_ms: start,
+            ended_ms: parent.map(|_| start + 1),
+            left_running: false,
+        }
+    }
+
+    /// What names each box, which the page goes by to keep one selected.
+    fn boxes(graph: &Graph) -> Vec<String> {
+        let nodes = graph.nodes.iter().map(|n| n.path.clone());
+        let programs = graph
+            .programs
+            .iter()
+            .map(|p| format!("{}:{}:{}", p.script, p.line, p.written));
+        nodes.chain(programs).collect()
+    }
+
+    proptest! {
+        /// As the processes are seen one by one: what each shows is filled in,
+        /// marked as coming from them, and no box that was there goes away.
+        #[test]
+        fn each_process_adds_to_the_graph(
+            lines in proptest::collection::vec((line(), any::<bool>()), 1..7),
+        ) {
+            let mut text = String::from("Set-Location sub\n");
+            let mut processes = vec![entry(None, "powershell -File job.ps1", 0)];
+            for (at, (line, ran)) in lines.iter().enumerate() {
+                let (written, command) = match line {
+                    Line::Moved => (
+                        format!("powershell -File part{at}.ps1"),
+                        format!("powershell -File part{at}.ps1"),
+                    ),
+                    Line::Variable => (format!("& $tool{at} -k{at}"), format!("zq{at} -k{at}")),
+                    Line::Unlisted => (String::new(), format!("extra{at} -v")),
+                };
+                text.push_str(&written);
+                text.push('\n');
+                if *ran {
+                    processes.push(entry(Some(0), &command, 10 + 2 * at as u64));
+                }
+            }
+            let mut task = task(State::Running);
+            task.spec.command = ["powershell", "-File", "job.ps1"].map(String::from).to_vec();
+            let folder = std::env::temp_dir().join(format!("rtq-live-{}", std::process::id()));
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("job.ps1"), &text).unwrap();
+            task.spec.cwd = folder.display().to_string();
+            let script = script::read(&task.spec, false).unwrap();
+            std::fs::remove_dir_all(&folder).unwrap();
+
+            let mut before: Vec<String> = Vec::new();
+            let mut graph = Graph::default();
+            for seen in 1..=processes.len() {
+                let tree = Tree {
+                    processes: processes[..seen].to_vec(),
+                    ..Tree::default()
+                };
+                graph = build(&script, Some(&tree), &task, 500);
+                let now = boxes(&graph);
+                for one in &before {
+                    prop_assert!(now.contains(one), "{one} went away\n{text}");
+                }
+                before = now;
+            }
+
+            for (at, (line, ran)) in lines.iter().enumerate() {
+                match line {
+                    Line::Moved => {
+                        let path = format!("part{at}.ps1");
+                        let node = graph.nodes.iter().find(|n| n.path == path);
+                        prop_assert!(node.is_some(), "{text}");
+                        let node = node.unwrap();
+                        prop_assert_eq!(node.found.is_some(), *ran, "{}", text);
+                        prop_assert_eq!(node.state == Progress::Done, *ran, "{}", text);
+                    }
+                    Line::Variable => {
+                        let end = format!("-k{at}");
+                        let program = graph.programs.iter().find(|p| p.written.ends_with(&end));
+                        prop_assert!(program.is_some(), "{text}");
+                        let program = program.unwrap();
+                        prop_assert_eq!(program.found, *ran, "{}", text);
+                        prop_assert_eq!(program.state == Progress::Done, *ran, "{}", text);
+                    }
+                    Line::Unlisted => {
+                        let name = format!("extra{at}");
+                        let program = graph.programs.iter().find(|p| p.written.starts_with(&name));
+                        prop_assert_eq!(program.is_some_and(|p| p.seen_only), *ran, "{}", text);
+                    }
+                }
+            }
         }
     }
 }

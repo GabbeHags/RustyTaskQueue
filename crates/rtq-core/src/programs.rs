@@ -50,6 +50,10 @@ pub struct Program {
     /// `line` is 0.
     #[serde(default)]
     pub seen_only: bool,
+    /// The line does not say which program it runs, and the processes showed
+    /// it.
+    #[serde(default)]
+    pub found: bool,
 }
 
 /// One argument as a script has it.
@@ -83,6 +87,11 @@ pub(crate) struct Ran<'a> {
     pub span: Span,
     /// The script that a process above it was started to run.
     pub under: Option<usize>,
+    /// Whether it gets a box of its own when it is no line of the scripts.
+    pub stray: bool,
+    /// The file name of the script it runs, if that has a box of its own. It is
+    /// then a line only where the line does not say which script it starts.
+    pub script: Option<String>,
 }
 
 /// What the lines of one script need.
@@ -613,7 +622,13 @@ fn written(words: &[String], folder: &str) -> String {
 }
 
 /// The lines of one script that run a program.
-pub(crate) fn read(source: &Source, ctx: &Ctx, functions: &HashSet<String>) -> Vec<Line> {
+/// `called` gets the file names of the scripts that the lines start by name.
+pub(crate) fn read(
+    source: &Source,
+    ctx: &Ctx,
+    functions: &HashSet<String>,
+    called: &mut HashSet<String>,
+) -> Vec<Line> {
     let mut found = Vec::new();
     let path = Path::new(source.path);
     let Some(text) = source.text else {
@@ -651,7 +666,11 @@ pub(crate) fn read(source: &Source, ctx: &Ctx, functions: &HashSet<String>) -> V
                 words.drain(..before);
             }
             // A script has a box of its own.
-            if words.is_empty() || script::in_words(&words, dialect, &ctx).is_some() {
+            if words.is_empty() {
+                continue;
+            }
+            if let Some(target) = script::in_words(&words, dialect, &ctx) {
+                called.insert(graph::file_name_key(&target.word));
                 continue;
             }
             let inner = wrappers::inner(&words, dialect);
@@ -780,8 +799,14 @@ struct Found {
     maybe: bool,
 }
 
-/// Gives each process to the line that it is taken to be.
-fn assign(lines: &[(usize, Line)], processes: &[Ran]) -> Vec<Found> {
+/// Gives each process to the line that it is taken to be, and says which are no
+/// line at all.
+fn assign<'a, 'b>(
+    lines: &[(usize, Line)],
+    processes: &'b [Ran<'a>],
+    called: &HashSet<String>,
+) -> (Vec<Found>, Vec<&'b Ran<'a>>) {
+    let mut strays = Vec::new();
     let mut found: Vec<Found> = lines.iter().map(|_| Found::default()).collect();
     // The line of each script that was last seen to run.
     let mut last = std::collections::HashMap::new();
@@ -803,17 +828,47 @@ fn assign(lines: &[(usize, Line)], processes: &[Ran]) -> Vec<Found> {
             words = graph::arguments(process.command);
             candidates = named("cmd");
         }
+        let fits = |i: usize| !words.is_empty() && matches(&lines[i].1.args, &words[1..]);
+        // A line with a variable for the program's name is filled in by what
+        // fits the arguments it does name, when no line with that name does.
+        if !candidates.iter().any(|&i| fits(i)) {
+            let unnamed: Vec<usize> = (0..lines.len())
+                .filter(|&i| {
+                    let (script, line) = &lines[i];
+                    line.name.is_none()
+                        && !line.elsewhere
+                        && process.under.is_none_or(|under| under == *script)
+                        && line.args.iter().any(|w| matches!(w, Word::Is(_)))
+                        && fits(i)
+                })
+                .collect();
+            if !unnamed.is_empty() {
+                candidates = unnamed;
+            }
+        }
+        if let Some(script) = &process.script {
+            if called.contains(script) {
+                continue;
+            }
+            candidates.retain(|&i| {
+                let open = lines[i].1.args.iter().any(|w| !matches!(w, Word::Is(_)));
+                open && fits(i)
+            });
+            if candidates.is_empty() {
+                continue;
+            }
+        }
+        if candidates.is_empty() {
+            strays.push(process);
+            continue;
+        }
         // What runs under another script's process is that script's.
         if let Some(under) = process.under
             && candidates.iter().any(|&i| lines[i].0 == under)
         {
             candidates.retain(|&i| lines[i].0 == under);
         }
-        let fitting: Vec<usize> = candidates
-            .iter()
-            .copied()
-            .filter(|&i| !words.is_empty() && matches(&lines[i].1.args, &words[1..]))
-            .collect();
+        let fitting: Vec<usize> = candidates.iter().copied().filter(|&i| fits(i)).collect();
         // The line that says the most about its arguments.
         let said = |i: usize| {
             let args = &lines[i].1.args;
@@ -845,11 +900,12 @@ fn assign(lines: &[(usize, Line)], processes: &[Ran]) -> Vec<Found> {
         last.insert(script, line);
         let open = lines[line].1.args.iter().any(|w| !matches!(w, Word::Is(_)));
         let here = &mut found[line];
-        here.guessed |= best.len() > 1 || (open && most == Some(0));
+        let unnamed = lines[line].1.name.is_none();
+        here.guessed |= unnamed || best.len() > 1 || (open && most == Some(0));
         here.spans.push(process.span);
         here.seen = Some(process.command.to_string());
     }
-    found
+    (found, strays)
 }
 
 /// Where the task has got to, as far as it matters to a box.
@@ -862,25 +918,25 @@ pub(crate) struct Progressed {
     pub now: u64,
 }
 
-/// A box for each line of the scripts that runs a program.
+/// A box for each line of the scripts that runs a program, and one for each
+/// program that was seen to run and is no line. `untold` are those of scripts
+/// whose text is not there, each with the script.
 pub(crate) fn boxes(
     sources: &[Source],
     ctx: &Ctx,
     processes: &[Ran],
+    untold: &[(usize, Ran)],
     task: &Progressed,
 ) -> Vec<Program> {
     let names = functions(sources);
-    let lines: Vec<(usize, Line)> = sources
-        .iter()
-        .enumerate()
-        .flat_map(|(script, source)| {
-            read(source, ctx, &names)
-                .into_iter()
-                .map(move |line| (script, line))
-        })
-        .collect();
-    let found = assign(&lines, processes);
-    let programs: Vec<(Program, Vec<Span>)> = lines
+    let mut called = HashSet::new();
+    let mut lines: Vec<(usize, Line)> = Vec::new();
+    for (script, source) in sources.iter().enumerate() {
+        let read = read(source, ctx, &names, &mut called);
+        lines.extend(read.into_iter().map(|line| (script, line)));
+    }
+    let (found, strays) = assign(&lines, processes, &called);
+    let mut programs: Vec<(Program, Vec<Span>)> = lines
         .iter()
         .zip(found)
         .enumerate()
@@ -919,6 +975,7 @@ pub(crate) fn boxes(
             let ran_ms =
                 (!here.spans.is_empty()).then(|| graph::covered(here.spans.clone(), task.now));
             let program = Program {
+                found: line.name.is_none() && !here.spans.is_empty(),
                 script: *script,
                 line: line.number,
                 written: line.written.clone(),
@@ -934,6 +991,15 @@ pub(crate) fn boxes(
             (program, here.spans)
         })
         .collect();
+    // A script without a text has no lines to miss: what it ran is in `untold`.
+    let strays = strays.into_iter().filter(|p| p.stray).filter_map(|p| {
+        let script = p.under.unwrap_or(0);
+        sources[script].text.is_some().then_some((script, p))
+    });
+    let untold = untold.iter().map(|(script, p)| (*script, p));
+    programs.extend(seen(untold.chain(strays), task));
+    // Stable, so that the lines of a script stay before what no line is.
+    programs.sort_by_key(|p| p.0.script);
     fold(programs, task.now)
 }
 
@@ -988,14 +1054,21 @@ fn fold(programs: Vec<(Program, Vec<Span>)>, now: u64) -> Vec<Program> {
             more: folded.len() as u32,
             calls: None,
             seen_only: folded.iter().all(|p| p.0.seen_only),
+            found: false,
         });
     }
     shown
 }
 
-/// A box for each program that was seen to run under a script whose text is not
-/// there, with all its runs.
-pub(crate) fn seen_boxes(processes: &[(usize, Ran)], task: &Progressed) -> Vec<Program> {
+/// A box for each program that was seen to run and no text names, with all its
+/// runs, each under its script.
+fn seen<'a, 'b>(
+    processes: impl Iterator<Item = (usize, &'b Ran<'a>)>,
+    task: &Progressed,
+) -> Vec<(Program, Vec<Span>)>
+where
+    'a: 'b,
+{
     let mut programs: Vec<(Program, Vec<Span>)> = Vec::new();
     for (script, process) in processes {
         let mut words = command(process.command);
@@ -1009,10 +1082,10 @@ pub(crate) fn seen_boxes(processes: &[(usize, Ran)], task: &Progressed) -> Vec<P
         let written = written(&words, "");
         let found = programs
             .iter()
-            .position(|(p, _)| p.script == *script && p.written == written);
+            .position(|(p, _)| p.script == script && p.written == written);
         let found = found.unwrap_or_else(|| {
             let program = Program {
-                script: *script,
+                script,
                 line: 0,
                 written,
                 seen: None,
@@ -1023,6 +1096,7 @@ pub(crate) fn seen_boxes(processes: &[(usize, Ran)], task: &Progressed) -> Vec<P
                 more: 0,
                 calls: None,
                 seen_only: true,
+                found: false,
             };
             programs.push((program, Vec::new()));
             programs.len() - 1
@@ -1036,8 +1110,7 @@ pub(crate) fn seen_boxes(processes: &[(usize, Ran)], task: &Progressed) -> Vec<P
             program.state = Progress::Running;
         }
     }
-    programs.sort_by_key(|p| p.0.script);
-    fold(programs, task.now)
+    programs
 }
 
 #[cfg(test)]
@@ -1052,7 +1125,7 @@ mod tests {
             state: Progress::Done,
         };
         let ctx = script::context(&crate::model::Spec::default());
-        let written: Vec<String> = read(&source, &ctx, &HashSet::new())
+        let written: Vec<String> = read(&source, &ctx, &HashSet::new(), &mut HashSet::new())
             .into_iter()
             .map(|line| line.written)
             .collect();
@@ -1202,10 +1275,15 @@ mod tests {
     /// The name of each program box of one script, `None` when not known.
     fn names_from(path: &str, text: &str) -> Vec<Option<String>> {
         let source = source(path, text);
-        read(&source, &script::context(&Spec::default()), &HashSet::new())
-            .into_iter()
-            .map(|line| line.name)
-            .collect()
+        read(
+            &source,
+            &script::context(&Spec::default()),
+            &HashSet::new(),
+            &mut HashSet::new(),
+        )
+        .into_iter()
+        .map(|line| line.name)
+        .collect()
     }
 
     #[test]
@@ -1302,10 +1380,15 @@ mod tests {
     fn read_from(path: &str, text: &str) -> Vec<String> {
         let source = source(path, text);
         let names = functions(std::slice::from_ref(&source));
-        read(&source, &script::context(&Spec::default()), &names)
-            .into_iter()
-            .map(|line| line.written)
-            .collect()
+        read(
+            &source,
+            &script::context(&Spec::default()),
+            &names,
+            &mut HashSet::new(),
+        )
+        .into_iter()
+        .map(|line| line.written)
+        .collect()
     }
 
     fn ran(command: &str, start: u64, end: u64) -> Ran<'_> {
@@ -1314,6 +1397,8 @@ mod tests {
             command,
             span: (start, Some(end)),
             under: None,
+            stray: false,
+            script: None,
         }
     }
 
@@ -1326,11 +1411,130 @@ mod tests {
     };
 
     fn found(sources: &[Source], processes: &[Ran], task: &Progressed) -> Vec<Program> {
-        boxes(sources, &script::context(&Spec::default()), processes, task)
+        let ctx = script::context(&Spec::default());
+        boxes(sources, &ctx, processes, &[], task)
     }
 
     fn states(programs: &[Program]) -> Vec<(Progress, u32)> {
         programs.iter().map(|p| (p.state, p.runs)).collect()
+    }
+
+    #[test]
+    fn a_line_with_a_variable_for_a_name_is_found_by_its_arguments() {
+        let sources = [Source {
+            path: "job.ps1",
+            text: Some("zq -n 3\n& $tool -n 20\nzq -n 40"),
+            state: Progress::Done,
+        }];
+        let found = found(&sources, &[ran("zq -n 20", 1, 2)], &ENDED);
+        assert_eq!(
+            states(&found),
+            [
+                (Progress::Skipped, 0),
+                (Progress::Done, 1),
+                (Progress::Skipped, 0)
+            ]
+        );
+        assert!(found[1].found && found[1].guessed);
+        assert!(!found[0].found && !found[2].found);
+    }
+
+    #[test]
+    fn a_program_that_is_no_line_gets_a_box_only_as_a_program_of_its_own() {
+        let sources = [Source {
+            path: "job.ps1",
+            text: Some("zq"),
+            state: Progress::Done,
+        }];
+        let mut own = ran("other -x", 1, 2);
+        own.stray = true;
+        let found = found(&sources, &[own, ran("shell -x", 1, 2)], &ENDED);
+        let written: Vec<&str> = found.iter().map(|p| p.written.as_str()).collect();
+        assert_eq!(written, ["zq", "other -x"]);
+        assert!(found[1].seen_only && found[1].line == 0);
+    }
+
+    #[test]
+    fn a_process_of_a_script_is_a_line_only_where_the_script_is_not_named() {
+        let text = "powershell -File $next\npowershell -Command Get-Date";
+        let sources = [Source {
+            path: "job.ps1",
+            text: Some(text),
+            state: Progress::Done,
+        }];
+        let mut child = ran("powershell -File a.ps1", 1, 2);
+        child.script = Some("a.ps1".into());
+        let found = found(&sources, &[child], &ENDED);
+        assert_eq!(found[0].state, Progress::Done);
+        assert_eq!(found[1].state, Progress::Skipped);
+    }
+
+    /// A line of a script with no name it is known by.
+    fn open_line(args: &[Word]) -> Line {
+        Line {
+            number: 1,
+            written: String::new(),
+            name: None,
+            args: args.to_vec(),
+            elsewhere: false,
+        }
+    }
+
+    /// Whether a process is given to a line, the first script's.
+    fn given(line: Line, process: Ran) -> bool {
+        let (found, _) = assign(&[(0, line)], &[process], &HashSet::new());
+        !found[0].spans.is_empty()
+    }
+
+    #[test]
+    fn a_line_without_a_name_takes_only_what_it_can_have_run() {
+        let a = || Word::Is("-a".into());
+        let run = || ran("zq -a", 1, 2);
+        assert!(given(open_line(&[a()]), run()));
+        let mut named = open_line(&[a()]);
+        named.name = Some("other".into());
+        assert!(!given(named, run()));
+        let mut away = open_line(&[a()]);
+        away.elsewhere = true;
+        assert!(!given(away, run()));
+        // With no argument of its own, anything could be it.
+        assert!(!given(open_line(&[Word::One]), run()));
+        assert!(!given(open_line(&[Word::Is("-b".into())]), run()));
+        let mut under = run();
+        under.under = Some(0);
+        assert!(given(open_line(&[a()]), under));
+        let mut under = run();
+        under.under = Some(1);
+        assert!(!given(open_line(&[a()]), under));
+    }
+
+    #[test]
+    fn a_process_of_a_script_fits_only_a_line_that_leaves_something_open() {
+        let line = |args: &[Word]| {
+            let mut line = open_line(args);
+            line.name = Some("zq".into());
+            line
+        };
+        let a = || Word::Is("-a".into());
+        let run = || {
+            let mut run = ran("zq -a x.ps1", 1, 2);
+            run.script = Some("x.ps1".into());
+            run
+        };
+        assert!(given(line(&[a(), Word::One]), run()));
+        assert!(!given(line(&[a(), Word::Is("x.ps1".into())]), run()));
+        assert!(!given(line(&[Word::Is("-b".into()), Word::One]), run()));
+    }
+
+    #[test]
+    fn only_a_line_without_a_name_that_ran_is_marked_as_found() {
+        let sources = [Source {
+            path: "job.ps1",
+            text: Some("zq -x\n& $tool -y"),
+            state: Progress::Done,
+        }];
+        let found = found(&sources, &[], &ENDED);
+        assert!(found.iter().all(|p| !p.found));
     }
 
     #[test]

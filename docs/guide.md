@@ -820,14 +820,18 @@ that a script writes while the task runs and then starts, say, with the programs
 it runs and the scripts it calls in turn. Only what has run is there, and no
 text of it can be shown.
 
-The text does not always say which file a call means: its name may hold a
-variable, or the script may have changed folder before it. Once the task has
-ended, `rtq` looks for the file of a script that was seen to start, in the
-task's folder and in those that `cd` or `Set-Location` with a fixed path lead
-to. If just one file can be meant, it is read then, and can be opened from its
-box, marked as found afterwards, as it may have changed since it ran. It is left
-`unknown` when two files fit, or when a folder changes to one that the text
-does not say.
+The graph fills in while the task runs. A call that names its script by a
+variable, or by a path relative to a folder the script changed to, is `unknown`
+or `not started` until a process shows which file it is. Its box then has that
+file's name, in italics, unless two calls could be meant. A box that is selected
+stays selected and in view as boxes are added.
+
+Once the task has ended, `rtq` also looks on disk for the file of such a script
+that was seen to start, in the task's folder and in those that `cd` or
+`Set-Location` with a fixed path lead to. If just one file can be meant, it is
+read then, and can be opened from its box, marked as found afterwards, as it may
+have changed since it ran. It cannot be opened when two files fit, or when a
+folder changes to one that the text does not say.
 
 Where [it is known](#time-estimates), each box also shows what the script was
 expected to take, as `est. 2m 10s`.
@@ -846,8 +850,13 @@ scripts alone.
   found whatever it was given. Where the line says nothing but the program's name
   apart from variables, or several lines fit, the box is a guess and its time is
   marked `~`.
-- A box is `unknown` when `rtq` cannot tell: a variable says which program it is,
-  the program ran with other words than the line has, two scripts have the same
+- A line with a variable for the program's name, such as `& $tool -n 20`, is
+  matched by the arguments it does name, and is then in italics.
+- A program seen to run that is no line, such as one a batch file starts that was
+  written while the task ran, gets a box in italics below the script that
+  started it.
+- A box is `unknown` when `rtq` cannot tell: a variable says which program it is
+  and nothing seen fits it, the program ran with other words than the line has, two scripts have the same
   line, or processes of the task could not be read.
 - A script has at most 20 boxes of programs. The last one then stands for the
   others, which are those that ran for the shortest time.
