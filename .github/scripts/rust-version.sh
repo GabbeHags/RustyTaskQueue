@@ -12,7 +12,12 @@ newest=$(curl --proto '=https' --tlsv1.2 --retry 5 --silent --show-error --fail 
   https://static.rust-lang.org/dist/channel-rust-stable.toml |
   sed -n '/^\[pkg\.rust\]$/,/^version/s/^version = "\([0-9.]*\) .*/\1/p')
 [ -n "$newest" ] || { echo "::error::Could not tell the newest Rust."; exit 1; }
-held=$(rustc +stable --version 2>/dev/null | cut -d' ' -f2) || held=
+# With forward slashes, which bash and the cache take on Windows too.
+home=$(rustup show home | tr '\\' '/')
+# Read from the file rustup keeps beside the toolchain: the first run of its
+# rustc takes several seconds on Windows.
+held=$(sed -n '/^\[pkg\.rust\]$/,/^version/s/^version = "\([0-9.]*\) .*/\1/p' \
+  "$home"/toolchains/stable-*/lib/rustlib/multirust-channel-manifest.toml 2>/dev/null) || held=
 
 if [ "$held" = "$newest" ]; then
   echo "The machine holds Rust $newest."
@@ -26,6 +31,5 @@ fi
 {
   echo "toolchain=$toolchain"
   echo "cached=$cached"
-  # With forward slashes, which the cache takes on Windows too.
-  echo "home=$(rustup show home | tr '\\' '/')"
+  echo "home=$home"
 } >> "$GITHUB_OUTPUT"
