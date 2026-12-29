@@ -45,6 +45,7 @@ rtq list
 | `rtq wait <id>... [--any] [--timeout 9m] [--follow]` | Wait for tasks: all of them, or with `--any` the first to finish |
 | `rtq status <id> [--json]` | Where one task stands |
 | `rtq list [--json]` | Running, waiting and recently finished tasks |
+| `rtq search <words> [--limit 20] [--json]` | Find tasks, finished ones too; see [searching](#searching) |
 | `rtq logs <id> [--tail 50]` | A task's output |
 | `rtq cancel <id>...` | Remove a waiting task or stop a running one |
 | `rtq web` | Open the queue page |
@@ -89,6 +90,17 @@ started, and graphs of
 
 A command that matches a pattern in a `.rtq-deny` file, in the task's folder or
 above, is refused; see [refusing commands](docs/guide.md#refusing-commands).
+
+### Searching
+
+`rtq search` and the search box on the queue page look through every task that is
+kept, for example `rtq search relese` for a `cargo build --release`. Every word
+has to be in the task's name, command, branch or folder. The case of letters does
+not matter, and a longer word may be misspelled: one typo from three letters on,
+two from nine,
+and in a word of three or four letters only against a whole word. A typo is a letter left out, added or wrong, or two that have
+changed places. The closest matches come first, and among equals the newest.
+Logs are not searched.
 
 ### Exit codes of `run` and `wait`
 
@@ -161,7 +173,7 @@ after a yes. See
 [Stopping](docs/guide.md#stopping-restarting-and-crashes).
 
 The page is at <http://127.0.0.1:7878/>. It shows the queue, every finished task
-with its full output, and lets you change every setting below (on its own tab). Click a
+with its full output, lets you [search](#searching) them, and lets you change every setting below (on its own tab). Click a
 task to see its details, the `rtq` command that added it and its log; it cannot add, cancel
 or reorder tasks. Its `Stop` and `Restart` buttons act on `rtq` itself, once the running
 task has ended. It is not reachable from other computers, and other websites

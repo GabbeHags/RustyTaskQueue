@@ -128,6 +128,14 @@ struct Control {
 }
 
 #[derive(Deserialize)]
+struct Search {
+    query: String,
+}
+
+/// The most tasks a search on the page shows.
+const SEARCH_SHOWN: usize = 50;
+
+#[derive(Deserialize)]
 struct Change {
     key: String,
     value: String,
@@ -432,6 +440,19 @@ fn queue(daemon: &Daemon) -> ResponseBox {
     })
 }
 
+/// The tasks that match what is typed in the search box. Asked for with a body,
+/// which keeps the words out of addresses.
+fn search(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> ResponseBox {
+    if !from_own_page(hosts, request) {
+        return text(403, "forbidden");
+    }
+    let Some(search) = read_body::<Search>(request) else {
+        return text(400, "expected a query");
+    };
+    let (tasks, total) = daemon.search(&search.query, SEARCH_SHOWN);
+    json(&serde_json::json!({ "tasks": tasks, "total": total }))
+}
+
 fn settings(daemon: &Daemon) -> ResponseBox {
     /// A setting and where on this computer it acts.
     #[derive(Serialize)]
@@ -508,6 +529,7 @@ fn answer(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> Respon
         (Method::Get, "/api/instance") => json(&serde_json::json!({ "pid": std::process::id() })),
         (Method::Get, "/api/settings") => settings(daemon),
         (Method::Post, "/api/settings") => change(daemon, hosts, request),
+        (Method::Post, "/api/search") => search(daemon, hosts, request),
         (Method::Get, _) => text(404, "not found"),
         _ => text(403, "forbidden"),
     }

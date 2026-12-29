@@ -26,6 +26,7 @@ use crate::model::{OwnEstimates, Spec, State, Stopping, Task, now_ms};
 use crate::processes::{Ask, Tracker, Tree, View};
 use crate::sched::{self, Snapshot};
 use crate::script::{self, Script};
+use crate::search;
 use crate::store::{self, Config, DaemonInfo, History, Store, write_replace};
 use crate::update;
 use crate::usage::{self, Usage};
@@ -525,6 +526,17 @@ impl Daemon {
         snapshot.daemon_running = true;
         snapshot.stopping = core.stopping;
         snapshot
+    }
+
+    /// The tasks that match `query`, the closest first: at most `limit` of
+    /// them, and how many there are in all.
+    pub fn search(&self, query: &str, limit: usize) -> (Vec<sched::View>, usize) {
+        let mut ids = search::find(query, self.core().tasks.values());
+        let total = ids.len();
+        ids.truncate(limit);
+        let snapshot = self.snapshot(&ids, 0);
+        let found = ids.iter().filter_map(|&id| snapshot.find(id).cloned());
+        (found.collect(), total)
     }
 
     /// The variables of one task, apart from the snapshot: they are too many to
@@ -1839,6 +1851,22 @@ mod tests {
         assert_eq!(heard(&events), [(Kind::Reordered, None)]);
         daemon.notice();
         assert_eq!(heard(&events), []);
+    }
+
+    #[test]
+    fn a_search_gives_the_closest_tasks_and_counts_them_all() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        add(&daemon, 1, State::Succeeded, home.spec("lint"));
+        add(&daemon, 2, State::Queued, home.spec("lint"));
+        add(&daemon, 3, State::Queued, home.spec("docs"));
+        let found = |query, limit| {
+            let (views, total) = daemon.search(query, limit);
+            (views.iter().map(|v| v.id).collect::<Vec<_>>(), total)
+        };
+        assert_eq!(found("lint", 5), (vec![2, 1], 2));
+        assert_eq!(found("lint", 1), (vec![2], 2));
+        assert_eq!(found("deploy", 5), (vec![], 0));
     }
 
     /// A finished task with a log that is over a tiny limit.

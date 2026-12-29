@@ -3520,3 +3520,143 @@ fn whatever_becomes_of_an_update_the_queue_is_complete() {
         })
         .unwrap();
 }
+
+/// The ids `rtq search --json` answers with, in its order.
+fn searched(rtq: &Rtq, words: &[&str]) -> Vec<String> {
+    let mut args = vec!["search", "--json"];
+    args.extend(words);
+    let found: serde_json::Value = serde_json::from_str(&rtq.ok(&args)).unwrap();
+    let ids = found.as_array().unwrap().iter();
+    ids.map(|task| task["id"].to_string()).collect()
+}
+
+#[test]
+fn search_finds_finished_and_waiting_tasks_despite_typos() {
+    let rtq = Rtq::new("search");
+    let libs = rtq.ok(&["submit", "--name", "build libs", "--shell", "echo one"]);
+    rtq.ok(&["wait", &libs]);
+    let running = rtq.ok(&["submit", "--shell", &sleep_command(600)]);
+    rtq.until(&running, "running");
+    let release = rtq.ok(&["submit", "--shell", "echo cargo build --release"]);
+
+    assert_eq!(
+        searched(&rtq, &["biuld", "libs"]),
+        std::slice::from_ref(&libs)
+    );
+    assert_eq!(searched(&rtq, &["relese"]), std::slice::from_ref(&release));
+    assert_eq!(
+        searched(&rtq, &["--", "--release"]),
+        std::slice::from_ref(&release)
+    );
+    // A match in the name comes before one in the command of a newer task.
+    assert_eq!(searched(&rtq, &["build"]), [libs.clone(), release.clone()]);
+    assert_eq!(
+        searched(&rtq, &["build", "--limit", "1"]),
+        std::slice::from_ref(&libs)
+    );
+
+    let shown = rtq.ok(&["search", "relese"]);
+    assert!(shown.starts_with(&format!("#{release}")), "{shown}");
+    assert!(shown.contains("queued at position 1"), "{shown}");
+    assert_eq!(rtq.ok(&["search", "deploy"]), "No task matches \"deploy\".");
+    assert!(searched(&rtq, &["deploy"]).is_empty());
+
+    // Also without rtq running, and a search does not start it.
+    rtq.ok(&["stop", "--force"]);
+    assert_eq!(searched(&rtq, &["biuld", "libs"]), [libs]);
+    let list = rtq.ok(&["list"]);
+    assert!(list.starts_with("rtq is not running."), "{list}");
+}
+
+#[test]
+fn the_web_page_searches_every_task_as_the_command_does() {
+    let rtq = Rtq::new("web-search");
+    let id = rtq.ok(&["submit", "--name", "build libs", "--shell", "echo one"]);
+    rtq.ok(&["wait", &id]);
+    let url = rtq.ok(&["web", "--print"]);
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let post = |origin: &str, body: &str| {
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "POST /api/search HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let own = format!("http://{address}");
+    let answer = |query: &str| -> serde_json::Value {
+        let answer = post(&own, &format!(r#"{{"query":"{query}"}}"#));
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        serde_json::from_str(body).unwrap()
+    };
+
+    let found = answer("biuld libs");
+    assert_eq!(found["total"], 1);
+    assert_eq!(found["tasks"][0]["id"].to_string(), id);
+    assert_eq!(found["tasks"][0]["title"], "build libs");
+    let none = answer("deploy");
+    assert_eq!(none["total"], 0);
+    assert_eq!(none["tasks"], serde_json::json!([]));
+
+    let refused = post("http://attacker.example", r#"{"query":"libs"}"#);
+    assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+    let bad = post(&own, "{}");
+    assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+}
+
+#[test]
+fn a_task_is_found_by_its_own_name_with_a_typo() {
+    let rtq = Rtq::new("search-typo");
+    let names = [
+        "build libs",
+        "run the tests",
+        "check formatting",
+        "deploy website",
+        "nightly benchmarks",
+    ];
+    let tasks: Vec<(String, &str)> = names
+        .iter()
+        .map(|&name| {
+            let id = rtq.ok(&["submit", "--name", name, "--shell", "echo done"]);
+            (id, name)
+        })
+        .collect();
+    let last = tasks.last().unwrap().0.clone();
+    rtq.ok(&["wait", &last]);
+
+    let typed = (
+        select(tasks),
+        0..4u8,
+        any::<prop::sample::Index>(),
+        prop::char::range('a', 'z'),
+    );
+    let config = ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(48)
+    };
+    TestRunner::new(config)
+        .run(&typed, |((id, name), kind, at, letter)| {
+            let mut chars: Vec<char> = name.chars().collect();
+            let at = at.index(chars.len() - 1);
+            match kind {
+                0 => {
+                    chars.remove(at);
+                }
+                1 => chars.insert(at, letter),
+                2 => chars[at] = letter,
+                _ => chars.swap(at, at + 1),
+            }
+            let typed: String = chars.into_iter().collect();
+            let found = searched(&rtq, &[&typed]);
+            prop_assert_eq!(found.first(), Some(&id), "{}", typed);
+            Ok(())
+        })
+        .unwrap();
+}
