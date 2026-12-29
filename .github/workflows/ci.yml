@@ -97,18 +97,15 @@ jobs:
           echo "#$number already tested these files."
           echo "skip=true" >> "$GITHUB_OUTPUT"
 
-  test:
-    name: test (${{ matrix.os }})
+  # One job for each system rather than a matrix, so that the mutation tests of a
+  # system wait for its own tests only.
+  test-linux:
+    name: test (linux)
     needs: tested
     # Runs unless the job above said to skip, so also when it fails.
     if: ${{ !cancelled() && needs.tested.outputs.skip != 'true' }}
-    strategy:
-      # A failure on one system should not hide what happens on the other.
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
+    runs-on: ubuntu-latest
+    steps: &test-steps
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - run: rustup default stable
@@ -117,18 +114,26 @@ jobs:
       - run: cargo test --locked
       - run: cargo build --locked --release
 
+  test-windows:
+    name: test (windows)
+    needs: tested
+    if: ${{ !cancelled() && needs.tested.outputs.skip != 'true' }}
+    runs-on: windows-latest
+    steps: *test-steps
+
   # The one check the ruleset on main requires, so that the systems above can
   # change without changing the ruleset.
   checks:
     name: checks
-    needs: [tested, test]
+    needs: [tested, test-linux, test-windows]
     # A skipped job would count as passed, so this one runs even after a failure.
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - run: test "$RESULT" = success || test "$SKIP $RESULT" = "true skipped"
+      - run: test "$LINUX $WINDOWS" = "success success" || test "$SKIP $LINUX $WINDOWS" = "true skipped skipped"
         env:
-          RESULT: ${{ needs.test.result }}
+          LINUX: ${{ needs.test-linux.result }}
+          WINDOWS: ${{ needs.test-windows.result }}
           SKIP: ${{ needs.tested.outputs.skip }}
 
   # Mutation tests of the lines a pull request changes: see CONTRIBUTING.md. The
@@ -175,10 +180,10 @@ jobs:
   # Code that both systems share, and the code for Unix.
   mutants-linux:
     name: mutants (linux ${{ matrix.shard }})
-    # `test` has passed the whole test suite, so it is not run again here. It
-    # needs a job that pull requests skip, so the results are asked for by name.
-    needs: [test, mutants-plan]
-    if: ${{ !cancelled() && needs.test.result == 'success' && needs.mutants-plan.result == 'success' && needs.mutants-plan.outputs.count != '0' }}
+    # `test-linux` has passed the whole test suite, so it is not run again here.
+    # It needs a job that pull requests skip, so the results are asked for by name.
+    needs: [test-linux, mutants-plan]
+    if: ${{ !cancelled() && needs.test-linux.result == 'success' && needs.mutants-plan.result == 'success' && needs.mutants-plan.outputs.count != '0' }}
     strategy:
       fail-fast: false
       matrix:
@@ -209,8 +214,8 @@ jobs:
   # Only the code that is compiled on Windows alone: the rest is tried above.
   mutants-windows:
     name: mutants (windows ${{ matrix.shard }})
-    needs: [test, mutants-plan]
-    if: ${{ !cancelled() && needs.test.result == 'success' && needs.mutants-plan.result == 'success' && needs.mutants-plan.outputs.windows-count != '0' }}
+    needs: [test-windows, mutants-plan]
+    if: ${{ !cancelled() && needs.test-windows.result == 'success' && needs.mutants-plan.result == 'success' && needs.mutants-plan.outputs.windows-count != '0' }}
     strategy:
       fail-fast: false
       matrix:
