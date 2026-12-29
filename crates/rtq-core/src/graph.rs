@@ -1171,6 +1171,19 @@ mod tests {
         );
     }
 
+    /// `sh` may put the last program of its script in its own place.
+    #[test]
+    fn the_task_itself_may_be_the_program() {
+        let folder = Folder::new("exec", &[("job.sh", "zorkblat\n")]);
+        let mut task = task(State::Succeeded);
+        task.spec.command = vec!["sh".into(), "job.sh".into()];
+        task.spec.cwd = folder.0.display().to_string();
+        let script = script::read(&task.spec, false).unwrap();
+        let tree = tree(&[(None, "zorkblat", 0, Some(100))]);
+        let graph = build(&script, Some(&tree), &task, 500);
+        assert_eq!(graph.programs[0].state, Progress::Done);
+    }
+
     /// What a batch file of which nothing is known starts is no line of the
     /// scripts that are known.
     #[test]
