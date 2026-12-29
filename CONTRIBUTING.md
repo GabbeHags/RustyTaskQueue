@@ -93,9 +93,8 @@ temporary folder, set a different `web_port` there, and set `RTQ_NO_TRAY=1`
 unless you are testing the tray icon. Run `rtq stop` in that folder when you are
 done.
 
-A running `rtq` locks its program file. Before `cargo install --path .`, check
-with `rtq list` that no task is running, then run `rtq stop`, which would
-otherwise end that task.
+A running `rtq` locks its program file. Before `cargo install --path .`, run
+`rtq stop`, which waits for the running task and keeps the waiting ones.
 
 ### Mutation testing
 

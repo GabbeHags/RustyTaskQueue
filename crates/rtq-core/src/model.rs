@@ -54,6 +54,14 @@ impl State {
     }
 }
 
+/// What rtq does once the running task has ended, when it was asked to stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stopping {
+    Stop,
+    Restart,
+}
+
 /// The text shown and saved in place of a hidden value.
 pub const HIDDEN: &str = "****";
 
@@ -229,6 +237,9 @@ pub struct Task {
     pub finished_ms: Option<u64>,
     pub exit_code: Option<i32>,
     pub note: Option<String>,
+    /// Waits ahead of every other task: it was killed to stop rtq at once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first: bool,
     /// Tasks added before this was recorded do not have it.
     #[serde(default)]
     pub own_estimates: Option<OwnEstimates>,
@@ -248,6 +259,7 @@ impl Task {
             finished_ms: None,
             exit_code: None,
             note: None,
+            first: false,
             own_estimates: None,
             script_estimates: Vec::new(),
         }

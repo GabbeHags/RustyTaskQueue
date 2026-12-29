@@ -22,7 +22,7 @@ use crate::ipc::{self, Request, Response};
 use crate::journal::{self, Chunk, Cursor, Journal, Level};
 use crate::launch;
 use crate::lookup::FileCopy;
-use crate::model::{OwnEstimates, Spec, State, Task, now_ms};
+use crate::model::{OwnEstimates, Spec, State, Stopping, Task, now_ms};
 use crate::processes::{Ask, Tracker, Tree, View};
 use crate::sched::{self, Snapshot};
 use crate::script::{self, Script};
@@ -49,6 +49,9 @@ const TAKE_OVER_WAIT: Duration = Duration::from_secs(15);
 struct Running {
     tree: Arc<ProcessTree>,
     cancelled: bool,
+    /// Its process has ended by itself, and only the record of it is left to
+    /// make.
+    ended: bool,
     processes: Arc<Mutex<Tracker>>,
     usage: Arc<Mutex<Usage>>,
 }
@@ -126,7 +129,12 @@ struct Core {
     cancel_early: BTreeSet<u64>,
     /// Marked as running, with its process not yet started.
     starting: Option<u64>,
-    stopping: bool,
+    /// Set once rtq was asked to stop: no other task starts.
+    stopping: Option<Stopping>,
+    /// How many requests to stop are not answered yet. rtq stays until then.
+    unanswered: u32,
+    /// Past taking back.
+    ending: bool,
     seen: Seen,
 }
 
@@ -161,6 +169,23 @@ impl Core {
 
     fn is_empty(&self) -> bool {
         self.tasks.values().all(|t| t.state.is_finished())
+    }
+
+    /// How rtq is to end, once nothing keeps it.
+    fn ends_now(&self) -> Option<Stopping> {
+        let idle = self.running.is_empty() && self.starting.is_none();
+        self.stopping.filter(|_| idle && self.unanswered == 0)
+    }
+}
+
+/// Keeps rtq from ending until whoever asked it to stop has the answer.
+#[must_use = "rtq may end as soon as this is dropped"]
+pub struct Answering<'a>(&'a Daemon);
+
+impl Drop for Answering<'_> {
+    fn drop(&mut self) {
+        self.0.core().unanswered -= 1;
+        self.0.changed.notify_all();
     }
 }
 
@@ -430,6 +455,7 @@ impl Daemon {
             ids,
         );
         snapshot.daemon_running = true;
+        snapshot.stopping = core.stopping;
         snapshot
     }
 
@@ -767,64 +793,128 @@ impl Daemon {
         }
     }
 
-    /// Stops the running task and ends this process. Queued tasks stay on disk
-    /// and run the next time rtq starts.
-    pub fn shutdown(&self) -> ! {
-        self.info("rtq is stopping");
-        self.events.send(Event::new(Kind::RtqStopping));
-        self.stop_tasks();
-        self.events.close(LAST_EVENTS);
-        std::process::exit(0);
-    }
-
-    /// Like `shutdown`, and then another background process takes over. It
-    /// waits for this one to be gone, so only one runs at a time.
-    pub fn restart(&self) -> ! {
-        self.info("rtq is restarting");
-        self.events.send(Event::new(Kind::RtqRestarting));
-        self.stop_tasks();
-        self.events.close(LAST_EVENTS);
-        if let Err(e) = client::spawn_daemon(&self.store, &["--take-over"]) {
-            self.log(Level::Error, &format!("cannot restart: {e:#}"));
+    /// Stops rtq, or restarts it, once the running task has ended: the queue
+    /// stays as it is, and no other task starts. `force` kills the running
+    /// task and puts it back at the top of the queue, and `clear` removes the
+    /// waiting tasks. It happens once the returned value is dropped.
+    pub fn stop(&self, then: Stopping, force: bool, clear: bool) -> Answering<'_> {
+        let mut core = self.core();
+        core.unanswered += 1;
+        core.stopping = Some(then);
+        let core = &mut *core;
+        let was_empty = core.is_empty();
+        // In this order, so that `clear` also removes what `force` puts back.
+        if force {
+            self.kill_running(core);
         }
-        std::process::exit(0);
+        if clear {
+            self.clear(core);
+        }
+        if !force && (!core.running.is_empty() || core.starting.is_some()) {
+            self.info("rtq stops once the running task has ended");
+            self.events.send(Event::new(Kind::StopPending));
+        }
+        if !was_empty && core.is_empty() {
+            self.events.send(Event::new(Kind::QueueEmpty));
+        }
+        Answering(self)
     }
 
-    fn stop_tasks(&self) {
-        {
-            let mut core = self.core();
-            core.stopping = true;
-            let core = &mut *core;
-            for (id, running) in &core.running {
+    /// Takes back a stop that waits for the running task. Removed tasks stay
+    /// removed.
+    fn resume(&self) -> Result<()> {
+        let mut core = self.core();
+        if core.ending {
+            bail!("rtq is already stopping");
+        }
+        if core.stopping.take().is_some() {
+            self.info("the stop was taken back");
+            self.events.send(Event::new(Kind::StopWithdrawn));
+            self.changed.notify_all();
+        }
+        Ok(())
+    }
+
+    fn clear(&self, core: &mut Core) {
+        for task in core.tasks.values_mut() {
+            if task.state == State::Queued {
+                remove_by_clear(task);
+                // Its process, if it was killed, was ended by rtq.
+                if let Some(running) = core.running.get_mut(&task.id) {
+                    running.cancelled = true;
+                }
+                self.save(task);
+                self.tell(Event::task(Kind::Cancelled, task.id, State::Cancelled));
+            }
+        }
+    }
+
+    /// Kills the running task and puts it back in the queue, unless it was
+    /// cancelled or has ended anyway. It is not finished, so its environment
+    /// is kept.
+    fn kill_running(&self, core: &mut Core) {
+        let mut cut_off: Vec<u64> = core
+            .running
+            .iter()
+            .filter(|(_, running)| !running.ended)
+            .map(|(&id, running)| {
                 running.tree.kill();
-                self.keep_processes(*id, &running.processes, true);
-                self.keep_usage(*id, &running.usage);
-                if let Some(task) = core.tasks.get(id) {
-                    self.keep_found(*id, &task.spec, &running.processes);
-                }
+                (id, running.cancelled)
+            })
+            .filter_map(|(id, cancelled)| (!cancelled).then_some(id))
+            .collect();
+        cut_off.extend(core.starting.filter(|id| !core.cancel_early.contains(id)));
+        for id in cut_off {
+            if let Some(task) = core.tasks.get_mut(&id)
+                && task.state == State::Running
+            {
+                task.state = State::Queued;
+                task.started_ms = None;
+                task.first = true;
+                task.note = Some("killed to stop rtq; runs again first".into());
+                self.save(task);
+                core.seen.late.remove(&id);
+                self.tell(Event::task(Kind::Interrupted, id, State::Queued));
             }
-            let cut_off: Vec<u64> = core.running.keys().copied().chain(core.starting).collect();
-            for id in &cut_off {
-                if let Some(task) = core.tasks.get_mut(id) {
-                    finish(task, State::Interrupted, None);
-                    task.note = Some("rtq was stopped while the task ran".into());
-                    self.save(task);
-                    self.tell(Event::task(Kind::Interrupted, *id, State::Interrupted));
-                }
-            }
-            self.end_blocked(core);
-            if !cut_off.is_empty() && core.is_empty() {
-                self.events.send(Event::new(Kind::QueueEmpty));
-            }
-            let _ = std::fs::remove_file(self.store.daemon_file());
         }
+    }
+
+    /// Ends this process. Nothing is running any more.
+    fn end(&self, then: Stopping) -> ! {
+        let (said, event) = match then {
+            Stopping::Stop => ("rtq is stopping", Kind::RtqStopping),
+            Stopping::Restart => ("rtq is restarting", Kind::RtqRestarting),
+        };
+        self.info(said);
+        self.events.send(Event::new(event));
+        let _ = std::fs::remove_file(self.store.daemon_file());
+        self.events.close(LAST_EVENTS);
+        match then {
+            Stopping::Stop => {}
+            // It waits for this process to be gone, so only one runs at a time.
+            Stopping::Restart => {
+                if let Err(e) = client::spawn_daemon(&self.store, &["--take-over"]) {
+                    self.log(Level::Error, &format!("cannot restart: {e:#}"));
+                }
+            }
+        }
+        std::process::exit(0);
     }
 
     fn schedule(&self) {
         loop {
-            // Wait for work.
+            // Wait for work, or for the end.
             let mut core = self.core();
-            while core.stopping || !core.tasks.values().any(|t| t.state == State::Queued) {
+            loop {
+                if let Some(then) = core.ends_now() {
+                    core.ending = true;
+                    drop(core);
+                    self.end(then);
+                }
+                if core.stopping.is_none() && core.tasks.values().any(|t| t.state == State::Queued)
+                {
+                    break;
+                }
                 core = self.changed.wait(core).unwrap_or_else(|e| e.into_inner());
             }
             drop(core);
@@ -839,7 +929,7 @@ impl Daemon {
     fn take_next(&self) -> Option<(u64, Spec)> {
         let (config, _) = self.settings();
         let mut core = self.core();
-        if core.stopping {
+        if core.stopping.is_some() {
             return None;
         }
         let queued = core
@@ -853,6 +943,8 @@ impl Daemon {
         let task = core.tasks.get_mut(&id)?;
         task.state = State::Running;
         task.started_ms = Some(now_ms());
+        task.first = false;
+        task.note = None;
         self.save(task);
         self.tell(Event::task(Kind::Started, id, State::Running));
         let spec = task.spec.clone();
@@ -880,9 +972,10 @@ impl Daemon {
         let usage = Arc::new(Mutex::new(Usage::new()));
         {
             let mut core = self.core();
-            // A cancel or shutdown may have arrived while the process started.
+            // A cancel or a forced stop may have arrived while the process
+            // started.
             let cancelled = core.cancel_early.remove(&id);
-            if cancelled || core.stopping {
+            if cancelled || !is_running(&core, id) {
                 tree.kill();
             }
             core.starting = None;
@@ -891,6 +984,7 @@ impl Daemon {
                 Running {
                     tree: tree.clone(),
                     cancelled,
+                    ended: false,
                     processes: processes.clone(),
                     usage: usage.clone(),
                 },
@@ -907,6 +1001,9 @@ impl Daemon {
             std::thread::spawn(move || usage::measure(&tree, &usage, &ended))
         };
         let status = child.wait();
+        if let Some(running) = self.core().running.get_mut(&id) {
+            running.ended = true;
+        }
         drop(task_ended);
         tree.wake();
         let _ = watcher.join();
@@ -915,13 +1012,14 @@ impl Daemon {
         look(&tree, &processes);
         // What was recorded is saved before the task stops being running, so
         // the page never finds neither.
-        let (cancelled, stopping) = {
+        let (cancelled, state) = {
             let core = self.core();
             let cancelled = core.running.get(&id).is_some_and(|r| r.cancelled);
-            (cancelled, core.stopping)
+            (cancelled, core.tasks.get(&id).map(|t| t.state))
         };
-        // When stopping, `stop_tasks` has kept them.
-        if !stopping {
+        // A task that was put back in the queue has not run, as far as it is
+        // concerned.
+        if state != Some(State::Queued) {
             self.keep_processes(id, &processes, cancelled);
             self.keep_usage(id, &usage);
             self.keep_found(id, &spec, &processes);
@@ -983,6 +1081,18 @@ impl Daemon {
     }
 }
 
+fn is_running(core: &Core, id: u64) -> bool {
+    core.tasks
+        .get(&id)
+        .is_some_and(|task| task.state == State::Running)
+}
+
+/// Ends a waiting task for `rtq stop --clear`.
+pub(crate) fn remove_by_clear(task: &mut Task) {
+    finish(task, State::Cancelled, None);
+    task.note = Some("removed by `rtq stop --clear`".into());
+}
+
 fn finish(task: &mut Task, state: State, code: Option<i32>) {
     task.state = state;
     task.exit_code = code;
@@ -1040,7 +1150,7 @@ fn serve(daemon: Arc<Daemon>, listener: TcpListener, token: String) {
             let Ok(request) = ipc::receive(&stream, &token) else {
                 return;
             };
-            let mut shutdown = false;
+            let mut stopping = None;
             let response = match request {
                 Request::Events { since_ms } => return stream_events(&daemon, &stream, since_ms),
                 Request::Ping => Response::Ok,
@@ -1054,15 +1164,21 @@ fn serve(daemon: Arc<Daemon>, listener: TcpListener, token: String) {
                     let ids: Vec<u64> = id.into_iter().chain(more).collect();
                     Response::Snapshot(Box::new(daemon.snapshot(&ids, finished)))
                 }
+                // What an older command means by it: the task ends now.
                 Request::Shutdown => {
-                    shutdown = true;
+                    stopping = Some(daemon.stop(Stopping::Stop, true, false));
                     Response::Ok
                 }
+                Request::Stop { force, clear } => {
+                    stopping = Some(daemon.stop(Stopping::Stop, force, clear));
+                    Response::Ok
+                }
+                Request::Resume => daemon
+                    .resume()
+                    .map_or_else(|e| Response::Error(format!("{e:#}")), |()| Response::Ok),
             };
             let _ = ipc::reply(&stream, &response);
-            if shutdown {
-                daemon.shutdown();
-            }
+            drop(stopping);
         });
     }
 }
@@ -1207,7 +1323,9 @@ fn start_daemon(
         running: BTreeMap::new(),
         cancel_early: BTreeSet::new(),
         starting: None,
-        stopping: false,
+        stopping: None,
+        unanswered: 0,
+        ending: false,
         seen: Seen::default(),
     };
     core.seen.settings = settings_text(&config);
@@ -1311,7 +1429,9 @@ mod tests {
                     running: BTreeMap::new(),
                     cancel_early: BTreeSet::new(),
                     starting: None,
-                    stopping: false,
+                    stopping: None,
+                    unanswered: 0,
+                    ending: false,
                     seen: Seen::default(),
                 }),
                 changed: Condvar::new(),
@@ -1390,6 +1510,7 @@ mod tests {
         let running = Running {
             tree: Arc::new(tree),
             cancelled: false,
+            ended: false,
             processes: Arc::new(Mutex::new(Tracker::new(&Spec::default()))),
             usage: Arc::new(Mutex::new(Usage::new())),
         };
@@ -1998,9 +2119,9 @@ mod tests {
         let daemon = home.daemon();
         assert!(daemon.take_next().is_none());
         add(&daemon, 3, State::Queued, home.spec("a"));
-        daemon.core().stopping = true;
+        daemon.core().stopping = Some(Stopping::Stop);
         assert!(daemon.take_next().is_none());
-        daemon.core().stopping = false;
+        daemon.core().stopping = None;
         assert_eq!(daemon.take_next().unwrap().0, 3);
         assert_eq!(state(&daemon, 3), State::Running);
         assert_eq!(daemon.core().starting, Some(3));
@@ -2060,44 +2181,206 @@ mod tests {
         assert!(log.starts_with("rtq: could not start"));
     }
 
-    #[test]
-    fn stopping_ends_what_runs_and_leaves_what_waits() {
-        let home = Home::new();
-        let daemon = home.daemon();
-        add(&daemon, 1, State::Running, home.spec("a"));
-        add(&daemon, 2, State::Queued, after(home.spec("b"), 1));
-        add(&daemon, 3, State::Queued, home.spec("c"));
-        let mut child = occupy(&home, &daemon, 1);
-        std::fs::write(daemon.store.daemon_file(), "{}").unwrap();
-        let events = daemon.subscribe(None);
-
-        daemon.stop_tasks();
-        assert!(daemon.core().stopping);
-        assert!(until(|| child.try_wait().unwrap().is_some()));
-        assert_eq!(state(&daemon, 1), State::Interrupted);
-        assert_eq!(state(&daemon, 2), State::Cancelled);
-        assert_eq!(state(&daemon, 3), State::Queued);
-        assert!(daemon.store.load_processes(1).is_some());
-        assert!(daemon.store.load_usage(1).is_some());
-        assert!(!daemon.store.daemon_file().exists());
-        assert!(!heard(&events).contains(&(Kind::QueueEmpty, None)));
+    /// A running task, one that waits for it and one of its own.
+    fn busy(home: &Home, daemon: &Daemon) -> std::process::Child {
+        add(daemon, 1, State::Running, home.spec("a"));
+        add(daemon, 2, State::Queued, after(home.spec("b"), 1));
+        add(daemon, 3, State::Queued, home.spec("c"));
+        occupy(home, daemon, 1)
     }
 
     #[test]
-    fn stopping_tells_that_the_queue_is_empty_only_if_it_cut_something_off() {
+    fn a_stop_waits_for_the_running_task_and_can_be_taken_back() {
+        let _limit = crate::testing::time_limit();
         let home = Home::new();
         let daemon = home.daemon();
+        let mut child = busy(&home, &daemon);
         let events = daemon.subscribe(None);
-        daemon.stop_tasks();
-        assert_eq!(heard(&events), []);
 
-        add(&daemon, 1, State::Running, home.spec("a"));
+        let answering = daemon.stop(Stopping::Stop, false, false);
+        drop(answering);
+        assert_eq!(heard(&events), [(Kind::StopPending, None)]);
+        assert_eq!(daemon.snapshot(&[], 0).stopping, Some(Stopping::Stop));
+        assert_eq!(daemon.core().ends_now(), None);
+        assert!(child.try_wait().unwrap().is_none());
+        assert_eq!([1, 2, 3].map(|id| state(&daemon, id))[0], State::Running);
+        assert!(daemon.take_next().is_none());
+
+        daemon.resume().unwrap();
+        daemon.resume().unwrap();
+        assert_eq!(heard(&events), [(Kind::StopWithdrawn, None)]);
+        assert_eq!(daemon.snapshot(&[], 0).stopping, None);
+        end(&daemon, 1, child);
+    }
+
+    #[test]
+    fn rtq_ends_once_nothing_runs_and_the_answer_is_out() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        assert_eq!(daemon.core().ends_now(), None);
+        let answering = daemon.stop(Stopping::Restart, false, false);
+        assert_eq!(daemon.core().ends_now(), None);
+        drop(answering);
+        assert_eq!(daemon.core().ends_now(), Some(Stopping::Restart));
         daemon.core().starting = Some(1);
-        daemon.stop_tasks();
+        assert_eq!(daemon.core().ends_now(), None);
+        daemon.core().ending = true;
+        assert!(daemon.resume().is_err());
+    }
+
+    #[test]
+    fn a_forced_stop_puts_the_running_task_back_first() {
+        let _limit = crate::testing::time_limit();
+        let home = Home::new();
+        let daemon = home.daemon();
+        let mut child = busy(&home, &daemon);
+        change(&daemon, 1, |task| {
+            task.spec.env = Some(BTreeMap::from([("NAME".into(), "value".into())]));
+            task.spec.priority = Priority::Low;
+            task.started_ms = Some(now_ms());
+        });
+        daemon.core().seen.late.insert(1);
+        let events = daemon.subscribe(None);
+
+        drop(daemon.stop(Stopping::Stop, true, false));
+        assert!(until(|| child.try_wait().unwrap().is_some()));
+        assert_eq!(heard(&events), [(Kind::Interrupted, Some(1))]);
+        let saved = daemon.store.load_task(1).unwrap();
+        assert_eq!((saved.state, saved.first), (State::Queued, true));
+        assert_eq!(saved.started_ms, None);
+        assert!(saved.spec.env.is_some() && saved.note.is_some());
+        assert!(daemon.core().seen.late.is_empty());
+        assert_eq!([state(&daemon, 2), state(&daemon, 3)], [State::Queued; 2]);
+        assert_eq!(daemon.core().waiting(&Config::default()), [1, 2, 3]);
+
+        daemon.core().running.clear();
+        daemon.core().stopping = None;
+        assert_eq!(daemon.take_next().unwrap().0, 1);
+        let again = daemon.store.load_task(1).unwrap();
+        assert_eq!((again.first, again.note), (false, None));
+    }
+
+    #[test]
+    fn a_forced_stop_leaves_a_task_that_is_ending_anyway() {
+        let _limit = crate::testing::time_limit();
+        for ended in [false, true] {
+            let home = Home::new();
+            let daemon = home.daemon();
+            add(&daemon, 1, State::Running, home.spec("a"));
+            let child = occupy(&home, &daemon, 1);
+            {
+                let mut core = daemon.core();
+                let running = core.running.get_mut(&1).unwrap();
+                running.ended = ended;
+                running.cancelled = !ended;
+            }
+            drop(daemon.stop(Stopping::Stop, true, false));
+            assert_eq!(state(&daemon, 1), State::Running);
+            end(&daemon, 1, child);
+        }
+    }
+
+    #[test]
+    fn a_forced_stop_puts_back_a_task_that_is_starting() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        add(&daemon, 1, State::Queued, home.spec("a"));
+        daemon.take_next().unwrap();
+        drop(daemon.stop(Stopping::Stop, true, false));
+        assert_eq!(state(&daemon, 1), State::Queued);
+
+        add(&daemon, 2, State::Running, home.spec("b"));
+        daemon.core().starting = Some(2);
+        daemon.core().cancel_early.insert(2);
+        drop(daemon.stop(Stopping::Stop, true, false));
+        assert_eq!(state(&daemon, 2), State::Running);
+    }
+
+    /// Runs a task to its end, with `meanwhile` done once its process is there.
+    fn run_while(daemon: &Arc<Daemon>, meanwhile: impl FnOnce(&Daemon)) -> u64 {
+        let (id, spec) = daemon.take_next().unwrap();
+        let running = daemon.clone();
+        let run = std::thread::spawn(move || running.run(id, spec));
+        assert!(until(|| daemon.core().running.contains_key(&id)));
+        meanwhile(daemon);
+        run.join().unwrap();
+        id
+    }
+
+    #[test]
+    fn only_a_task_that_was_put_back_leaves_no_record() {
+        let _limit = crate::testing::time_limit();
+        // Whether it is killed, and whether it is removed with that.
+        for (force, clear) in [(false, false), (true, false), (true, true)] {
+            let home = Home::new();
+            let daemon = home.daemon();
+            daemon
+                .submit(home.spec(&sleep(if force { 30 } else { 1 })))
+                .unwrap();
+            let id = run_while(&daemon, |daemon| {
+                if force {
+                    drop(daemon.stop(Stopping::Stop, force, clear));
+                }
+            });
+            let kept = daemon.store.load_processes(id);
+            assert_eq!(kept.is_some(), !force || clear);
+            assert_eq!(daemon.store.load_usage(id).is_some(), !force || clear);
+            // What rtq killed is not said to be left running. A task that ends
+            // by itself may leave something behind.
+            let kept = kept.filter(|_| force);
+            assert!(kept.is_none_or(|tree| tree.processes.iter().all(|p| !p.left_running)));
+        }
+    }
+
+    #[test]
+    fn a_task_that_a_forced_stop_meets_while_it_starts_is_killed() {
+        let _limit = crate::testing::time_limit();
+        let home = Home::new();
+        let daemon = home.daemon();
+        daemon.submit(home.spec(&sleep(30))).unwrap();
+        let (id, spec) = daemon.take_next().unwrap();
+        drop(daemon.stop(Stopping::Stop, true, false));
+        let started = Instant::now();
+        daemon.run(id, spec);
+        assert!(started.elapsed() < Duration::from_secs(15));
+        assert_eq!(state(&daemon, id), State::Queued);
+    }
+
+    #[test]
+    fn a_clearing_stop_removes_what_waits_and_no_more() {
+        let _limit = crate::testing::time_limit();
+        let home = Home::new();
+        let daemon = home.daemon();
+        let mut child = busy(&home, &daemon);
+        let events = daemon.subscribe(None);
+
+        drop(daemon.stop(Stopping::Stop, false, true));
         assert_eq!(
             heard(&events),
-            [(Kind::Interrupted, Some(1)), (Kind::QueueEmpty, None)]
+            [
+                (Kind::Cancelled, Some(2)),
+                (Kind::Cancelled, Some(3)),
+                (Kind::StopPending, None)
+            ]
         );
+        assert!(child.try_wait().unwrap().is_none());
+        assert_eq!(state(&daemon, 1), State::Running);
+        let removed = daemon.store.load_task(2).unwrap();
+        assert_eq!(removed.state, State::Cancelled);
+        assert!(removed.note.unwrap().contains("--clear"));
+
+        // With `force` as well nothing is left.
+        drop(daemon.stop(Stopping::Stop, true, true));
+        assert_eq!(state(&daemon, 1), State::Cancelled);
+        assert_eq!(
+            heard(&events),
+            [
+                (Kind::Interrupted, Some(1)),
+                (Kind::Cancelled, Some(1)),
+                (Kind::QueueEmpty, None)
+            ]
+        );
+        end(&daemon, 1, child);
     }
 
     #[test]
@@ -2309,6 +2592,20 @@ mod tests {
         assert!(served.recv_timeout(Duration::from_secs(10)).is_ok());
     }
 
+    /// The waiting tasks, as an rtq that reads the folder anew orders them.
+    pub(super) fn restarted(old: Daemon) -> Vec<u64> {
+        let config = old.settings().0;
+        let fresh = daemon_in(&old.store.home);
+        {
+            let mut core = fresh.core();
+            for task in old.store.load_tasks() {
+                core.tasks.insert(task.id, task);
+            }
+            assert_eq!(end_blocked(&mut core.tasks), Vec::<u64>::new());
+        }
+        fresh.core().waiting(&config)
+    }
+
     /// A daemon on the folder `home`, without its threads and its port.
     pub(super) fn daemon_in(home: &std::path::Path) -> Daemon {
         Daemon {
@@ -2327,7 +2624,9 @@ mod tests {
                 running: BTreeMap::new(),
                 cancel_early: BTreeSet::new(),
                 starting: None,
-                stopping: false,
+                stopping: None,
+                unanswered: 0,
+                ending: false,
                 seen: Seen::default(),
             }),
             changed: Condvar::new(),
@@ -2427,6 +2726,7 @@ mod properties {
     use proptest::sample::select;
 
     use super::*;
+    use crate::model::Priority;
 
     proptest! {
         // Each case starts a process.
@@ -2485,6 +2785,91 @@ mod properties {
             prop_assert_eq!(answer, there.then_some(secs));
             prop_assert_eq!(kept.text, there.then_some(text));
             prop_assert_eq!(kept.note.is_some(), !there);
+        }
+    }
+
+    /// A task of the queue that a stop meets: the task it waits for, as a
+    /// place in the list, and whether it is a low one.
+    fn queue() -> impl Strategy<Value = Vec<(Option<prop::sample::Index>, bool)>> {
+        let waits = prop::option::of(any::<prop::sample::Index>());
+        prop::collection::vec((waits, any::<bool>()), 1..7)
+    }
+
+    proptest! {
+        // Each case writes a queue and starts a process.
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        /// Whatever waits, a stop interrupts nothing by itself and starts
+        /// nothing. Without `clear` every task is still there afterwards, in
+        /// the same order, and with `force` the killed one comes first.
+        #[test]
+        fn a_stop_keeps_the_queue_unless_told_to_clear_it(
+            queue in queue(),
+            force in any::<bool>(),
+            clear in any::<bool>(),
+        ) {
+            let _limit = crate::testing::time_limit();
+            let home = std::env::temp_dir()
+                .join(format!("rtq-test-stop-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join("config.toml"), "order = \"fifo\"\nweb_port = 0\n").unwrap();
+            let daemon = tests::daemon_in(&home);
+            let line = if cfg!(windows) { "ping -n 31 127.0.0.1 >nul" } else { "sleep 30" };
+            let spec = |after, low| Spec {
+                command: vec![line.into()],
+                shell: true,
+                cwd: home.display().to_string(),
+                env: Some(std::env::vars().collect()),
+                priority: if low { Priority::Low } else { Priority::Normal },
+                after,
+                ..Spec::default()
+            };
+            let running = daemon.submit(spec(None, false)).unwrap();
+            daemon.take_next().unwrap();
+            for (after, low) in &queue {
+                // Any of the earlier tasks, the running one among them.
+                let next = daemon.core().next_id;
+                let after = after.map(|i| 1 + i.index(next as usize - 1) as u64);
+                daemon.submit(spec(after, *low)).unwrap();
+            }
+            let config = daemon.settings().0;
+            let waiting = daemon.core().waiting(&config);
+            let log = home.join("running.log");
+            let (mut child, tree) = start(&spec(None, false), &log).unwrap();
+            daemon.core().starting = None;
+            daemon.core().running.insert(running, Running {
+                tree: Arc::new(tree),
+                cancelled: false,
+                ended: false,
+                processes: Arc::new(Mutex::new(Tracker::new(&Spec::default()))),
+                usage: Arc::new(Mutex::new(Usage::new())),
+            });
+
+            drop(daemon.stop(Stopping::Stop, force, clear));
+
+            let started = daemon.take_next();
+            let killed = if force {
+                child.wait().unwrap();
+                true
+            } else {
+                let ran_on = child.try_wait().unwrap().is_none();
+                daemon.core().running[&running].tree.kill();
+                child.wait().unwrap();
+                !ran_on
+            };
+            daemon.core().running.clear();
+            // As the next rtq reads it.
+            let next = tests::restarted(daemon);
+            let _ = std::fs::remove_dir_all(&home);
+
+            prop_assert!(started.is_none());
+            prop_assert_eq!(killed, force);
+            let mut expected = if clear { Vec::new() } else { waiting };
+            if force && !clear {
+                expected.insert(0, running);
+            }
+            prop_assert_eq!(next, expected);
         }
     }
 }

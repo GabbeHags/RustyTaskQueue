@@ -34,6 +34,10 @@ pub enum Kind {
     RtqStarted,
     RtqStopping,
     RtqRestarting,
+    /// rtq will stop or restart once the running task has ended.
+    StopPending,
+    /// The pending stop or restart was taken back.
+    StopWithdrawn,
     /// Nothing runs and nothing waits.
     QueueEmpty,
     /// The listener was too slow and hears no more: it should read everything

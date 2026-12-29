@@ -212,11 +212,6 @@ pub fn command_line(pid: u32) -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
-/// Nothing here asks a question in a window yet, so the answer is "No".
-pub fn confirm(_title: &str, _text: &str) -> bool {
-    false
-}
-
 /// There are no window messages to handle, so this returns at once.
 pub fn run_message_loop(_every_millis: u32, _after: impl FnMut()) {}
 

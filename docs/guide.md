@@ -486,7 +486,7 @@ which has all the numbers.
 | `rtq events` | [Print what happens to the queue](#events), as it happens |
 | `rtq web [--print]` | Open the queue page, or only print its address |
 | `rtq start` | Start the background process |
-| `rtq stop [--yes]` | Stop the background process and the running task |
+| `rtq stop [--force] [--clear] [--yes]` | [Stop the background process](#stopping-restarting-and-crashes) once the running task has ended |
 | `rtq config` | Show the settings, each with a description |
 | `rtq config set <key> <value> [--yes]` | Change a setting |
 | `rtq --version` | The version |
@@ -519,7 +519,9 @@ gives 2.
 
 A task ends as one of: `succeeded`, `failed`, `cancelled`, or `interrupted`
 (`rtq` stopped while it ran). A task that ended is not started again by itself;
-[`rtq resubmit`](#running-a-task-again) adds it anew.
+[`rtq resubmit`](#running-a-task-again) adds it anew. The one task that runs
+again by itself has not ended: the one that [`rtq stop --force`](#stopping-restarting-and-crashes)
+killed.
 
 ## Which task runs next
 
@@ -675,12 +677,13 @@ when the event is about one task. An event holds nothing else, so ask
 | `started` | A task started running |
 | `finished` | A task succeeded or failed, which `state` says. Also when it could not start |
 | `cancelled` | A waiting or running task was cancelled, or a task it waited for did not succeed |
-| `interrupted` | A task was cut off, because `rtq` stopped, restarted or had ended without cleaning up |
+| `interrupted` | A task was cut off. `state` is `queued` when `rtq stop --force` put it back in the queue, and `interrupted` when `rtq` had ended without cleaning up |
 | `late` | A running task passed its expected time |
 | `reordered` | Waiting tasks changed places |
 | `deleted` | A finished task was deleted to stay within `keep_logs_gb` |
 | `settings_changed` | A setting changed |
 | `rtq_started`, `rtq_stopping`, `rtq_restarting` | `rtq` itself |
+| `stop_pending`, `stop_withdrawn` | A stop or restart waits for the running task, or was taken back |
 | `queue_empty` | Nothing runs and nothing waits any more |
 | `missed` | The reader was too slow and events were left out. Read the queue again |
 
@@ -710,8 +713,8 @@ Open it with `rtq web` or from the tray icon. It is normally at
   [what it used of the computer](#what-a-task-used).
 - **Settings** changes the settings. Under a setting about files, it shows their
   full path on this computer.
-- **Restart** and **Stop** act on `rtq` itself, and ask first when tasks are
-  running or waiting. After a restart the page reconnects by itself. After a
+- **Restart** and **Stop** act on `rtq` itself, once the running task has ended.
+  Waiting tasks stay. After a restart the page reconnects by itself. After a
   stop, start `rtq` again with `rtq start`.
 
 Next to the heading is the version of the `rtq` that serves the page, followed by
@@ -990,18 +993,39 @@ such as `cargo` or `git` read without being told to. So is a command given after
 
 On Windows, `rtq` shows an icon in the notification area. It is green while a
 task runs. Its menu shows how many tasks run and wait, opens the queue page
-(as does a double-click) and has `Exit`, which stops `rtq`.
+(as does a double-click) and has `Exit`, which stops `rtq` once the running task
+has ended.
 
 Set the environment variable `RTQ_NO_TRAY` before `rtq` starts to have no icon.
 
 ## Stopping, restarting and crashes
 
-`rtq stop`, `Exit` in the tray and `Stop` or `Restart` on the web page all stop
-the running task. It ends as `interrupted`. Waiting tasks stay, and run when
-`rtq` runs again.
+`rtq stop` lets the running task finish. No other task starts, and `rtq` then
+stops. The waiting tasks stay, and run in the same order when `rtq` runs again.
+With nothing running it stops at once. `Exit` in the tray and `Stop` on the web
+page do the same, and `Restart` waits in the same way before it starts again.
 
-When tasks are running or waiting, you are asked first. Where nobody can answer,
-`rtq stop` leaves `rtq` running; `rtq stop --yes` stops without asking.
+| Command | Running task | Waiting tasks |
+| --- | --- | --- |
+| `rtq stop` | runs to its end | stay queued |
+| `rtq stop --force` | killed, back at the top of the queue | stay queued |
+| `rtq stop --clear` | runs to its end | removed |
+| `rtq stop --force --clear` | killed, removed | removed |
+
+While it waits, `rtq list` and the web page say so. New tasks are still added,
+and wait. `rtq start` takes the stop back. Pressing Ctrl+C on `rtq stop` does
+not: `rtq` still stops once the task has ended.
+
+`--force` does not ask, and also ends a stop that is waiting. The killed task
+runs first when `rtq` starts again, from the beginning, with the same command and
+environment, so only use it for a task that can safely run twice. A task that
+waits for it with `--after` runs or is cancelled according to how that new run
+ends.
+
+`--clear` cannot be undone, so it asks first. Where nobody can answer, it changes
+nothing without `--yes`. With `--force` it does not ask. The removed tasks end as
+`cancelled`, and stay removed if the stop is taken back. Finished tasks and their
+logs are kept.
 
 Cancel one task with `rtq cancel <number>`. This also ends the programs that task
 started.
@@ -1104,6 +1128,9 @@ that added the task. Commands built into a shell, such as `echo` or `dir`, need
 
 **`rtq is not running, so task <number> cannot progress`.** It was stopped while
 you waited. `rtq start` starts it again.
+
+**`rtq stop` does not return.** It waits for the running task. `rtq stop --force`
+stops at once, and `rtq start` takes the stop back.
 
 **The page is not at port 7878.** Another program uses the port. `rtq web --print`
 gives the right address.

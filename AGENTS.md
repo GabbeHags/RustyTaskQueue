@@ -88,8 +88,9 @@ run the real program are in `tests/cli.rs`.
   The one exception was asked for by whoever added it: a task with `--after` ends
   without running when the task it waits for does not succeed.
 - A task keeps running when whoever submitted it goes away.
-- Stopping `rtq` while tasks run or wait needs a yes, or `--yes`. A command never
-  waits for an answer when there is no terminal.
+- `rtq stop` loses no task: it waits for the running one. Removing waiting tasks
+  with `--clear` needs a yes, or `--yes`, unless `--force` is given too. A command
+  never waits for an answer when there is no terminal.
 - The web page shows tasks, changes settings and stops or restarts rtq. It cannot
   add, cancel or reorder tasks. Every setting has a description, listed in `Config::settings`.
 - The web server answers local host names only, and takes changes only from its

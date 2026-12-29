@@ -16,9 +16,7 @@ use windows as imp;
 
 mod usage;
 
-pub use imp::{
-    ProcessTree, close_std_handles, command_line, confirm, run_message_loop, spawn_detached,
-};
+pub use imp::{ProcessTree, close_std_handles, command_line, run_message_loop, spawn_detached};
 pub use usage::{GpuUse, Meter, Reading};
 
 /// A process of a task, as it was at one look.

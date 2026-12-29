@@ -39,8 +39,7 @@ use windows_sys::Win32::System::Threading::{
     ResumeThread, THREAD_SUSPEND_RESUME, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, IDYES, KillTimer, MB_DEFBUTTON2, MB_ICONWARNING,
-    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MSG, MessageBoxW, SetTimer, TranslateMessage,
+    DispatchMessageW, GetMessageW, KillTimer, MSG, SetTimer, TranslateMessage,
 };
 
 /// A message of our own, unlike any that a job sends.
@@ -458,21 +457,6 @@ pub fn close_std_handles() {
         // null handle means none, and nothing is closed.
         unsafe { SetStdHandle(id, std::ptr::null_mut()) };
     }
-}
-
-/// Shows a yes or no question in a window of its own, with "No" selected,
-/// and waits for the answer. Returns whether it was "Yes".
-pub fn confirm(title: &str, text: &str) -> bool {
-    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
-    let (title, text) = (wide(title), wide(text));
-    // Windows plays a sound for the icon, also when the window is on a desktop
-    // that nobody sees, so the tests ask without one.
-    let icon = if cfg!(test) { 0 } else { MB_ICONWARNING };
-    let style = union(&[MB_YESNO, icon, MB_DEFBUTTON2, MB_SETFOREGROUND, MB_TOPMOST]);
-    // SAFETY: no owner window, and both strings end with a zero and outlive
-    // the call.
-    let answer = unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), style) };
-    answer == IDYES
 }
 
 /// Handles the window messages of this thread, which a tray icon needs, and

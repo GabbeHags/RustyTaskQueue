@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{OwnEstimates, Priority, Resource, State, Task};
+use crate::model::{OwnEstimates, Priority, Resource, State, Stopping, Task};
 use crate::store::{Config, History, Order};
 
 /// Assumed for a task of unknown length when no waiting task has an estimate.
@@ -37,6 +37,7 @@ pub fn expected(task: &Task, history: &History) -> (Option<u64>, Source) {
 
 /// The queued tasks in the order they will start. A low priority task comes
 /// after every normal one, whatever the order and however long it has waited.
+/// Only a task that was killed to stop rtq comes before everything.
 pub fn order<'a>(
     queued: Vec<&'a Task>,
     history: &History,
@@ -75,6 +76,8 @@ pub fn order<'a>(
             });
         }
     }
+    // Stable, so the others keep their places.
+    queued.sort_by_key(|t| !t.first);
     behind_what_they_wait_for(queued)
 }
 
@@ -266,6 +269,9 @@ pub struct View {
 pub struct Snapshot {
     pub generated_ms: u64,
     pub daemon_running: bool,
+    /// Set while rtq waits for the running task to end before it stops.
+    #[serde(default)]
+    pub stopping: Option<Stopping>,
     pub order: Order,
     pub running: Vec<View>,
     pub waiting: Vec<View>,
@@ -281,20 +287,6 @@ impl Snapshot {
             .chain(&self.waiting)
             .chain(&self.finished)
             .find(|v| v.id == id)
-    }
-
-    /// How many waiting tasks will not run if the running ones are cut off.
-    pub fn lost_by_stopping(&self) -> usize {
-        let mut cut: BTreeSet<u64> = self.running.iter().map(|v| v.id).collect();
-        let mut lost = 0;
-        // Each comes after the one it waits for.
-        for view in &self.waiting {
-            if view.after.is_some_and(|id| cut.contains(&id)) {
-                cut.insert(view.id);
-                lost += 1;
-            }
-        }
-        lost
     }
 }
 
@@ -424,6 +416,7 @@ pub fn snapshot<'a>(
     let mut snapshot = Snapshot {
         generated_ms: now,
         daemon_running: false,
+        stopping: None,
         order: config.order,
         running,
         waiting,
@@ -794,24 +787,6 @@ mod tests {
         assert_eq!(over(Some(70)), [6, 9]);
         assert_eq!(over(Some(100)), [0u64; 0]);
         assert_eq!(over(None), [0u64; 0]);
-    }
-
-    #[test]
-    fn stopping_loses_the_tasks_that_wait_for_a_running_one() {
-        let mut running = task(1, Some(100), 0);
-        running.state = State::Running;
-        // Task 3 waits for it through task 2, and task 4 not at all.
-        let tasks = [running, then(2, 1, 1), then(3, 1, 2), task(4, Some(1), 0)];
-        let snap = snapshot(
-            &tasks,
-            &History::default(),
-            &Config::default(),
-            |_| String::new(),
-            0,
-            10,
-            &[],
-        );
-        assert_eq!(snap.lost_by_stopping(), 2);
     }
 
     #[test]

@@ -272,8 +272,7 @@ fn starts_a_detached_process_in_a_group_of_its_own_with_no_streams() {
 }
 
 #[test]
-fn has_no_window_to_ask_in_or_to_handle() {
-    assert!(!confirm("A title", "A question from a test."));
+fn has_no_window_to_handle() {
     run_message_loop(10, || panic!("there are no messages"));
 }
 
