@@ -715,7 +715,7 @@ pub(crate) fn build_chain(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Spec;
+    use crate::model::{ScriptEstimate, Spec};
     use crate::processes::Entry;
 
     fn script(path: &str, text: &str, calls: Vec<Script>) -> Script {
@@ -1356,6 +1356,204 @@ mod tests {
             let graph = folder.graph(&["cmd", "/c", "job.cmd"], &[process]);
             assert_eq!(graph.nodes[1].state, Progress::Unknown, "{line}");
         }
+    }
+
+    /// The programs a script is read to run, and whether that is all it does.
+    fn read(path: &str, text: &str) -> (Vec<String>, bool) {
+        let ctx = script::context(&task(State::Running).spec);
+        let (commands, _, readable) = commands(&script(path, text, Vec::new()), &ctx);
+        let mut programs: Vec<String> = commands.keys().map(|words| words.join("|")).collect();
+        programs.sort();
+        (programs, readable)
+    }
+
+    #[test]
+    fn says_when_a_script_cannot_be_read_in_full() {
+        for (path, text) in [
+            ("a.sh", "tool $NAME"),
+            ("a.cmd", "tool %NAME%"),
+            ("a.cmd", "tool !NAME!"),
+            // What follows does not make up for it.
+            ("a.cmd", "tool %NAME%\necho done"),
+            ("a.ps1", "Start-Sleep 5"),
+            // Arguments are added on the way, or it runs where it is not seen.
+            ("a.sh", "xargs tool"),
+            ("a.ps1", "Invoke-Command -FilePath tool"),
+        ] {
+            assert_eq!(read(path, text), (Vec::new(), false), "{text}");
+        }
+        for (path, text, program) in [
+            // One `%` alone names no variable.
+            ("a.cmd", "tool +%s", "tool|+%s"),
+            ("a.cmd", "tool \"\" x", "tool||x"),
+            ("a.sh", "cd sub\ntool", "tool"),
+        ] {
+            assert_eq!(read(path, text), (vec![program.into()], true), "{text}");
+        }
+        // Neither a key of a table nor an assignment is a program.
+        for text in ["name = \"x\"", "x=1"] {
+            assert_eq!(read("a.ps1", text), (Vec::new(), true), "{text}");
+        }
+    }
+
+    #[test]
+    fn knows_an_assignment_and_a_builtin_that_hides_work() {
+        assert!(assignment("A_1=x"));
+        assert!(!assignment("=x"));
+        assert!(!assignment("a-b=x"));
+        assert!(!assignment("cargo"));
+        for (word, dialect) in [
+            ("FOR", Dialect::Cmd),
+            ("start", Dialect::Cmd),
+            ("Start-Job", Dialect::PowerShell),
+            ("Invoke-Build", Dialect::PowerShell),
+            ("Wait-Job", Dialect::PowerShell),
+            ("eval", Dialect::Sh),
+        ] {
+            assert!(hides_work(word, dialect), "{word}");
+        }
+        assert!(!hides_work("echo", Dialect::Cmd));
+        assert!(!hides_work("Write-Host", Dialect::PowerShell));
+        assert!(!hides_work("cd", Dialect::Sh));
+    }
+
+    #[test]
+    fn only_what_a_shell_runs_is_a_program_of_the_task() {
+        let tree = tree(&[
+            (None, "cmd /c job.cmd", 0, Some(100)),
+            (Some(0), "cargo test", 10, Some(20)),
+            // What a program starts, through a shell or not, is part of it.
+            (Some(1), "rustc a.rs", 11, Some(19)),
+            (Some(1), "cmd /c x", 12, Some(18)),
+            (Some(3), "link a.obj", 13, Some(17)),
+            // A wrapper with nothing below it is a program of its own.
+            (Some(0), "timeout 5", 20, Some(27)),
+            (Some(0), "env X=1 make", 30, Some(45)),
+            (Some(6), "make", 30, Some(45)),
+            // A script is not a program, and this one has not ended.
+            (Some(0), "python x.py", 50, Some(60)),
+            (Some(0), "ninja", 60, None),
+        ]);
+        let ctx = script::context(&task(State::Succeeded).spec);
+        let found: Vec<(String, u64)> = programs(&tree, &ctx)
+            .into_iter()
+            .map(|(words, ms)| (words.join(" "), ms))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("cargo test".into(), 10),
+                ("timeout 5".into(), 7),
+                ("make".into(), 15),
+            ]
+        );
+    }
+
+    /// `job.cmd`, which calls a batch file for each of these, named `a.cmd` and
+    /// on.
+    fn calling(texts: &[&str]) -> Script {
+        let names = ["a", "b", "c"];
+        let lines: Vec<String> = names[..texts.len()]
+            .iter()
+            .map(|name| format!("call {name}.cmd"))
+            .collect();
+        let called = names
+            .iter()
+            .zip(texts)
+            .map(|(name, text)| script(&format!("w/{name}.cmd"), text, Vec::new()))
+            .collect();
+        script("w/job.cmd", &lines.join("\n"), called)
+    }
+
+    /// Command lines, each with when it started and ended.
+    type Runs<'a> = &'a [(&'a str, u64, u64)];
+
+    /// The graph of `calling`, after its shell ran these.
+    fn graph_of(texts: &[&str], ran: Runs, state: State) -> Graph {
+        let mut list = vec![(None, "cmd /c job.cmd", 0, None)];
+        list.extend(
+            ran.iter()
+                .map(|&(command, from, to)| (Some(0), command, from, Some(to))),
+        );
+        build(&calling(texts), Some(&tree(&list)), &task(state), 500)
+    }
+
+    #[test]
+    fn a_script_runs_on_until_its_programs_are_through() {
+        let cases: [(&str, Runs, Progress); 4] = [
+            ("ninja\nmake", &[("ninja", 10, 20)], Progress::Running),
+            ("ninja", &[("ninja", 10, 20)], Progress::Done),
+            // Another script has gone on to its own program.
+            (
+                "ninja\nmake",
+                &[("ninja", 10, 20), ("zz", 20, 30)],
+                Progress::Done,
+            ),
+            // Its own process has ended, whatever was seen of its lines.
+            ("ninja\nmake", &[("cmd /c a.cmd", 10, 20)], Progress::Done),
+        ];
+        for (text, ran, expected) in cases {
+            let graph = graph_of(&[text, "zz"], ran, State::Running);
+            assert_eq!(graph.nodes[1].state, expected, "{text} {ran:?}");
+        }
+    }
+
+    #[test]
+    fn a_script_that_a_later_one_passed_is_not_said_to_be_coming() {
+        let graph = graph_of(&["aa", "bb", "cc"], &[("bb", 10, 20)], State::Running);
+        assert_eq!(
+            shown(&graph)[1..],
+            ["a.cmd Unknown 0", "b.cmd Done 1 10", "c.cmd NotStarted 0"]
+        );
+    }
+
+    /// One run is timed from its first program to its last, what lies between
+    /// included.
+    #[test]
+    fn a_single_run_takes_in_the_time_between_its_programs() {
+        let ran = [("ninja", 10, 20), ("make", 30, 40)];
+        let graph = graph_of(&["ninja\nmake"], &ran, State::Succeeded);
+        assert_eq!(shown(&graph)[1], "a.cmd Done 1 30");
+    }
+
+    #[test]
+    fn a_task_that_never_started_skipped_its_own_script() {
+        let mut task = task(State::Cancelled);
+        task.started_ms = None;
+        let graph = build(&calling(&["ninja"]), None, &task, 500);
+        assert_eq!(shown(&graph), ["job.cmd Skipped 0", "a.cmd Skipped 0"]);
+    }
+
+    #[test]
+    fn each_script_shows_what_it_was_expected_to_take() {
+        let mut task = task(State::Queued);
+        task.script_estimates = [
+            ("w/job.cmd", 0, true),
+            ("w/a.cmd", 5, false),
+            // Nothing of it was known.
+            ("w/b.cmd", 0, false),
+        ]
+        .map(|(path, ms, complete)| ScriptEstimate {
+            path: path.into(),
+            ms,
+            complete,
+        })
+        .into();
+        let graph = build(&calling(&["aa", "bb", "cc"]), None, &task, 500);
+        let expected: Vec<_> = graph
+            .nodes
+            .iter()
+            .map(|n| (n.expected_ms, n.expected_at_least))
+            .collect();
+        assert_eq!(
+            expected,
+            [
+                (Some(0), false),
+                (Some(5), true),
+                (None, false),
+                (None, false)
+            ]
+        );
     }
 }
 
