@@ -84,6 +84,10 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+CI runs the tests with [cargo-nextest](https://nexte.st/), which is faster and
+runs each test in a process of its own. `cargo test` is enough before you open a
+pull request.
+
 To try a change by hand, never use the queue you work with. Point `RTQ_HOME` at a
 temporary folder, set a different `web_port` there, and set `RTQ_NO_TRAY=1`
 unless you are testing the tray icon. Run `rtq stop` in that folder when you are
