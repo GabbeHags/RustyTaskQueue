@@ -121,17 +121,11 @@ impl Tree {
                 None => wanted.push(*ask),
             }
         }
-        let mut levels = Vec::new();
-        let mut followed = 0;
-        let mut next = 0;
-        while let Some(&Ask { under, from }) = wanted.get(next) {
-            next += 1;
-            let Some(list) = children.get(under.map_or(0, |at| at.saturating_add(1))) else {
-                continue;
-            };
+        let level = |Ask { under, from }: Ask| {
+            let list = children.get(under.map_or(0, |at| at.saturating_add(1)))?;
             // Past the end is the last part, which a running task keeps adding to.
             let from = from.min(list.len().saturating_sub(1) / PER_LEVEL * PER_LEVEL);
-            let processes: Vec<Shown> = list
+            let processes = list
                 .iter()
                 .skip(from)
                 .take(PER_LEVEL)
@@ -141,25 +135,30 @@ impl Tree {
                     entry: self.processes[at].clone(),
                 })
                 .collect();
-            if let [only] = &processes[..]
-                && list.len() == 1
-                && only.children > 0
-                && followed < FOLLOWED
-                && !wanted.iter().any(|w| w.under == Some(only.at))
-            {
-                followed += 1;
-                wanted.push(Ask {
-                    under: Some(only.at),
-                    from: 0,
-                });
-            }
-            levels.push(Level {
+            Some(Level {
                 under,
                 count: list.len(),
                 from,
                 processes,
-            });
-        }
+            })
+        };
+        // What a process that is alone on its level started, if not asked for.
+        let below = |above: &Level| match &above.processes[..] {
+            [only] if above.count == 1 && only.children > 0 => Some(Ask {
+                under: Some(only.at),
+                from: 0,
+            })
+            .filter(|next| wanted.iter().all(|w| w.under != next.under)),
+            _ => None,
+        };
+        // `take` ends it, whatever a damaged file says about who started whom.
+        let levels = wanted
+            .iter()
+            .flat_map(|&ask| {
+                std::iter::successors(level(ask), |above| below(above).and_then(level))
+                    .take(FOLLOWED + 1)
+            })
+            .collect();
         View {
             total: self.processes.len(),
             per_level: PER_LEVEL,
@@ -697,7 +696,7 @@ mod tests {
         ];
         assert_eq!(levels(&view_of(&parents, &[])), followed);
         let view = view_of(&parents, &[(Some(3), 0), (Some(99), 0)]);
-        assert_eq!(levels(&view)[1], (Some(3), 1, 0, vec![4]));
+        assert_eq!(levels(&view)[3], (Some(3), 1, 0, vec![4]));
         assert_eq!(view.levels.len(), 4);
         assert_eq!(view.total, 5);
         let below = &view.levels.iter().find(|l| l.under == Some(1)).unwrap();
