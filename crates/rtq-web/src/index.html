@@ -57,6 +57,8 @@
   #task-graph > div { overflow: auto; max-height: 65vh; }
   #task-graph svg { display: block; font-size: .8rem; }
   #task-graph .edge { fill: none; stroke: var(--muted); }
+  #task-graph .node.program { font-size: .75rem; }
+  #task-graph .node.program rect { rx: 3px; }
   #task-graph .node { cursor: pointer; --state: light-dark(#6b6b6b, #a0a0a0); }
   #task-graph .node rect { fill: transparent; stroke: var(--state); stroke-width: 1.5; }
   #task-graph .node text { fill: currentColor; }
@@ -150,7 +152,8 @@
 </details>
 <details id="task-graph" hidden>
   <summary></summary>
-  <p class="meta">Worked out from the programs seen to run, so it is a guess, and a time marked ~ is rough. Select a script to read it.</p>
+  <p class="meta">Worked out from the programs seen to run, so it is a guess, and a time marked ~ is rough. Select a script to read it, or a program to see what ran.</p>
+  <label><input type="checkbox" id="task-graph-programs" checked> Show programs</label>
   <div></div>
   <section></section>
 </details>
@@ -963,32 +966,73 @@ function findScript(script, path) {
   return script.path === path ? script : null;
 }
 
-// The script of the selected node, below the graph.
+// A program box is known by where its line is, not by what it says.
+const programKey = p => '\n' + p.script + ':' + p.line + ':' + p.written;
+
+// The script or program of the selected box, below the graph.
 function showSelected(view) {
   const panel = $('task-graph').querySelector('section');
+  const program = view.programs?.find(p => programKey(p) === view.selected);
+  if (program) {
+    const seen = program.seen === null ? 'Not seen to run.' : 'Seen to run:';
+    const parts = [el('p', 'meta', 'Line ' + program.line + ': ' + program.written), el('p', 'meta', seen)];
+    if (program.seen !== null) parts.push(el('pre', '', program.seen));
+    update({}, panel, parts);
+    return;
+  }
   const script = view.selected === null ? null : findScript(view.scripts, view.selected);
   const parts = script === null ? [] : scriptContents({ ...script, calls: [] });
   update({}, panel, parts);
 }
 
+// Remembered, as it is a way of looking rather than something about one task.
+const PROGRAMS_HIDDEN = 'rtq.graph.programsHidden';
+
+function howFar(n) {
+  let how = PROGRESS[n.state];
+  if (n.ran_ms !== null) how += ', ' + (n.guessed ? '~' : '') + span(Math.floor(n.ran_ms / 1000));
+  if (n.runs > 1) how += ', ' + n.runs + ' times';
+  if (n.expected_ms != null) {
+    how += ', est. ' + (n.expected_at_least ? '≥' : '') + span(Math.ceil(n.expected_ms / 1000));
+    // The time it ran is that of all its runs together.
+    if (n.runs > 1) how += ' each';
+  }
+  return how;
+}
+
 function fillGraph(view, graph) {
   const box = $('task-graph');
-  // A script that calls none has nothing to draw.
-  box.hidden = graph === null || graph.nodes.length < 2;
-  const text = JSON.stringify(graph);
+  const programs = graph?.programs ?? [];
+  // A script that calls none and runs nothing has nothing to draw.
+  box.hidden = graph === null || graph.nodes.length + programs.length < 2;
+  const hidden = localStorage.getItem(PROGRAMS_HIDDEN) === 'yes';
+  const toggle = $('task-graph-programs');
+  toggle.checked = !hidden;
+  toggle.parentElement.hidden = programs.length === 0;
+  toggle.onchange = () => {
+    localStorage.setItem(PROGRAMS_HIDDEN, toggle.checked ? 'no' : 'yes');
+    view.graph = undefined;
+    fillGraph(view, graph);
+  };
+  const text = JSON.stringify(graph) + hidden;
   if (box.hidden || view.graph === text) return;
   view.graph = text;
+  view.programs = programs;
   const { nodes, edges } = graph;
-  const count = state => nodes.filter(n => n.state === state).length;
-  box.querySelector('summary').textContent = 'Script graph (' + count('done') + ' of ' + nodes.length + ' done' +
+  const all = [...nodes, ...programs.filter(p => !p.more)];
+  const count = state => all.filter(n => n.state === state).length;
+  box.querySelector('summary').textContent = 'Script graph (' + count('done') + ' of ' + all.length + ' done' +
     (count('running') ? ', ' + count('running') + ' running' : '') + ')';
-  const WIDTH = 210, HEIGHT = 44, ACROSS = 250, DOWN = 56;
-  const rows = [];
-  const places = columns(nodes.length, edges).map(column => {
-    rows[column] = (rows[column] ?? 0) + 1;
-    return [column * ACROSS + 2, (rows[column] - 1) * DOWN + 2];
+  const WIDTH = 210, HEIGHT = 44, ACROSS = 250, DOWN = 56, INDENT = 18;
+  // Each script has its programs below it, in the order of its lines.
+  const shown = nodes.map((_, i) => hidden ? [] : programs.filter(p => p.script === i));
+  const bottoms = [];
+  const places = columns(nodes.length, edges).map((column, i) => {
+    const y = bottoms[column] ?? 2;
+    bottoms[column] = y + (1 + shown[i].length) * DOWN;
+    return [column * ACROSS + 2, y];
   });
-  const size = { width: (rows.length - 1) * ACROSS + WIDTH + 4, height: (Math.max(...rows) - 1) * DOWN + HEIGHT + 4 };
+  const size = { width: (bottoms.length - 1) * ACROSS + WIDTH + 4, height: Math.max(...bottoms) - (DOWN - HEIGHT) + 2 };
   const picture = svg('svg', size);
   for (const [a, b] of edges) {
     const [x1, y1] = [places[a][0] + WIDTH, places[a][1] + HEIGHT / 2];
@@ -998,27 +1042,18 @@ function fillGraph(view, graph) {
   }
   const focused = document.activeElement?.dataset.path;
   let refocus;
-  nodes.forEach((n, i) => {
-    const [x, y] = places[i];
-    const name = fileName(n.path);
-    let how = PROGRESS[n.state];
-    if (n.ran_ms !== null) how += ', ' + (n.guessed ? '~' : '') + span(Math.floor(n.ran_ms / 1000));
-    if (n.runs > 1) how += ', ' + n.runs + ' times';
-    if (n.expected_ms != null) {
-      how += ', est. ' + (n.expected_at_least ? '≥' : '') + span(Math.ceil(n.expected_ms / 1000));
-      // The time it ran is that of all its runs together.
-      if (n.runs > 1) how += ' each';
-    }
-    const node = svg('g', { class: 'node ' + n.state, tabindex: 0, role: 'button', 'aria-pressed': view.selected === n.path });
-    node.dataset.path = n.path;
+  const draw = (key, state, x, y, width, label, how, title, extra) => {
+    const node = svg('g', { class: 'node ' + state + extra, tabindex: 0, role: 'button', 'aria-pressed': view.selected === key });
+    node.dataset.path = key;
+    const length = Math.floor(width / 7.4);
     node.append(
-      svg('title', {}, n.path + ': ' + how),
-      svg('rect', { x, y, width: WIDTH, height: HEIGHT, rx: 6 }),
-      svg('text', { x: x + 8, y: y + 18 }, name.length > 28 ? name.slice(0, 27) + '…' : name),
+      svg('title', {}, title),
+      svg('rect', { x, y, width, height: HEIGHT, rx: 6 }),
+      svg('text', { x: x + 8, y: y + 18 }, label.length > length ? label.slice(0, length - 1) + '…' : label),
       svg('text', { x: x + 8, y: y + 35, class: 'how' }, how),
     );
     const select = () => {
-      view.selected = view.selected === n.path ? null : n.path;
+      view.selected = view.selected === key ? null : key;
       for (const other of picture.querySelectorAll('.node')) {
         other.setAttribute('aria-pressed', other.dataset.path === view.selected);
       }
@@ -1031,11 +1066,23 @@ function fillGraph(view, graph) {
       event.preventDefault();
       select();
     });
-    if (focused === n.path) refocus = node;
+    if (focused === key) refocus = node;
     picture.append(node);
+  };
+  nodes.forEach((n, i) => {
+    const [x, y] = places[i];
+    draw(n.path, n.state, x, y, WIDTH, fileName(n.path), howFar(n), n.path + ': ' + howFar(n), '');
+    shown[i].forEach((p, row) => {
+      const top = y + (row + 1) * DOWN;
+      picture.append(svg('path', { class: 'edge', d: `M${x + 8} ${top - DOWN + HEIGHT} V${top + HEIGHT / 2} H${x + INDENT}` }));
+      const how = howFar(p);
+      const title = p.written + ': ' + how + (p.seen === null ? '' : '\nSeen to run: ' + p.seen);
+      draw(programKey(p), p.state, x + INDENT, top, WIDTH - INDENT, p.written, how, title, ' program');
+    });
   });
   box.querySelector('div').replaceChildren(picture);
   refocus?.focus({ preventScroll: true });
+  showSelected(view);
 }
 
 // The copy never changes, so this is done once for each view of a task.

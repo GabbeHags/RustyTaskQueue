@@ -71,6 +71,7 @@ run the real program are in `tests/cli.rs`.
 | `variables.rs` | Which variables `rtq` and a task's scripts change or use. No side effects |
 | `usage.rs` | What a task used of the CPU, memory and GPUs over time |
 | `graph.rs` | How far a task has got through its scripts. No side effects |
+| `programs.rs` | The programs that the scripts of a task run, for the graph. No side effects |
 | `compare.rs` | What differs between a resubmitted task and the old one. No side effects |
 | `estimate.rs` | What scripts are expected to take, and what a run teaches. No side effects |
 | `ipc.rs` | Messages to and from the background process |
