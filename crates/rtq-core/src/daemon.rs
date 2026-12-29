@@ -1825,11 +1825,25 @@ mod tests {
         let daemon = home.daemon();
         add(&daemon, 1, State::Queued, home.spec("a"));
         assert!(daemon.processes(1).is_none());
+        assert!(daemon.process_view(1, &[]).is_none());
         assert!(daemon.usage(1).is_none());
         assert!(daemon.script(1).is_none());
         assert!(daemon.graph(1).is_none());
         assert!(daemon.env_file(1).is_none());
         assert!(daemon.variables(9).is_empty());
+    }
+
+    #[test]
+    fn the_parts_of_a_finished_tasks_tree_are_read_from_disk() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        add(&daemon, 1, State::Succeeded, home.spec("a"));
+        let tree = Tree {
+            unread: 3,
+            ..Tree::default()
+        };
+        daemon.store.save_processes(1, &tree).unwrap();
+        assert_eq!(daemon.process_view(1, &[]).unwrap().unread, 3);
     }
 
     #[test]
@@ -1847,6 +1861,7 @@ mod tests {
         tracker.lock().unwrap().missed();
         usage.lock().unwrap().cores = 77;
         assert_eq!(daemon.processes(1).unwrap().unread, 1);
+        assert_eq!(daemon.process_view(1, &[]).unwrap().unread, 1);
         assert_eq!(daemon.usage(1).unwrap().cores, 77);
         daemon.keep_processes(1, &tracker, false);
         daemon.keep_usage(1, &usage);
