@@ -492,7 +492,7 @@ fn observe<'a>(
             && by_shell
             && !outside
             && process.parent.is_some()
-            && let Some(caller) = above.or((!chain && !files.is_empty()).then_some(0))
+            && let Some(caller) = above.or((!chain).then_some(0))
             && let Some(path) = unnamed(process.command.as_str(), &words, ctx, files)
         {
             let name = key(&path);
@@ -517,7 +517,7 @@ fn observe<'a>(
             .parent
             .filter(|&at| shells[at])
             .and(above)
-            .filter(|&at| files[at].text.is_none() && (!chain || at > 0));
+            .filter(|&at| files[at].text.is_none());
         if script.is_none()
             && !(shell && parents.contains(&shells.len()))
             && let Some(at) = unread
@@ -1098,6 +1098,110 @@ mod tests {
         let graph = build(&root, Some(&tree), &task(State::Succeeded), 500);
         assert_eq!(graph.nodes.len(), 1);
         assert_eq!(boxes(&graph), ["job.ps1: npm install Done"]);
+    }
+
+    #[test]
+    fn a_written_batch_file_run_twice_or_by_itself_is_one_script() {
+        let root = script("w/job.cmd", "cmd /c %PLAN%", Vec::new());
+        let tree = tree(&[
+            (None, "cmd /c job.cmd", 0, Some(100)),
+            (Some(0), r#"cmd /c "my plans/plan.cmd""#, 10, Some(20)),
+            (Some(0), r#"cmd /c "my plans/plan.cmd""#, 30, Some(40)),
+            (Some(2), r#"cmd /c "my plans/plan.cmd""#, 31, Some(39)),
+        ]);
+        let graph = build(&root, Some(&tree), &task(State::Succeeded), 500);
+        assert_eq!(shown(&graph), ["job.cmd Done 1 100", "plan.cmd Done 2 20"]);
+        assert_eq!(graph.edges, [(0, 1)]);
+    }
+
+    #[test]
+    fn a_shell_with_something_below_it_is_no_program_of_a_written_batch_file() {
+        let root = script("w/job.cmd", "cmd /c %PLAN%", Vec::new());
+        let tree = tree(&[
+            (None, "cmd /c job.cmd", 0, Some(100)),
+            (Some(0), "cmd /c plan.cmd", 1, Some(90)),
+            // A shell that shows its work below it, and one that does not.
+            (Some(1), "cmd /c ver&dir", 2, Some(3)),
+            (Some(2), "findstr x", 2, Some(3)),
+            (Some(1), "cmd /c echo", 4, Some(5)),
+            // A program counts whether or not it starts others.
+            (Some(1), "cargo build", 6, Some(7)),
+            (Some(5), "rustc main.rs", 6, Some(7)),
+        ]);
+        let graph = build(&root, Some(&tree), &task(State::Succeeded), 500);
+        assert_eq!(
+            boxes(&graph)[1..],
+            [
+                "plan.cmd: findstr x Done seen",
+                "plan.cmd: cmd /c echo Done seen",
+                "plan.cmd: cargo build Done seen",
+            ]
+        );
+    }
+
+    #[test]
+    fn counts_the_runs_of_each_program_of_each_written_batch_file() {
+        let root = script("w/job.cmd", "cmd /c %PLAN%", Vec::new());
+        let tree = tree(&[
+            (None, "cmd /c job.cmd", 0, Some(100)),
+            (Some(0), "cmd /c a.cmd", 1, Some(40)),
+            (Some(1), "make x", 2, Some(3)),
+            (Some(1), "make y", 4, Some(5)),
+            (Some(1), "make x", 6, Some(8)),
+            (Some(0), "cmd /c b.cmd", 41, Some(90)),
+            (Some(5), "make x", 42, Some(50)),
+        ]);
+        let graph = build(&root, Some(&tree), &task(State::Succeeded), 500);
+        let found: Vec<_> = graph
+            .programs
+            .iter()
+            .filter(|p| p.seen_only)
+            .map(|p| {
+                (
+                    p.script,
+                    p.written.as_str(),
+                    p.runs,
+                    p.ran_ms,
+                    p.seen.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (1, "make x", 2, Some(3), Some("make x")),
+                (1, "make y", 1, Some(1), Some("make y")),
+                (2, "make x", 1, Some(8), Some("make x")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_program_whose_command_line_was_not_read_goes_by_its_name() {
+        let root = script("w/job.cmd", "cmd /c %PLAN%", Vec::new());
+        let mut tree = tree(&[
+            (None, "cmd /c job.cmd", 0, Some(100)),
+            (Some(0), "cmd /c plan.cmd", 1, Some(40)),
+            (Some(1), "make", 2, Some(3)),
+        ]);
+        tree.processes[2].command.clear();
+        let graph = build(&root, Some(&tree), &task(State::Succeeded), 500);
+        let program = graph.programs.iter().find(|p| p.seen_only).unwrap();
+        assert_eq!((program.written.as_str(), &program.seen), ("make", &None));
+    }
+
+    #[test]
+    fn a_batch_file_found_on_the_path_is_no_script_of_the_task() {
+        let root = script("w/job.cmd", "cmd /c %PLAN%", Vec::new());
+        let tree = tree(&[
+            (None, "cmd /c job.cmd", 0, Some(100)),
+            (Some(0), "cmd /c tools/lint.cmd", 1, Some(2)),
+            (Some(0), "cmd /c build/plan.cmd", 3, Some(4)),
+        ]);
+        let mut task = task(State::Succeeded);
+        task.spec.env = Some([("PATH".to_string(), "w/tools".to_string())].into());
+        let graph = build(&root, Some(&tree), &task, 500);
+        assert_eq!(shown(&graph), ["job.cmd Done 1 100", "plan.cmd Done 1 1"]);
     }
 
     #[test]
