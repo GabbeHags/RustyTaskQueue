@@ -312,7 +312,7 @@ fn commands(script: &Script, ctx: &Ctx) -> (HashMap<Vec<String>, u32>, HashSet<S
     (commands, spawned, readable)
 }
 
-fn node(path: &str) -> Node {
+pub(crate) fn node(path: &str) -> Node {
     Node {
         path: path.to_string(),
         state: Progress::Unknown,

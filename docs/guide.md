@@ -893,8 +893,15 @@ seen to run shows that all before it are `done`, even one that could not be seen
 - Commands that run the same program are told apart by their arguments. Where
   those do not tell them apart, they are taken to run in order, and the boxes
   are guesses, with times marked `~`.
-- A line joined with `||`, `;`, `&` or a pipe, or with parentheses or blocks,
-  gets no boxes for its commands, and the page says why.
+- A pipeline, such as `cargo test 2>&1 | findstr FAIL`, is one command, with one
+  box.
+- A line joined with `||`, `;` or `&`, or with parentheses or blocks, gets no
+  boxes for its commands, and the page says why.
+- `cmd` does not quote with `'`, so a `|` between single quotes is a pipe there.
+  The page says so. Use double quotes.
+
+A task with one command, and no script, has a `Command graph` with that command
+as its only box. It runs as long as the task does.
 
 ### The processes of a task
 

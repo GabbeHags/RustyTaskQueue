@@ -775,34 +775,44 @@ impl Daemon {
     pub fn graph(&self, id: u64) -> Option<Graph> {
         let task = self.core().tasks.get(&id)?.clone();
         let processes = self.processes(id);
+        let tree = processes.as_ref();
+        let warning = chain::warning(&task.spec).map(str::to_string);
         let note = match chain::of_task(&task.spec) {
             Some((chain::Parsed::Steps(steps), dialect)) => {
                 let (script, steps) = self.read_chain(&task, &steps, dialect);
-                let tree = processes.as_ref();
-                return Some(graph::build_chain(&script, &steps, tree, &task, now_ms()));
+                let mut graph = graph::build_chain(&script, &steps, tree, &task, now_ms());
+                graph.note = warning;
+                return Some(graph);
             }
             Some((chain::Parsed::Unsupported(why), _)) => Some(why.to_string()),
             None => None,
         };
         let mut graph = match self.script_run(id) {
-            Some(script) => graph::build(&script, processes.as_ref(), &task, now_ms()),
+            Some(script) => graph::build(&script, tree, &task, now_ms()),
             None if note.is_some() => Graph::default(),
-            None => return None,
+            None => chain::one_box(&task, tree, now_ms()),
         };
-        graph.note = note;
+        graph.note = match (note, warning) {
+            (Some(note), Some(warning)) => Some(format!("{note} {warning}")),
+            (note, warning) => note.or(warning),
+        };
         Some(graph)
     }
 
-    /// The scripts of a line of commands joined with `&&`: the line with one
-    /// command to each of its lines, and what those call. `None` for a task
-    /// whose graph is not of such a line.
+    /// The scripts of a line of commands joined with `&&`, or of one command:
+    /// the line with one command to each of its lines, and what those call.
+    /// `None` for a task whose graph is not of such a line.
     pub fn chain_script(&self, id: u64) -> Option<Script> {
         let task = self.core().tasks.get(&id)?.clone();
-        match chain::of_task(&task.spec)? {
-            (chain::Parsed::Steps(steps), dialect) => {
+        match chain::of_task(&task.spec) {
+            Some((chain::Parsed::Steps(steps), dialect)) => {
                 Some(self.read_chain(&task, &steps, dialect).0)
             }
-            (chain::Parsed::Unsupported(_), _) => None,
+            Some((chain::Parsed::Unsupported(_), _)) => None,
+            None => self
+                .script_run(id)
+                .is_none()
+                .then(|| chain::one(&task.spec)),
         }
     }
 
@@ -1713,12 +1723,21 @@ mod tests {
         let refused = daemon.graph(2).unwrap();
         assert!(refused.note.is_some() && refused.nodes.is_empty());
         add(&daemon, 3, State::Queued, home.spec("make"));
-        assert!(daemon.graph(3).is_none());
+        let one = daemon.graph(3).unwrap();
+        assert!(one.chain && one.note.is_none());
+        assert_eq!((one.nodes.len(), one.programs.len()), (1, 1));
+        assert_eq!(one.programs[0].written, "make");
+        assert_eq!(
+            daemon.chain_script(3).unwrap().text.as_deref(),
+            Some("make")
+        );
+        add(&daemon, 4, State::Queued, chain("a | b || c"));
+        assert!(daemon.graph(4).unwrap().programs.is_empty());
         // The page reads the scripts of the boxes apart from the graph.
         let shown = daemon.chain_script(1).unwrap();
         assert_eq!(shown.text.as_deref(), Some("sh a.sh\nmake"));
         assert_eq!(shown.calls[0].text.as_deref(), Some("make"));
-        assert!(daemon.chain_script(2).is_none() && daemon.chain_script(3).is_none());
+        assert!(daemon.chain_script(2).is_none() && daemon.chain_script(9).is_none());
     }
 
     #[test]
@@ -2116,7 +2135,9 @@ mod tests {
         assert!(daemon.process_view(1, &[]).is_none());
         assert!(daemon.usage(1).is_none());
         assert!(daemon.script(1).is_none());
-        assert!(daemon.graph(1).is_none());
+        assert!(daemon.graph(9).is_none() && daemon.chain_script(9).is_none());
+        // Its command is known all the same.
+        assert_eq!(daemon.graph(1).unwrap().programs[0].written, "a");
         assert!(daemon.env_file(1).is_none());
         assert!(daemon.variables(9).is_empty());
     }
@@ -3199,7 +3220,8 @@ mod properties {
             let none = daemon.graph(2);
             let _ = std::fs::remove_dir_all(&folder);
 
-            prop_assert!(none.is_none());
+            // With no script, the command is the one box.
+            prop_assert!(none.is_some_and(|g| g.chain && g.programs.len() == 1));
             // A script that is gone when the task has ended still has its box.
             prop_assert!(graph.is_some() && script.is_some());
             let (graph, script) = (graph.unwrap(), script.unwrap());
