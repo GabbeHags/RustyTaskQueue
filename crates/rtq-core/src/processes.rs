@@ -619,6 +619,28 @@ mod tests {
     }
 
     #[test]
+    fn a_command_that_just_fits_is_not_cut() {
+        let mut tracker = Tracker {
+            most_text: 600,
+            ..Tracker::new(&Spec::default())
+        };
+        tracker.add(process(1, 0, 1, "a"), |_| Some("x".repeat(100)));
+        tracker.add(process(2, 0, 2, "b"), |_| Some("y".repeat(500)));
+        assert_eq!(tracker.tree.processes[1].command.len(), 500);
+        assert!(!tracker.tree.cut);
+    }
+
+    #[test]
+    fn a_task_has_room_for_thousands_of_long_commands() {
+        let mut tracker = Tracker::new(&Spec::default());
+        for pid in 1..=16_000 {
+            let long = |_| Some("x".repeat(MAX_COMMAND));
+            tracker.add(process(pid, 0, u64::from(pid), "a"), long);
+        }
+        assert!(!tracker.tree.cut);
+    }
+
+    #[test]
     fn a_command_read_again_gives_back_the_room_of_the_old_one() {
         let mut tracker = Tracker {
             most_text: 700,
