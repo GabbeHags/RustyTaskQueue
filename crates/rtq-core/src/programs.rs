@@ -168,20 +168,23 @@ impl Cleaner {
         // What is left of a quoted text from the line before is no command.
         let continued = self.quote.is_some();
         self.dropping |= continued;
-        let mut at = 0;
-        while at < chars.len() {
-            let c = chars[at];
-            at += 1;
+        // Where to go on, past what a match arm has taken with it.
+        let mut resume = 0;
+        for (place, &c) in chars.iter().enumerate() {
+            if place < resume {
+                continue;
+            }
+            let at = place + 1;
             if let Some(quote) = self.quote {
                 let escaped = (sh && quote == '"' && c == '\\') || (ps && quote == '"' && c == '`');
                 if !self.dropping {
                     out.push(c);
                 }
-                if escaped && at < chars.len() {
+                if escaped && let Some(&next) = chars.get(at) {
                     if !self.dropping {
-                        out.push(chars[at]);
+                        out.push(next);
                     }
-                    at += 1;
+                    resume = at + 1;
                 } else if c == quote {
                     self.quote = None;
                     self.dropping = false;
@@ -225,26 +228,27 @@ impl Cleaner {
                 }
                 '$' if ps && command.is_empty() && before == '&' => out.push(RUN),
                 '$' if sh && chars[at..].starts_with(&['(', '(']) => {
-                    at = after_closing(&chars, at, '(', ')');
+                    resume = after_closing(&chars, at, '(', ')');
                     out.push_str(TEXT);
                 }
                 '(' if sh && command.is_empty() && chars.get(at) == Some(&'(') => {
-                    at = after_closing(&chars, at - 1, '(', ')');
+                    resume = after_closing(&chars, at - 1, '(', ')');
                 }
                 '[' if sh && command.is_empty() && chars.get(at) == Some(&'[') => {
-                    at = after_closing(&chars, at - 1, '[', ']');
+                    resume = after_closing(&chars, at - 1, '[', ']');
                 }
                 // The values of an array.
-                '(' if sh && command.ends_with('=') => at = after_closing(&chars, at - 1, '(', ')'),
+                '(' if sh && command.ends_with('=') => {
+                    resume = after_closing(&chars, at - 1, '(', ')')
+                }
                 // What a `for` goes through.
                 '(' if cmd && goes_through(command) => {
-                    at = after_closing(&chars, at - 1, '(', ')');
-                    while chars.get(at).is_some_and(|c| c.is_whitespace()) {
-                        at += 1;
-                    }
-                    let next = chars.get(at..at + 2).unwrap_or_default();
-                    if next.iter().collect::<String>().eq_ignore_ascii_case("do") {
-                        at += 2;
+                    resume = after_closing(&chars, at - 1, '(', ')');
+                    let rest: String = chars.iter().skip(resume).collect();
+                    let trimmed = rest.trim_start();
+                    resume += rest.chars().count() - trimmed.chars().count();
+                    if trimmed.to_ascii_lowercase().starts_with("do") {
+                        resume += "do".len();
                     }
                     // The words of the `for` itself go.
                     out.truncate(start);
@@ -260,13 +264,13 @@ impl Cleaner {
                 '<' | '>' => {
                     // The number of the stream is not an argument.
                     let digits = out.trim_end_matches(|c: char| c.is_ascii_digit());
-                    if digits.len() < out.len() && digits.ends_with(char::is_whitespace) {
+                    if digits.ends_with(char::is_whitespace) {
                         out.truncate(digits.len());
                     }
                     out.push(c);
                     // `>&1` names a stream, and ends no command.
                     if chars.get(at) == Some(&'&') {
-                        at += 1;
+                        resume = at + 1;
                     }
                 }
                 '&' | '|' | '(' | ')' | '{' | '}' | ';' => {
@@ -279,7 +283,7 @@ impl Cleaner {
                     if ends {
                         if sh && self.cases > 0 && c == ';' && chars.get(at) == Some(&';') {
                             self.pattern = true;
-                            at += 1;
+                            resume = at + 1;
                             out.push(';');
                         }
                         (start, before) = (out.len(), c);
@@ -719,8 +723,10 @@ pub(crate) fn batch_file(line: &str) -> Option<Vec<String>> {
     let at = line.to_ascii_lowercase().find("/c ")?;
     let mut rest = line[at + 3..].trim();
     // Quotes around the whole, as Windows puts them.
-    if rest.starts_with("\"\"") && rest.ends_with('"') {
-        rest = &rest[1..rest.len() - 1];
+    if rest.starts_with("\"\"")
+        && let Some(inside) = rest[1..].strip_suffix('"')
+    {
+        rest = inside;
     }
     let words = graph::arguments(rest);
     let file = words.first()?.to_ascii_lowercase();
@@ -901,11 +907,10 @@ pub(crate) fn boxes(
 /// longest, then what comes first. The others share the last box.
 fn fold(programs: Vec<(Program, Vec<Span>)>, now: u64) -> Vec<Program> {
     let mut shown = Vec::new();
-    let mut rest = programs;
-    while let Some(script) = rest.first().map(|p| p.0.script) {
-        let (mut here, others): (Vec<_>, Vec<_>) =
-            rest.into_iter().partition(|p| p.0.script == script);
-        rest = others;
+    // Those of one script stand together.
+    for group in programs.chunk_by(|a, b| a.0.script == b.0.script) {
+        let script = group[0].0.script;
+        let mut here = group.to_vec();
         if here.len() <= SHOWN {
             shown.extend(here.into_iter().map(|p| p.0));
             continue;
@@ -956,6 +961,231 @@ fn fold(programs: Vec<(Program, Vec<Span>)>, now: u64) -> Vec<Program> {
 mod tests {
     use super::*;
     use crate::model::Spec;
+
+    /// Each line as it is left for splitting, one after the other.
+    fn cleaned(dialect: Dialect, lines: &[&str]) -> Vec<String> {
+        let mut cleaner = Cleaner::new(dialect);
+        lines.iter().map(|line| cleaner.line(line)).collect()
+    }
+
+    #[test]
+    fn leaves_of_a_shell_line_what_runs() {
+        for (line, left) in [
+            (r#"a "x\"y" b"#, r#"a "x\"y" b"#),
+            (r#"a 'x\' ; b"#, r#"a 'x\' ; b"#),
+            (r#"a "x\"#, r#"a "x\$_""#),
+            ("a x#y # z", "a x#y "),
+            ("# z", ""),
+            ("a `b` c", "a ;b; c"),
+            ("(a b) c", "(a b) c"),
+            ("((n++)) b", " b"),
+            ("a; ((n++)) b", "a;  b"),
+            ("a ((n))", "a ((n))"),
+            ("[[ a && b ]] || c", " || c"),
+            ("a; [[ x ]] b", "a;  b"),
+            ("x=(a b) c", "x= c"),
+            ("a (b)", "a (b)"),
+            ("x=$((1+2)) c", "x=$_ c"),
+            ("a $(b)", "a $(b)"),
+            ("a 2>x", "a >x"),
+            ("a1>x", "a1>x"),
+            ("a >&1 b", "a >1 b"),
+            ("a; b;; ((c))", "a; b;; "),
+            ("case x in a) b; c ;; d) e ;; esac", "; b; c ;;; e ;; esac"),
+            ("case $(u) in", "case $(u)"),
+        ] {
+            assert_eq!(cleaned(Dialect::Sh, &[line]), [left], "{line}");
+        }
+    }
+
+    #[test]
+    fn leaves_of_a_batch_line_what_runs() {
+        for (line, left) in [
+            ("a 'x' y", "a 'x' y"),
+            ("a # b", "a # b"),
+            ("a `b`", "a `b`"),
+            ("echo a (b) c", "echo a  b  c"),
+            ("echo (a) & b (c)", "echo  a  & b (c)"),
+            ("if x (echo y) else z", "if x (echo y) else z"),
+            ("for %%i in (a b) do tool %%i", " tool %%i"),
+            ("x & for %%i in (a)   DO tool", "x & tool"),
+            ("for %%i in (a)", ""),
+            ("tool in (x)", "tool in (x)"),
+            ("a; (b)", "a; (b)"),
+            (r#"a "x"#, r#"a "x"#),
+        ] {
+            assert_eq!(cleaned(Dialect::Cmd, &[line]), [left], "{line}");
+        }
+    }
+
+    #[test]
+    fn leaves_of_a_powershell_line_what_runs() {
+        for (line, left) in [
+            (r#"a "x`"y" b"#, r#"a "x`"y" b"#),
+            (r#""x`"y" | a"#, "$_ | a"),
+            (r#"$n = "x" + 1"#, "$n = $_ + 1"),
+            (r#"n = "x""#, r#"n = "x""#),
+            (r#"$x "y""#, r#"$x "y""#),
+            (r#"& "x y" z"#, r#"& "x y" z"#),
+            (r#"{ "x" }"#, "{ $_ }"),
+            ("a; 'x'", "a; $_"),
+            ("a `b", "a `b"),
+            ("& $a b", "& \u{2}a b"),
+        ] {
+            assert_eq!(cleaned(Dialect::PowerShell, &[line]), [left], "{line}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_text_may_go_over_lines() {
+        assert_eq!(
+            cleaned(Dialect::Sh, &[r#"a "one"#, "two", r#"three" | b"#]),
+            [r#"a "one$_""#, "", " | b"]
+        );
+        assert_eq!(
+            cleaned(Dialect::PowerShell, &[r#""one"#, r#"two" | b"#]),
+            ["$_", " | b"]
+        );
+        assert_eq!(
+            cleaned(Dialect::Cmd, &[r#"a "one"#, "b"]),
+            [r#"a "one"#, "b"]
+        );
+    }
+
+    #[test]
+    fn tells_how_much_an_argument_says() {
+        let one = |text: &str, dialect| word(text, dialect, "f");
+        let is = |text: &str| Word::Is(text.into());
+        for (text, expected) in [
+            ("%x%", Word::Any),
+            ("!x!", Word::Any),
+            ("%*", Word::Any),
+            ("%~1", Word::Any),
+            ("%%f", Word::Any),
+            ("a%x%", Word::One),
+            (r"%x%\bin", Word::One),
+            ("!a!b", Word::One),
+            ("%abc", Word::One),
+            ("!bang", is("!bang")),
+            ("*.txt", is("*.txt")),
+            ("$x", is("$x")),
+        ] {
+            assert_eq!(one(text, Dialect::Cmd), expected, "{text}");
+        }
+        for (text, expected) in [
+            ("@a_b", Word::Any),
+            ("@", is("@")),
+            ("@a-b", is("@a-b")),
+            ("$y", Word::Any),
+            ("x$y", Word::One),
+            (TEXT, Word::One),
+            ("%x%", is("%x%")),
+            ("*.rs", is("*.rs")),
+        ] {
+            assert_eq!(one(text, Dialect::PowerShell), expected, "{text}");
+        }
+        for (text, expected) in [
+            ("*.rs", Word::Any),
+            ("a?", Word::Any),
+            ("ab", is("ab")),
+            ("$@", Word::Any),
+            ("x$y", Word::One),
+            ("%x%", is("%x%")),
+        ] {
+            assert_eq!(one(text, Dialect::Sh), expected, "{text}");
+        }
+    }
+
+    /// The name of each program box of one script, `None` when not known.
+    fn names_from(path: &str, text: &str) -> Vec<Option<String>> {
+        let source = source(path, text);
+        read(&source, &script::context(&Spec::default()), &HashSet::new())
+            .into_iter()
+            .map(|line| line.name)
+            .collect()
+    }
+
+    #[test]
+    fn knows_which_program_a_line_names() {
+        let named = |names: &[&str]| {
+            names
+                .iter()
+                .map(|n| Some(n.to_string()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names_from("job.cmd", "a%b\ngo!\nplain\n"),
+            named(&["a%b", "go!", "plain"])
+        );
+        assert_eq!(names_from("job.cmd", "%TOOL% x\n!TOOL! x\n"), [None, None]);
+        assert_eq!(
+            names_from("job.sh", "FOO=1 exec one\n%1\n$(two)\nthree%\n"),
+            named(&["one", "two", "three%"])
+        );
+        assert_eq!(
+            names_from("job.ps1", "Key = 'a'\ntotal += 1\n.Count\nfour\n"),
+            named(&["four"])
+        );
+    }
+
+    #[test]
+    fn folders_may_be_written_with_either_separator() {
+        let pattern = [Word::Is("a/b".into())];
+        assert!(matches(&pattern, &[r"a\b".into()]));
+    }
+
+    #[test]
+    fn takes_only_the_outer_quotes_off_a_batch_line() {
+        assert_eq!(
+            batch_file(r#"cmd /c ""x y\a.cmd" b ""#).unwrap(),
+            [r"x y\a.cmd", "b"]
+        );
+        assert_eq!(
+            batch_file(r#"cmd /c a.cmd "b c""#).unwrap(),
+            ["a.cmd", "b c"]
+        );
+    }
+
+    #[test]
+    fn a_program_under_a_script_without_that_line_is_still_found() {
+        let sources = [source("a.sh", "one\n"), source("b.sh", "make\n")];
+        let under = Ran {
+            under: Some(0),
+            ..ran("make", 0, 1)
+        };
+        let programs = found(&sources, &[under], &ENDED);
+        assert_eq!(
+            states(&programs),
+            [(Progress::Skipped, 0), (Progress::Done, 1)]
+        );
+    }
+
+    #[test]
+    fn a_program_named_by_a_variable_is_unknown() {
+        let sources = [source("job.sh", "\"$TOOL\" go\n")];
+        let programs = found(&sources, &[], &ENDED);
+        assert_eq!(states(&programs), [(Progress::Unknown, 0)]);
+    }
+
+    #[test]
+    fn what_runs_is_shown_among_many() {
+        let text: String = (0..30).map(|i| format!("tool{i}\n")).collect();
+        let sources = [source("job.sh", &text)];
+        let mut processes: Vec<Ran> = Vec::new();
+        let names: Vec<String> = (0..25).map(|i| format!("tool{i}")).collect();
+        processes.extend(names.iter().map(|name| ran(name, 0, 50)));
+        processes.push(Ran {
+            span: (60, None),
+            ..ran("tool29", 0, 0)
+        });
+        let task = Progressed {
+            running: true,
+            now: 61,
+            ..ENDED
+        };
+        let programs = found(&sources, &processes, &task);
+        assert!(programs.iter().any(|p| p.written == "tool29"));
+    }
 
     fn source<'a>(path: &'a str, text: &'a str) -> Source<'a> {
         Source {
