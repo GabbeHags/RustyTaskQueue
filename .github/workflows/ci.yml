@@ -1,13 +1,17 @@
 # The checks in CONTRIBUTING.md, on every system rtq is built for. Merging into
 # main requires the job `checks`, so it runs on every pull request. Building and
 # testing are left out when only documentation changed, and after a merge when
-# what landed on main was already tested. When only code for one system changed,
+# what landed on main was already tested. A draft pull request is not tested
+# until it is marked ready. When only code for one system changed,
 # both are still built, and only that system runs the tests. When the files of CI
 # or of cargo change on main, the open pull requests have to run it again.
 # Also the text of the badge in the README.
 name: checks
 on:
   pull_request:
+    # The usual three, and the two that make a pull request a draft or ready.
+    # Becoming a draft also cancels the run that is going on.
+    types: [opened, synchronize, reopened, converted_to_draft, ready_for_review]
   push:
     branches: [main]
 
@@ -29,6 +33,7 @@ jobs:
   # system alone.
   tested:
     name: needs testing?
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -146,8 +151,9 @@ jobs:
   test-linux:
     name: test (linux)
     needs: tested
-    # Runs unless the job above said to skip, so also when it fails.
-    if: ${{ !cancelled() && needs.tested.outputs.skip != 'true' }}
+    # Runs unless the job above said to skip, so also when it fails. Not on a
+    # draft, where that job does not run.
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     steps: &test-steps
       - uses: actions/checkout@v7
@@ -172,7 +178,7 @@ jobs:
   test-windows:
     name: test (windows)
     needs: tested
-    if: ${{ !cancelled() && needs.tested.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' }}
     runs-on: windows-latest
     steps: *test-steps
 
@@ -185,6 +191,15 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
+      # A draft fails here rather than skipping the job: a skipped job counts as
+      # passed, and would still count just after the draft is marked ready, until
+      # the new run gets this far.
+      - &not-a-draft
+        name: a draft is not tested
+        if: github.event.pull_request.draft
+        run: |
+          echo "::error::Not tested while a draft. Mark it as ready for review."
+          exit 1
       # HEAD is the pull request merged into its base as it was when the run
       # started, and a re-run keeps it. The history of main is fetched as it is
       # now.
@@ -240,7 +255,7 @@ jobs:
   # a maintainer can merge without it.
   mutants-plan:
     name: mutants (plan)
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     outputs:
       count: ${{ steps.plan.outputs.count }}
@@ -356,6 +371,7 @@ jobs:
     if: ${{ always() && github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     steps:
+      - *not-a-draft
       # Skipped shards pass only when there was nothing for them to try.
       - run: |
           test "$PLAN" = success

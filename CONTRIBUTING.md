@@ -146,6 +146,9 @@ Link the issue with `Closes #<number>`. The
 one and must pass, and it needs the repository owner's approval. The owner cannot
 approve their own pull requests, so they may merge those without one.
 
+A draft is not tested: `checks` and `mutants` fail on it without running
+anything. Marking it ready for review starts the tests.
+
 A change to documentation alone (Markdown files, `LICENSE`, `.gitignore` and
 `CODEOWNERS`) is not tested: `checks` passes without running them. A change only
 to code that one system compiles (`unix.rs`, `unix/`, `windows.rs`, `windows/`),
