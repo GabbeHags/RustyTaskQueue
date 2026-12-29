@@ -249,7 +249,8 @@ enum Commands {
     /// Install a newer rtq once the running task has ended, and start it
     #[command(
         after_help = "Builds with cargo while the queue keeps running; a failed build changes \
-                      nothing. Waiting tasks stay, and new ones are taken meanwhile."
+                      nothing, and a new version that fails to start is undone. Waiting tasks \
+                      stay, and new ones are taken meanwhile."
     )]
     Update {
         /// The newest code on main, released or not
@@ -269,6 +270,9 @@ enum Commands {
         /// Wait for the one that is running to end, to take its place
         #[arg(long)]
         take_over: bool,
+        /// Started by an update: run nothing until it confirms this program
+        #[arg(long)]
+        unconfirmed: bool,
     },
 }
 
@@ -784,6 +788,7 @@ fn execute(command: Commands) -> Result<i32> {
         Commands::Daemon {
             background,
             take_over,
+            unconfirmed,
         } => {
             if background {
                 daemon::detached();
@@ -791,6 +796,7 @@ fn execute(command: Commands) -> Result<i32> {
             let started = daemon::run(
                 store.clone(),
                 take_over,
+                unconfirmed,
                 rtq_web::start,
                 |daemon, web_port| {
                     if std::env::var_os("RTQ_NO_TRAY").is_none() {

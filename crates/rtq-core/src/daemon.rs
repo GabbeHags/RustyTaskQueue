@@ -45,6 +45,9 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 const STILL_HERE: Duration = Duration::from_secs(10);
 /// How long stopping waits for the last events to reach their listeners.
 const LAST_EVENTS: Duration = Duration::from_millis(500);
+/// How long a new program waits for its first start to be confirmed. An update
+/// does that at once, so past this the update is gone.
+const UNCONFIRMED_FOR: Duration = Duration::from_secs(120);
 /// How long a new rtq waits for the one it takes over from to be gone.
 const TAKE_OVER_WAIT: Duration = Duration::from_secs(15);
 
@@ -137,6 +140,9 @@ struct Core {
     unanswered: u32,
     /// Past taking back.
     ending: bool,
+    /// Started by an update that has not said yet that this program works: no
+    /// task starts, and no file of the queue is changed.
+    unconfirmed: bool,
     seen: Seen,
 }
 
@@ -157,6 +163,11 @@ struct Seen {
 }
 
 impl Core {
+    /// Whether no task is to start, however many wait.
+    fn holds(&self) -> bool {
+        self.stopping.is_some() || self.unconfirmed
+    }
+
     fn waiting(&self, config: &Config) -> Vec<u64> {
         let queued = self
             .tasks
@@ -440,6 +451,9 @@ impl Daemon {
 
     /// Deletes what is over the limits in the settings.
     fn tidy(&self) {
+        if self.core().unconfirmed {
+            return;
+        }
         // With settings that cannot be read, nothing is deleted.
         let Ok(config) = self.store.config() else {
             return;
@@ -997,8 +1011,7 @@ impl Daemon {
                     drop(core);
                     self.end(then);
                 }
-                if core.stopping.is_none() && core.tasks.values().any(|t| t.state == State::Queued)
-                {
+                if !core.holds() && core.tasks.values().any(|t| t.state == State::Queued) {
                     break;
                 }
                 core = self.changed.wait(core).unwrap_or_else(|e| e.into_inner());
@@ -1015,7 +1028,7 @@ impl Daemon {
     fn take_next(&self) -> Option<(u64, Spec)> {
         let (config, _) = self.settings();
         let mut core = self.core();
-        if core.stopping.is_some() {
+        if core.holds() {
             return None;
         }
         let queued = core
@@ -1314,16 +1327,41 @@ fn gives_up(take_over: bool, waited: Duration) -> bool {
     !take_over || waited > TAKE_OVER_WAIT
 }
 
+impl Daemon {
+    /// Waits for an update to remove its record, which confirms this program.
+    /// Without that for `limit`, ends without having run anything.
+    fn await_confirmation(&self, limit: Duration) {
+        let waiting = Instant::now();
+        while update::recorded(&self.store) {
+            if waiting.elapsed() >= limit {
+                self.warn("the update did not confirm this new rtq, so it stops");
+                drop(self.stop(Stopping::Stop, false, false));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Only now: the old program may not read the newer file.
+        if let Err(e) = self.store.migrate_config() {
+            self.warn(&format!("cannot bring the settings up to date: {e:#}"));
+        }
+        self.core().unconfirmed = false;
+        self.changed.notify_all();
+    }
+}
+
 /// Runs until stopped. Only one instance per queue runs at a time: returns
 /// `false` if another holds the lock, at once, or with `take_over` after giving
 /// it some seconds to end.
 ///
+/// `unconfirmed` is the first start of a new program by an update, which is on
+/// record: it serves the queue but runs nothing until the record is removed.
 /// `start_web` starts the web page on the wanted port and returns the port it
 /// got. `main_thread` gets the main thread, which a tray icon needs; when it
 /// returns, the queue carries on without it.
 pub fn run(
     store: Store,
     take_over: bool,
+    unconfirmed: bool,
     start_web: impl FnOnce(Arc<Daemon>, u16) -> Result<u16>,
     main_thread: impl FnOnce(&Daemon, u16),
 ) -> Result<bool> {
@@ -1338,15 +1376,17 @@ pub fn run(
     log_panics(&store);
     // Asked with the lock held, so that what records an update and then finds
     // the lock free knows that none will start.
-    if update::recent(&store, now_ms()) {
-        bail!(update::NOT_STARTED);
+    if !unconfirmed {
+        if update::recent(&store, now_ms()) {
+            bail!(update::NOT_STARTED);
+        }
+        // A forgotten one, which would otherwise count again once rtq stops.
+        update::remove(&store)?;
     }
-    // A forgotten one, which would otherwise count again once rtq stops.
-    update::remove(&store)?;
     // In the background nobody else hears why rtq did not start.
     let logged = Journal::new(store.log_dir());
     let limits = store.config().unwrap_or_default().log_limits();
-    let daemon = start_daemon(store, start_web).inspect_err(|e| {
+    let daemon = start_daemon(store, unconfirmed, start_web).inspect_err(|e| {
         let message = format!("rtq could not start: {e:#}");
         write_log(&logged, Level::Error, &message, limits);
     });
@@ -1389,12 +1429,13 @@ fn log_panics(store: &Store) {
 /// Takes up the queue and starts serving it.
 fn start_daemon(
     store: Store,
+    unconfirmed: bool,
     start_web: impl FnOnce(Arc<Daemon>, u16) -> Result<u16>,
 ) -> Result<(Arc<Daemon>, u16, std::thread::JoinHandle<()>)> {
     let config = store.config()?;
     // Only here, so that a newer command cannot rewrite the file under an older
     // rtq that is running.
-    store.migrate_config()?;
+    store.migrate_config_unless(unconfirmed)?;
 
     let mut tasks = BTreeMap::new();
     let mut startup = vec![Event::new(Kind::RtqStarted)];
@@ -1424,6 +1465,7 @@ fn start_daemon(
         stopping: None,
         unanswered: 0,
         ending: false,
+        unconfirmed,
         seen: Seen::default(),
     };
     core.seen.settings = settings_text(&config);
@@ -1461,6 +1503,7 @@ fn start_daemon(
         web_port,
         in_use: daemon.in_use.clone(),
         config_version: store::CONFIG_VERSION,
+        version: crate::VERSION.to_string(),
         token: secret.iter().map(|b| format!("{b:02x}")).collect(),
     };
     write_replace(&daemon.store.daemon_file(), &serde_json::to_vec(&info)?)?;
@@ -1473,6 +1516,10 @@ fn start_daemon(
     std::thread::spawn(move || serve(server, listener, token));
     let scheduler = daemon.clone();
     let handle = std::thread::spawn(move || scheduler.schedule());
+    if unconfirmed {
+        let held = daemon.clone();
+        std::thread::spawn(move || held.await_confirmation(UNCONFIRMED_FOR));
+    }
     let tidier = daemon.clone();
     std::thread::spawn(move || {
         loop {
@@ -1530,6 +1577,7 @@ mod tests {
                     stopping: None,
                     unanswered: 0,
                     ending: false,
+                    unconfirmed: false,
                     seen: Seen::default(),
                 }),
                 changed: Condvar::new(),
@@ -2309,6 +2357,53 @@ mod tests {
     }
 
     #[test]
+    fn nothing_runs_until_the_update_confirms_the_new_rtq() {
+        let _limit = crate::testing::time_limit();
+        let home = Home::new();
+        let daemon = home.daemon();
+        update::record(&daemon.store, now_ms()).unwrap();
+        add(&daemon, 1, State::Queued, Spec::default());
+        daemon.core().unconfirmed = true;
+        assert!(daemon.take_next().is_none());
+
+        let held = daemon.clone();
+        let waits = std::thread::spawn(move || held.await_confirmation(UNCONFIRMED_FOR));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(daemon.core().unconfirmed);
+        update::remove(&daemon.store).unwrap();
+        waits.join().unwrap();
+        assert!(!daemon.core().unconfirmed);
+        assert_eq!(daemon.take_next().unwrap().0, 1);
+    }
+
+    #[test]
+    fn a_stop_or_a_missing_confirmation_holds_the_tasks() {
+        let daemon_home = Home::new();
+        let daemon = daemon_home.daemon();
+        for (stopping, unconfirmed) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let mut core = daemon.core();
+            core.stopping = stopping.then_some(Stopping::Stop);
+            core.unconfirmed = unconfirmed;
+            assert_eq!(core.holds(), stopping || unconfirmed);
+        }
+    }
+
+    #[test]
+    fn a_new_rtq_that_is_not_confirmed_stops_without_running_anything() {
+        let _limit = crate::testing::time_limit();
+        let home = Home::new();
+        let daemon = home.daemon();
+        update::record(&daemon.store, now_ms()).unwrap();
+        add(&daemon, 1, State::Queued, Spec::default());
+        daemon.core().unconfirmed = true;
+        daemon.await_confirmation(Duration::from_millis(100));
+        assert_eq!(daemon.core().ends_now(), Some(Stopping::Stop));
+        assert!(daemon.take_next().is_none());
+        assert_eq!(state(&daemon, 1), State::Queued);
+    }
+
+    #[test]
     fn a_stop_waits_for_the_running_task_and_can_be_taken_back() {
         let _limit = crate::testing::time_limit();
         let home = Home::new();
@@ -2530,6 +2625,7 @@ mod tests {
             in_use: BTreeMap::new(),
             config_version: store::CONFIG_VERSION,
             token: "token".into(),
+            version: String::new(),
         };
         let server = daemon.clone();
         std::thread::spawn(move || serve(server, listener, "token".into()));
@@ -2636,7 +2732,7 @@ mod tests {
             .save_task(&Task::new(2, after(home.spec("b"), 1)))
             .unwrap();
 
-        let (daemon, _, _) = start_daemon(store, no_web).unwrap();
+        let (daemon, _, _) = start_daemon(store, false, no_web).unwrap();
         assert_eq!(state(&daemon, 1), State::Interrupted);
         assert_eq!(state(&daemon, 2), State::Cancelled);
         assert_eq!(daemon.core().next_id, 3);
@@ -2663,7 +2759,7 @@ mod tests {
                     .save_task(&Task::new(2, home.spec(&sleep(1))))
                     .unwrap();
             }
-            let (daemon, _, _) = start_daemon(store, no_web).unwrap();
+            let (daemon, _, _) = start_daemon(store, false, no_web).unwrap();
             let heard = heard(&daemon.subscribe(Some(0)));
             assert!(!heard.contains(&(Kind::QueueEmpty, None)), "{heard:?}");
             if waiting {
@@ -2689,15 +2785,19 @@ mod tests {
         // On a thread of its own, so that one that waits for ever fails the test.
         let (answer, answered) = std::sync::mpsc::channel();
         let store = home.store();
-        std::thread::spawn(move || answer.send(run(store, false, no_web, |_, _| {}).unwrap()));
+        std::thread::spawn(move || {
+            answer.send(run(store, false, false, no_web, |_, _| {}).unwrap())
+        });
         assert_eq!(answered.recv_timeout(Duration::from_secs(5)), Ok(false));
     }
 
     #[test]
     fn rtq_does_not_start_during_an_update() {
+        // One that starts all the same serves for ever.
+        let _limit = crate::testing::time_limit();
         let home = Home::new();
         update::record(&home.store(), now_ms()).unwrap();
-        let error = run(home.store(), false, no_web, |_, _| {}).unwrap_err();
+        let error = run(home.store(), false, false, no_web, |_, _| {}).unwrap_err();
         assert_eq!(error.to_string(), update::NOT_STARTED);
         assert!(!home.store().daemon_file().exists());
     }
@@ -2741,7 +2841,7 @@ mod tests {
         let store = home.store();
         // It serves until the tests end.
         std::thread::spawn(move || {
-            run(store, true, no_web, move |_, _| {
+            run(store, true, false, no_web, move |_, _| {
                 let _ = serving.send(());
             })
         });
@@ -2785,6 +2885,7 @@ mod tests {
                 stopping: None,
                 unanswered: 0,
                 ending: false,
+                unconfirmed: false,
                 seen: Seen::default(),
             }),
             changed: Condvar::new(),

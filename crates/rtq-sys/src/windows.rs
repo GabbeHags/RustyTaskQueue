@@ -427,7 +427,7 @@ fn resume(pid: u32) -> io::Result<()> {
 }
 
 /// Starts a process that outlives the one that starts it.
-pub fn spawn_detached(mut command: Command) -> io::Result<()> {
+pub fn spawn_detached(mut command: Command) -> io::Result<Child> {
     // The new process gets none of our handles. It would otherwise hold the
     // caller's output pipes open, so that a caller reading them to the end
     // waits for as long as it lives, and keep the web connections of the
@@ -441,11 +441,10 @@ pub fn spawn_detached(mut command: Command) -> io::Result<()> {
     // Some jobs forbid that, and then it starts inside the job.
     let flags = union(&[CREATE_NO_WINDOW, CREATE_NEW_PROCESS_GROUP]);
     command.creation_flags(union(&[flags, CREATE_BREAKAWAY_FROM_JOB]));
-    if command.spawn().is_err() {
+    command.spawn().or_else(|_| {
         command.creation_flags(flags);
-        command.spawn()?;
-    }
-    Ok(())
+        command.spawn()
+    })
 }
 
 /// For a process started by `spawn_detached`: its standard handle values

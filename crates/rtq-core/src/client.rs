@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -94,6 +94,84 @@ pub(crate) fn ensure_daemon_of(store: &Store, program: &Path) -> Result<DaemonIn
     bail!("the background process did not start; run `rtq daemon` to see why")
 }
 
+/// How long a new program has to answer on its first start.
+pub(crate) const FIRST_ANSWER: Duration = Duration::from_secs(15);
+
+/// Starts the background process of a program that is new. It runs no task and
+/// changes no file of the queue until the record of the update is removed. An
+/// error says what is wrong with it, and leaves none of it running.
+pub(crate) fn start_unconfirmed(
+    store: &Store,
+    program: &Path,
+    version: &str,
+    more: &[(&str, &str)],
+    limit: Duration,
+) -> Result<Child> {
+    let mut command = daemon_command(program, store, &["--unconfirmed"]);
+    command.envs(more.iter().copied());
+    let mut child = rtq_sys::spawn_detached(command).context("it cannot be run")?;
+    let deadline = Instant::now() + limit;
+    let why = loop {
+        if let Some(status) = child.try_wait()? {
+            let said = last_error(store).map_or_else(String::new, |e| format!(": {e}"));
+            break format!("it ended while starting ({status}){said}");
+        }
+        match answered(running_daemon(store), child.id(), version) {
+            Some(Ok(())) => return Ok(child),
+            Some(Err(why)) => break why,
+            None => {}
+        }
+        if deadline.checked_duration_since(Instant::now()).is_none() {
+            break format!("it did not answer within {} seconds", limit.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    end_process(&mut child);
+    bail!(why)
+}
+
+/// What the process `pid` says it is, if the rtq that answers is that one and
+/// not another: whether that is `version`.
+fn answered(
+    info: Option<DaemonInfo>,
+    pid: u32,
+    version: &str,
+) -> Option<std::result::Result<(), String>> {
+    let info = info.filter(|info| info.pid == pid)?;
+    Some(match info.version == version {
+        true => Ok(()),
+        false => Err(format!(
+            "it answers as version '{}', not '{version}'",
+            info.version
+        )),
+    })
+}
+
+/// Ends a process that was only started to see that it can be.
+pub(crate) fn end_unless(child: &mut Child, keep: bool) {
+    if !keep {
+        end_process(child);
+    }
+}
+
+fn end_process(child: &mut Child) {
+    // It may have ended by itself.
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// The last error in rtq's own log, where a start in the background says why it
+/// failed.
+fn last_error(store: &Store) -> Option<String> {
+    let chunk = Journal::new(store.log_dir()).read(None, 64 * 1024).ok()?;
+    // The level follows the time, so a message cannot pass for one.
+    let mut errors = chunk
+        .text
+        .lines()
+        .filter_map(|line| line.split_once(' ')?.1.strip_prefix("error "));
+    errors.next_back().map(str::to_string)
+}
+
 /// How long to wait for the lock of an rtq that does not answer.
 const REACH_WAIT: Duration = Duration::from_secs(30);
 
@@ -168,6 +246,12 @@ pub(crate) fn spawn_daemon(store: &Store, more: &[&str]) -> Result<()> {
 }
 
 fn spawn_daemon_of(program: &Path, store: &Store, more: &[&str]) -> Result<()> {
+    let command = daemon_command(program, store, more);
+    rtq_sys::spawn_detached(command).context("cannot start the background process")?;
+    Ok(())
+}
+
+fn daemon_command(program: &Path, store: &Store, more: &[&str]) -> Command {
     let mut command = Command::new(program);
     command
         .args(["daemon", "--background"])
@@ -175,7 +259,7 @@ fn spawn_daemon_of(program: &Path, store: &Store, more: &[&str]) -> Result<()> {
         .env("RTQ_HOME", &store.home)
         // Not the caller's folder: Windows cannot delete a folder in use.
         .current_dir(&store.home);
-    rtq_sys::spawn_detached(command).context("cannot start the background process")
+    command
 }
 
 /// The env file that is looked for from the task's folder upwards. Not `.env`,
@@ -1305,6 +1389,104 @@ mod tests {
         }
     }
 
+    /// What is wrong with a script that is started as a new program.
+    fn first_start(name: &str, windows: &str, unix: &str, limit: u64) -> String {
+        let folder = crate::testing::Folder::new();
+        let store = Store {
+            home: folder.path().to_path_buf(),
+        };
+        let program = crate::upgrade::scripted::program(&folder, name, windows, unix);
+        let limit = Duration::from_secs(limit);
+        let started = start_unconfirmed(&store, &program, "1.0", &[], limit);
+        format!("{:#}", started.map(drop).unwrap_err())
+    }
+
+    #[test]
+    fn a_new_program_that_ends_or_does_not_answer_is_said() {
+        let _limit = crate::testing::time_limit();
+        let ended = first_start("ends", "exit /b 3", "exit 3", 20);
+        assert!(ended.starts_with("it ended while starting ("), "{ended}");
+        assert!(ended.contains('3'), "{ended}");
+        // It outlasts the limit, then ends by itself.
+        let silent = first_start("silent", "ping -n 4 127.0.0.1 >nul", "exec sleep 3", 1);
+        assert_eq!(silent, "it did not answer within 1 seconds");
+    }
+
+    #[test]
+    fn only_the_process_that_was_started_says_its_version() {
+        let info = |pid, version: &str| DaemonInfo {
+            pid,
+            port: 0,
+            web_port: 0,
+            token: String::new(),
+            in_use: BTreeMap::new(),
+            config_version: CONFIG_VERSION,
+            version: version.into(),
+        };
+        assert_eq!(answered(None, 7, "1.0"), None);
+        assert_eq!(answered(Some(info(8, "1.0")), 7, "1.0"), None);
+        assert_eq!(answered(Some(info(7, "1.0")), 7, "1.0"), Some(Ok(())));
+        let other = answered(Some(info(7, "0.9")), 7, "1.0")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(other, "it answers as version '0.9', not '1.0'");
+    }
+
+    #[test]
+    fn a_process_is_ended_unless_it_is_to_stay() {
+        let _limit = crate::testing::time_limit();
+        let folder = crate::testing::Folder::new();
+        let program = crate::upgrade::scripted::program(
+            &folder,
+            "stays",
+            "ping -n 6 127.0.0.1 >nul",
+            "exec sleep 5",
+        );
+        let mut child = Command::new(program).spawn().unwrap();
+        end_unless(&mut child, true);
+        assert!(child.try_wait().unwrap().is_none());
+        end_unless(&mut child, false);
+        assert!(child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn a_new_program_that_cannot_be_run_is_said() {
+        let folder = crate::testing::Folder::new();
+        let store = Store {
+            home: folder.path().to_path_buf(),
+        };
+        let none = folder.path().join("none");
+        let started = start_unconfirmed(&store, &none, "1.0", &[], FIRST_ANSWER);
+        let e = format!("{:#}", started.map(drop).unwrap_err());
+        assert!(e.starts_with("it cannot be run"), "{e}");
+    }
+
+    #[test]
+    fn the_last_error_in_the_log_says_why_a_start_failed() {
+        let folder = crate::testing::Folder::new();
+        let store = Store {
+            home: folder.path().to_path_buf(),
+        };
+        assert_eq!(last_error(&store), None);
+        let journal = Journal::new(store.log_dir());
+        let limits = crate::store::Config::default().log_limits();
+        for (level, said) in [
+            (Level::Error, "first"),
+            (Level::Error, "rtq could not start: no port"),
+            (Level::Info, "no error here"),
+        ] {
+            journal.write(level, said, limits, 0).unwrap();
+        }
+        assert_eq!(last_error(&store).unwrap(), "rtq could not start: no port");
+        // Still found with much said after it.
+        for _ in 0..100 {
+            journal
+                .write(Level::Info, &"-".repeat(100), limits, 0)
+                .unwrap();
+        }
+        assert_eq!(last_error(&store).unwrap(), "rtq could not start: no port");
+    }
+
     /// What the fake background process does with one request.
     enum Act {
         Answer(Response),
@@ -1335,6 +1517,7 @@ mod tests {
             token: token.into(),
             in_use: BTreeMap::new(),
             config_version,
+            version: String::new(),
         };
         std::fs::write(store.daemon_file(), serde_json::to_vec(&info).unwrap()).unwrap();
         std::thread::spawn(move || {

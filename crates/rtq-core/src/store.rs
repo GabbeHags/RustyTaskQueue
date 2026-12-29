@@ -297,6 +297,9 @@ pub struct DaemonInfo {
     /// versions, which cannot read a file with a version line.
     #[serde(default)]
     pub config_version: u32,
+    /// The version of its program. An older rtq does not write it.
+    #[serde(default)]
+    pub version: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -596,10 +599,52 @@ impl Store {
         }
     }
 
+    /// Copies what an rtq reads when it starts to the folder `to`, and returns
+    /// the queue there: a new program can be tried on it.
+    pub(crate) fn copy_for_trial(&self, to: &Path) -> Result<Store> {
+        let copy = Store {
+            home: to.to_path_buf(),
+        };
+        // One left by an update that was cut off.
+        match fs::remove_dir_all(to) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("cannot empty {}", to.display()));
+            }
+            _ => {}
+        }
+        fs::create_dir_all(copy.tasks_dir())?;
+        let copied = |from: PathBuf| -> Result<()> {
+            let into = to.join(from.strip_prefix(&self.home)?);
+            match fs::copy(&from, &into) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    Err(e).with_context(|| format!("cannot copy {}", from.display()))
+                }
+                _ => Ok(()),
+            }
+        };
+        copied(self.config_file())?;
+        copied(self.history_file())?;
+        copied(self.parts_file())?;
+        for task in self.load_tasks() {
+            fs::create_dir_all(copy.task_dir(task.id))?;
+            copied(self.task_dir(task.id).join("task.json"))?;
+        }
+        Ok(copy)
+    }
+
     /// Rewrites a file of an older version in the newest one, after backing it
     /// up. For the background process when it starts, and before a save.
     pub(crate) fn migrate_config(&self) -> Result<()> {
         self.migrate_config_with(config_version::STEPS)
+    }
+
+    /// The same, unless `held`: a new program that is not confirmed yet leaves
+    /// the file as the old one reads it.
+    pub(crate) fn migrate_config_unless(&self, held: bool) -> Result<()> {
+        match held {
+            true => Ok(()),
+            false => self.migrate_config(),
+        }
     }
 
     fn migrate_config_with(&self, steps: &[Step]) -> Result<()> {
@@ -934,6 +979,52 @@ pub fn write_replace(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::model::{Spec, State};
+
+    #[test]
+    fn a_trial_gets_a_copy_of_what_rtq_reads_when_it_starts() {
+        let folder = crate::testing::Folder::new();
+        let store = Store {
+            home: folder.path().join("queue"),
+        };
+        let into = folder.path().join("trial");
+        // Left by an update that was cut off.
+        folder.write("trial/history.jsonl", "old");
+        folder.write("trial/tasks/9/task.json", "{}");
+        store.save_task(&Task::new(3, Spec::default())).unwrap();
+        folder.write("queue/config.toml", "web_port = 1\n");
+        folder.write("queue/logs/rtq.log", "not wanted");
+
+        let copy = store.copy_for_trial(&into).unwrap();
+        assert_eq!(copy.home, into);
+        assert_eq!(copy.config().unwrap().web_port, 1);
+        let ids: Vec<u64> = copy.load_tasks().iter().map(|t| t.id).collect();
+        assert_eq!(ids, [3]);
+        assert!(!into.join("history.jsonl").exists() && !into.join("logs").exists());
+        // Nothing to copy is no error, but a folder that cannot be made is.
+        let empty = Store {
+            home: folder.path().join("empty"),
+        };
+        assert!(empty.copy_for_trial(&into).unwrap().load_tasks().is_empty());
+        let file = folder.write("file", "");
+        let e = format!("{:#}", store.copy_for_trial(&file).unwrap_err());
+        assert!(e.starts_with("cannot empty"), "{e}");
+        // What is there but cannot be copied is not left out without a word.
+        folder.write("queue/history.jsonl/a folder", "");
+        let e = format!("{:#}", store.copy_for_trial(&into).unwrap_err());
+        assert!(e.starts_with("cannot copy"), "{e}");
+    }
+
+    #[test]
+    fn the_settings_of_a_held_program_are_not_touched() {
+        let folder = crate::testing::Folder::new();
+        let store = Store {
+            home: folder.path().to_path_buf(),
+        };
+        // One that cannot be read shows whether it was looked at.
+        folder.write("config.toml", "version = 999\n");
+        assert!(store.migrate_config_unless(true).is_ok());
+        assert!(store.migrate_config_unless(false).is_err());
+    }
 
     /// `rtq update` hands the queue of one version to the next, which leaves
     /// out a task it cannot read without a word. So a field that is added to
