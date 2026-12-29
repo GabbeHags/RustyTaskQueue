@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Usage: passed.sh
+#
+# Fails, naming each one, when a job that `checks` needs did not pass. A job
+# passes by succeeding, or by being skipped when it was not needed.
+#
+# Needs RESULTS, the `needs` of the job as JSON, and SKIP and ONLY, what the job
+# `tested` said.
+set -euo pipefail
+
+results=$(jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<< "$RESULTS")
+failed=0
+while read -r job result; do
+  case "$job $result" in
+    "tested "*) continue ;;
+    *" success") continue ;;
+    *" skipped")
+      [ "$SKIP" = true ] && continue
+      [ "$job $ONLY" = "test-linux Windows" ] && continue
+      [ "$job $ONLY" = "test-windows Linux" ] && continue
+      ;;
+  esac
+  echo "::error::$job: $result"
+  failed=1
+done <<< "$results"
+exit "$failed"
