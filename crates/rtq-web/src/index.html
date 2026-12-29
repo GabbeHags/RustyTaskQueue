@@ -76,9 +76,9 @@
   pre.code { position: relative; --gutter: calc(var(--digits) * 1ch + 3ch); }
   pre.code > * { display: block; padding-left: var(--gutter); text-indent: calc(-1 * var(--gutter)); }
   pre.code > *::before { content: attr(data-n); display: inline-block; width: calc(var(--gutter) - 1ch); margin-right: 1ch; text-align: right; text-indent: 0; color: var(--muted); }
-  /* The arrow and the bar say it too, so that it does not depend on color alone. */
+  /* The bar and the bold number say it too, so that it does not depend on color alone. */
   pre.code > mark { color: inherit; background: light-dark(#e3b34140, #e3b34133); box-shadow: inset 3px 0 currentColor; }
-  pre.code > mark::before { content: '▶ ' attr(data-n); color: inherit; font-weight: 700; }
+  pre.code > mark::before { color: inherit; font-weight: 700; }
   #task-processes ul { list-style: none; margin: 0; padding-left: 1.1rem; }
   #task-processes > ul { padding-left: 0; max-height: 65vh; overflow: auto; }
   #task-processes li { margin: .15rem 0; }
