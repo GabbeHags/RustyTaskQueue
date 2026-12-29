@@ -3420,6 +3420,16 @@ impl Installed {
     fn running(&self) -> bool {
         !self.rtq.ok(&["list"]).contains("rtq is not running")
     }
+
+    /// The lines about updates in rtq's own log.
+    fn logged(&self) -> String {
+        std::fs::read_to_string(self.rtq.home.join("logs/rtq.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains(" update: "))
+            .map(|line| format!("{line}\n"))
+            .collect()
+    }
 }
 
 impl Drop for Installed {
@@ -3504,6 +3514,15 @@ fn update_dev_replaces_the_program_once_the_running_task_has_ended() {
     assert!(out.status.success(), "{}", said(&out));
     let told = String::from_utf8_lossy(&out.stdout);
     assert!(told.contains("rtq updated from"), "{told}");
+    let logged = installed.logged();
+    let waited = format!("waiting for task {running} to end");
+    for wanted in [
+        "to the newest code on main",
+        &waited,
+        "update: succeeded in ",
+    ] {
+        assert!(logged.contains(wanted), "{wanted}: {logged}");
+    }
     assert!(installed.replaced());
     assert!(installed.running());
     rtq.ok(&["wait", &running, &waiting, &during]);
@@ -3522,6 +3541,14 @@ fn update_installs_the_latest_release_and_says_when_there_is_none() {
     let told = said(&out);
     assert!(told.contains("there is no release of rtq yet"), "{told}");
     assert!(told.contains("rtq update --dev"), "{told}");
+    let logged = installed.logged();
+    for wanted in [
+        "by hand: stopping",
+        "error update: failed",
+        "no release of rtq",
+    ] {
+        assert!(logged.contains(wanted), "{wanted}: {logged}");
+    }
     assert!(!installed.replaced());
     assert!(!installed.running());
 
@@ -3530,6 +3557,11 @@ fn update_installs_the_latest_release_and_says_when_there_is_none() {
     let told = String::from_utf8_lossy(&out.stdout);
     let wanted = format!(", the latest release, {TAG}; it is running");
     assert!(told.contains(&wanted), "{told}");
+    let logged = installed.logged();
+    let release = format!("the latest release is {TAG}");
+    for wanted in [&release, "update: succeeded in "] {
+        assert!(logged.contains(wanted), "{wanted}: {logged}");
+    }
     assert!(installed.replaced());
     assert!(installed.running());
     installed.rtq.ok(&["wait", &id]);
@@ -3586,8 +3618,17 @@ fn whatever_becomes_of_an_update_the_queue_is_complete() {
             prop_assert_eq!(installed.replaced(), works);
             // One that was stopped by hand stays so when nothing was done.
             prop_assert_eq!(installed.running(), works || running);
+            let logged = installed.logged();
+            prop_assert_eq!(logged.contains("update: succeeded"), works, "{}", logged);
+            prop_assert_eq!(logged.contains("update: failed"), !works, "{}", logged);
             if !works && !running {
                 done(&["start", "--end-update"]);
+                let logged = installed.logged();
+                prop_assert!(
+                    logged.contains("ended by `rtq start --end-update`"),
+                    "{}",
+                    logged
+                );
             }
             for id in &ids {
                 rtq.until(id, "succeeded");

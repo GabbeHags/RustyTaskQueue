@@ -9,17 +9,37 @@
 //! works. Its first start on the queue itself is watched too, with the old
 //! program kept to go back to. Neither runs a task or changes a file of the queue
 //! before it is confirmed.
+//!
+//! Each step and how the update ended go to rtq's own log, so that one that
+//! went wrong, or was cut off, can be followed afterwards.
 
 use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 
 use crate::client::{self, Stopped};
+use crate::journal::Level;
 use crate::store::Store;
 use crate::update;
+
+/// What the lines of an update in rtq's own log begin with.
+pub(crate) const LOGGED: &str = "update: ";
+
+/// Puts a line about the update in rtq's own log. It may quote versions,
+/// commits, task numbers, the program's path and why something failed.
+pub fn note(store: &Store, level: Level, message: &str) {
+    client::note(store, level, &format!("{LOGGED}{message}"));
+}
+
+/// Says in the log that the update did not happen, and why.
+pub fn note_failure(store: &Store, version: &str, e: &anyhow::Error) {
+    let message = format!("failed, from rtq {version}: {e:#}");
+    note(store, Level::Error, &message);
+}
 
 /// What an update takes from outside: the code, the build and the background
 /// process. Tests stand in for it, so that they need no network.
@@ -134,7 +154,7 @@ impl System for Source {
             .status()
             .context("cannot run cargo, which builds the new version")?;
         if !status.success() {
-            bail!("the build failed, so nothing was changed");
+            bail!("the build failed ({status}), so nothing was changed");
         }
         let name = format!("rtq{}", std::env::consts::EXE_SUFFIX);
         Ok(folder.join("bin").join(name))
@@ -158,11 +178,43 @@ pub fn run(
     version: &str,
     waiting: &mut dyn FnMut(&[u64]),
 ) -> Result<Updated> {
+    let started = Instant::now();
+    let done = steps(system, store, installed, version, waiting);
+    let took = started.elapsed().as_secs();
+    match &done {
+        Ok(Updated::AlreadyNewest) => note(
+            store,
+            Level::Info,
+            &format!("not needed, rtq {version} is built from that commit already"),
+        ),
+        Ok(Updated::Installed(new)) => note(
+            store,
+            Level::Info,
+            &format!("succeeded in {took} s, from rtq {version} to {new}"),
+        ),
+        Err(e) => note_failure(store, version, e),
+    }
+    done
+}
+
+fn steps(
+    system: &dyn System,
+    store: &Store,
+    installed: &Path,
+    version: &str,
+    waiting: &mut dyn FnMut(&[u64]),
+) -> Result<Updated> {
+    let info = |message: &str| note(store, Level::Info, message);
     let lock = File::create(store.home.join("upgrade.lock"))?;
     if lock.try_lock().is_err() {
         bail!("another `rtq update` is going on");
     }
-    if system.head().is_some_and(|head| built_from(version, &head)) {
+    let head = system.head();
+    match &head {
+        Some(head) => info(&format!("the commit to install is {head}")),
+        None => info("cannot tell the commit to install, so it is built to find out"),
+    }
+    if head.is_some_and(|head| built_from(version, &head)) {
         // Also ends an update by hand that this one was meant to finish.
         if update::recorded(store) {
             client::end_update(store)?;
@@ -173,8 +225,12 @@ pub fn run(
 
     let folder = store.home.join("upgrade");
     std::fs::create_dir_all(&folder)?;
+    info("building the new version; what the build says is not kept here");
+    let building = Instant::now();
     let built = system.build(&folder)?;
     let new_version = system.version(&built)?;
+    let took = building.elapsed().as_secs();
+    info(&format!("built rtq {new_version} in {took} s"));
     // Beside the installed one, so that putting it in place is only a rename,
     // and so that a folder that cannot be written is found out now.
     let staged = beside(installed, "new");
@@ -183,6 +239,10 @@ pub fn run(
     let was_running = system.running(store);
     let was_recorded = update::recorded(store);
     client::begin_update(store)?;
+    info(match was_running {
+        true => "asking rtq to stop",
+        false => "rtq is not running",
+    });
     let new = New {
         system,
         store,
@@ -201,6 +261,7 @@ pub fn run(
                 system.start(store, installed).with_context(|| {
                     format!("{e:#}; the old rtq {version} is back but did not start either")
                 })?;
+                info(&format!("started the old rtq {version} again"));
             }
         }
         return Err(match failed_start {
@@ -242,8 +303,16 @@ impl New<'_> {
     /// Stops rtq, puts the new program in place of the installed one and starts
     /// it, not yet confirmed. On an error the old program is in place.
     fn swap(&self, folder: &Path, waiting: &mut dyn FnMut(&[u64])) -> Result<()> {
-        if self.system.stop(self.store, waiting)? == Stopped::TakenBack {
-            bail!("the stop was taken back, so the update is given up");
+        let info = |message: &str| note(self.store, Level::Info, message);
+        let mut waiting = |ids: &[u64]| {
+            let listed: Vec<String> = ids.iter().map(u64::to_string).collect();
+            info(&format!("waiting for task {} to end", listed.join(", ")));
+            waiting(ids);
+        };
+        match self.system.stop(self.store, &mut waiting)? {
+            Stopped::TakenBack => bail!("the stop was taken back, so the update is given up"),
+            Stopped::Stopped => info("rtq stopped"),
+            Stopped::NotRunning => {}
         }
         // Those that wait for tasks end, so that none sees rtq come and go. One
         // that stays does not keep the program from being renamed.
@@ -254,11 +323,20 @@ impl New<'_> {
         // It holds what the tasks hold, secrets too.
         let _ = std::fs::remove_dir_all(&trial.home);
         tried?;
+        info("the new program started on a copy of the queue");
         let aside = replace(self.installed, self.staged)?;
+        info(&format!(
+            "the new program is at {}, and the old one at {}",
+            self.installed.display(),
+            aside.display()
+        ));
         if let Err(e) = self.first_start(self.store, self.installed, true) {
+            note(self.store, Level::Warning, &format!("{e:#}"));
             put_back(self.installed, &aside, self.staged)?;
+            info("the old program is back in its place");
             return Err(e);
         }
+        info("the new program started on the queue");
         Ok(())
     }
 
@@ -480,6 +558,18 @@ mod tests {
         (folder, store, program)
     }
 
+    /// The lines that the update has put in rtq's own log, without their times.
+    pub(super) fn logged(store: &Store) -> Vec<String> {
+        let journal = crate::journal::Journal::new(store.log_dir());
+        let text = journal.read(None, 1 << 20).unwrap().text;
+        text.lines()
+            .filter_map(|line| {
+                let (level, message) = line.split_once(' ')?.1.split_once(' ')?;
+                Some(format!("{level} {}", message.strip_prefix(LOGGED)?))
+            })
+            .collect()
+    }
+
     pub(super) fn read(path: &Path) -> String {
         std::fs::read_to_string(path).unwrap()
     }
@@ -506,6 +596,61 @@ mod tests {
         let tried = [("new".to_string(), false), ("new".to_string(), true)];
         assert_eq!(*system.tried.borrow(), tried);
         assert_eq!(*system.started.borrow(), ["new"]);
+    }
+
+    #[test]
+    fn each_step_of_an_update_is_in_the_log() {
+        let _limit = time_limit();
+        let (_folder, store, program) = installed();
+        let system = Fake {
+            head: Some("bbbbbbb0123".into()),
+            ..Fake::default()
+        };
+        system.running.set(true);
+        updated(&system, &store, &program).unwrap();
+        let lines = logged(&store);
+        let wanted = [
+            "info the commit to install is bbbbbbb0123",
+            "info building the new version",
+            "info built rtq 0.1.0 (bbbbbbb) in ",
+            "info asking rtq to stop",
+            "info rtq stopped",
+            "info the new program started on a copy of the queue",
+            "info the new program is at ",
+            "info the new program started on the queue",
+            "info succeeded in ",
+        ];
+        assert_eq!(lines.len(), wanted.len(), "{lines:#?}");
+        for (line, wanted) in lines.iter().zip(wanted) {
+            assert!(line.starts_with(wanted), "{line} is not {wanted}");
+        }
+        assert!(
+            lines[8].ends_with(&format!("from rtq {OLD} to {NEW}")),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn why_an_update_failed_and_what_was_done_about_it_is_in_the_log() {
+        let _limit = time_limit();
+        let (_folder, store, program) = installed();
+        let system = Fake {
+            fails: Fails::Start,
+            ..Fake::default()
+        };
+        system.running.set(true);
+        updated(&system, &store, &program).unwrap_err();
+        let lines = logged(&store);
+        let end = [
+            "warning the new rtq failed to start: does not start".to_string(),
+            "info the old program is back in its place".to_string(),
+            format!("info started the old rtq {OLD} again"),
+            format!(
+                "error failed, from rtq {OLD}: the update failed, and rtq {OLD} is back: the new \
+                 rtq failed to start: does not start"
+            ),
+        ];
+        assert!(lines.ends_with(&end), "{lines:#?}");
     }
 
     #[test]
@@ -862,7 +1007,7 @@ mod properties {
     use proptest::prelude::*;
     use proptest::sample::select;
 
-    use super::tests::{Fails, Fake, installed, read};
+    use super::tests::{Fails, Fake, installed, logged, read};
     use super::*;
 
     proptest! {
@@ -926,6 +1071,19 @@ mod properties {
             if done.is_ok() || failed_start || running {
                 prop_assert!(system.running.get());
             }
+            // The log says once how it ended, and last of all.
+            let lines = logged(&store);
+            let outcomes = ["info succeeded", "info not needed", "error failed"];
+            let said: Vec<usize> = (0..lines.len())
+                .filter(|&i| outcomes.iter().any(|o| lines[i].starts_with(o)))
+                .collect();
+            prop_assert_eq!(&said, &[lines.len() - 1], "{:?}", lines);
+            let outcome = match (newest, replaced) {
+                (true, _) => outcomes[1],
+                (false, true) => outcomes[0],
+                (false, false) => outcomes[2],
+            };
+            prop_assert!(lines[said[0]].starts_with(outcome), "{:?}", lines);
         }
     }
 }

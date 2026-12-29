@@ -112,7 +112,8 @@ run the real program are in `tests/cli.rs`.
   them as secret; hide those before anything is saved. The same holds for the
   command lines of a task's processes.
 - rtq's own log holds task ids and settings, and no command line, variable or
-  task output. Say what a new line in it may quote before adding it.
+  task output. Lines about an update also quote versions, commits, the program's
+  path and error messages. Say what a new line in it may quote before adding it.
 - Logs and run times are deleted only over a limit the user set, both unlimited by
   default. So are the older logs of rtq itself. A change that deletes anything needs a yes first.
 - `unsafe` lives only in `crates/rtq-sys`, which offers safe functions. The rest
