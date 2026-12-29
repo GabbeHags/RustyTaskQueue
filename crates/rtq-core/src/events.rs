@@ -197,6 +197,8 @@ impl Drop for Subscription {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     const NOW: Duration = Duration::ZERO;
@@ -226,6 +228,40 @@ mod tests {
         assert_eq!(events.subscribe(Some(10)).next(NOW), Next::Event(started));
         assert_eq!(events.subscribe(Some(11)).next(NOW), Next::Idle);
         assert_eq!(events.subscribe(None).next(NOW), Next::Idle);
+    }
+
+    #[test]
+    fn a_listener_that_was_waiting_hears_only_the_latest_events() {
+        let events = Events::default();
+        for id in 0..=BUFFER as u64 {
+            events.send(Event::task(Kind::Added, id, State::Queued));
+        }
+        let waited = events.subscribe(Some(0));
+        for id in 1..=BUFFER as u64 {
+            assert!(matches!(waited.next(NOW), Next::Event(e) if e.id == Some(id)));
+        }
+        assert_eq!(waited.next(NOW), Next::Idle);
+    }
+
+    #[test]
+    fn closing_waits_until_the_last_subscription_is_dropped_and_no_longer() {
+        let patience = Duration::from_secs(10);
+        let events = Events::default();
+        let subscription = events.subscribe(None);
+        let read = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert_eq!(subscription.next(patience), Next::Closed);
+                // Still being passed on, which closing has to wait for.
+                std::thread::sleep(Duration::from_millis(100));
+                read.store(true, Ordering::SeqCst);
+                drop(subscription);
+            });
+            let began = Instant::now();
+            events.close(patience);
+            assert!(read.load(Ordering::SeqCst));
+            assert!(began.elapsed() < patience);
+        });
     }
 
     #[test]
