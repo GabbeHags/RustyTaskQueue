@@ -308,6 +308,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn now_is_the_clock_in_milliseconds() {
+        let clock = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        assert!(now_ms().abs_diff(clock.as_millis() as u64) < 60_000);
+    }
+
+    #[test]
+    fn programs_are_looked_up_in_the_path_of_the_task() {
+        let mut spec = Spec::default();
+        assert_eq!(spec.search_path(), None);
+        spec.env = Some(BTreeMap::from([("HOME".into(), "home".into())]));
+        assert_eq!(spec.search_path(), None);
+        spec.env = Some(BTreeMap::from([("PATH".into(), "programs".into())]));
+        assert_eq!(spec.search_path(), Some("programs"));
+    }
+
+    #[test]
+    fn a_task_is_titled_by_its_name_or_else_its_command() {
+        let mut spec = Spec {
+            command: vec!["cargo".into(), "test".into()],
+            ..Spec::default()
+        };
+        assert_eq!(spec.title(), "cargo test");
+        spec.name = Some("checks".into());
+        assert_eq!(spec.title(), "checks");
+    }
+
+    #[test]
     fn secret_names() {
         for name in [
             "GITHUB_TOKEN",
@@ -363,10 +390,25 @@ mod tests {
     #[test]
     fn durations() {
         assert_eq!(parse_duration("90"), Ok(90));
+        assert_eq!(parse_duration("45s"), Ok(45));
         assert_eq!(parse_duration("5m"), Ok(300));
         assert_eq!(parse_duration("1h30m"), Ok(5400));
         for bad in ["", "5x", "m", "1h30"] {
             assert!(parse_duration(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn seconds_are_shown_in_the_two_largest_units() {
+        for (secs, shown) in [
+            (0, "0s"),
+            (59, "59s"),
+            (60, "1m 00s"),
+            (3599, "59m 59s"),
+            (3600, "1h 00m"),
+            (3725, "1h 02m"),
+        ] {
+            assert_eq!(format_secs(secs), shown);
         }
     }
 }
@@ -375,7 +417,7 @@ mod tests {
 mod properties {
     use proptest::prelude::*;
 
-    use super::parse_duration;
+    use super::{format_secs, parse_duration};
 
     const PIECES: &[&str] = &[
         "0",
@@ -405,6 +447,16 @@ mod properties {
                 Some(total) => prop_assert_eq!(read, Ok(total)),
                 None => prop_assert!(read.is_err()),
             }
+        }
+
+        /// From an hour on, the seconds are not shown.
+        #[test]
+        fn a_shown_time_reads_back_as_what_it_shows(
+            secs in prop_oneof![0..10_000u64, any::<u64>()],
+        ) {
+            let shown = format_secs(secs).replace(' ', "");
+            let left_out = if secs < 3600 { 0 } else { secs % 60 };
+            prop_assert_eq!(parse_duration(&shown), Ok(secs - left_out));
         }
 
         /// Also one that only the number itself is too large for.
