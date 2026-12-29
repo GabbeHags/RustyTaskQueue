@@ -17,6 +17,7 @@ use rtq_core::daemon;
 use rtq_core::model::{
     HIDDEN, Priority, Resource, State, Stopping, is_secret_name, parse_duration,
 };
+use rtq_core::release::{self, GitHub};
 use rtq_core::store::{CONFIG_VERSION, Store};
 use rtq_core::upgrade::{self, Updated};
 
@@ -253,8 +254,9 @@ enum Commands {
                       stay, and new ones are taken meanwhile."
     )]
     Update {
-        /// The newest code on main, released or not
-        #[arg(long, required = true)]
+        /// The newest code on main, released or not, instead of the latest
+        /// release
+        #[arg(long)]
         dev: bool,
     },
     /// Show the settings, or change one
@@ -469,21 +471,29 @@ fn waiting_to_update(ids: &[u64]) {
     );
 }
 
-fn update(store: &Store) -> Result<i32> {
+fn update(store: &Store, dev: bool) -> Result<i32> {
+    // Looked up first: without a release there is nothing to do.
+    let release = match dev {
+        true => None,
+        false => Some(release::latest(&GitHub::new())?),
+    };
+    let (source, newest) = match &release {
+        None => (upgrade::Source::main(), "the newest on main".to_string()),
+        Some(tag) => (
+            upgrade::Source::release(tag),
+            format!("the latest release, {tag}"),
+        ),
+    };
     // Asked for before the program is moved aside, which changes the answer on
     // Linux.
     let installed = std::env::current_exe()?;
     let version = rtq_core::VERSION;
-    let updated = upgrade::run(
-        &upgrade::Main::new(),
-        store,
-        &installed,
-        version,
-        &mut waiting_to_update,
-    )?;
+    let updated = upgrade::run(&source, store, &installed, version, &mut waiting_to_update)?;
     match updated {
-        Updated::AlreadyNewest => say!("rtq {version} is the newest on main; it is running"),
-        Updated::Installed(new) => say!("rtq updated from {version} to {new}; it is running"),
+        Updated::AlreadyNewest => say!("rtq {version} is {newest}; it is running"),
+        Updated::Installed(new) => {
+            say!("rtq updated from {version} to {new}, {newest}; it is running")
+        }
     }
     Ok(0)
 }
@@ -739,7 +749,7 @@ fn execute(command: Commands) -> Result<i32> {
             }
             return stop(&store, force, clear, for_update);
         }
-        Commands::Update { dev: _ } => return update(&store),
+        Commands::Update { dev } => return update(&store, dev),
         Commands::Config { action } => {
             if let Some(ConfigAction::Set { key, value, yes }) = action {
                 // Before any question about what the change would delete.

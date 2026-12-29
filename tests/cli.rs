@@ -3281,7 +3281,7 @@ fn whatever_is_done_during_an_update_starts_nothing_and_loses_no_task() {
 }
 
 /// The queue of an installed copy of the program, and what stands in for GitHub
-/// and cargo, so that `rtq update --dev` runs without a network.
+/// and cargo, so that `rtq update` runs without a network.
 struct Installed {
     rtq: Rtq,
     program: PathBuf,
@@ -3299,6 +3299,48 @@ enum Build {
 
 const MARK: &[u8] = b"the next version";
 
+/// What an update is asked for, and what GitHub says to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    /// `--dev`, which asks for no release.
+    Dev,
+    Release,
+    NoRelease,
+    Error,
+}
+
+/// The tag of the release in the repository that stands in for GitHub's.
+const TAG: &str = "v9.9.9";
+
+/// A server on this computer that gives GitHub's answers to the lookup of the
+/// latest release, and says where it is.
+fn releases(asked: Asked) -> String {
+    let (status, body) = match asked {
+        Asked::Release => ("200 OK", format!(r#"{{"tag_name":"{TAG}"}}"#)),
+        Asked::NoRelease => ("404 Not Found", r#"{"message":"Not Found"}"#.to_string()),
+        Asked::Dev | Asked::Error => ("500 Oh", String::new()),
+    };
+    let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let url = format!("http://{}/", server.local_addr().unwrap());
+    let answer = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    // Ends with the process of the tests.
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let stream = stream.unwrap();
+            let mut question = BufReader::new(&stream);
+            let mut line = String::new();
+            while question.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            (&stream).write_all(answer.as_bytes()).unwrap();
+        }
+    });
+    url
+}
+
 impl Installed {
     fn new(test: &str) -> Installed {
         let rtq = Rtq::new(test);
@@ -3312,6 +3354,7 @@ impl Installed {
         for args in [
             &["init", "--quiet", "--initial-branch=main"][..],
             &["commit", "--quiet", "--allow-empty", "-m", "newer"],
+            &["tag", "--no-sign", "--annotate", "-m", "release", TAG],
         ] {
             let status = Command::new("git")
                 .arg("-C")
@@ -3342,9 +3385,9 @@ impl Installed {
         ended(self.command(args).spawn().unwrap())
     }
 
-    /// Starts `rtq update --dev`, with git sent to the local repository and
+    /// Starts `rtq update` as `asked`, with git sent to the local repository and
     /// refused every other way of fetching.
-    fn update(&self, build: Build) -> Child {
+    fn update(&self, asked: Asked, build: Build) -> Child {
         let home = &self.rtq.home;
         let new = home.join("new-program");
         let mut bytes = std::fs::read(env!("CARGO_BIN_EXE_rtq")).unwrap();
@@ -3355,7 +3398,12 @@ impl Installed {
         std::fs::write(&new, bytes).unwrap();
         let cargo = fake_cargo(home, &new, build == Build::Fails);
         let repo = home.join("repo").display().to_string().replace('\\', "/");
-        self.command(&["update", "--dev"])
+        let args: &[&str] = match asked {
+            Asked::Dev => &["update", "--dev"],
+            _ => &["update"],
+        };
+        self.command(args)
+            .env("RTQ_RELEASES_URL", releases(asked))
             .env("CARGO", cargo)
             .env("GIT_ALLOW_PROTOCOL", "file")
             .env("GIT_CONFIG_COUNT", "1")
@@ -3439,7 +3487,7 @@ fn update_dev_replaces_the_program_once_the_running_task_has_ended() {
     rtq.until(&running, "running");
     let waiting = done(&["submit", "--shell", "echo waited"]);
 
-    let update = installed.update(Build::Works);
+    let update = installed.update(Asked::Dev, Build::Works);
     let started = Instant::now();
     while
         serde_json::from_str::<serde_json::Value>(&rtq.ok(&["list", "--json"])).unwrap()["stopping"]
@@ -3462,8 +3510,35 @@ fn update_dev_replaces_the_program_once_the_running_task_has_ended() {
 }
 
 #[test]
+fn update_installs_the_latest_release_and_says_when_there_is_none() {
+    let installed = Installed::new("upgrade-release");
+    let waiting = installed.run(&["stop", "--for-update"]);
+    assert!(waiting.status.success(), "{}", said(&waiting));
+    let id = installed.run(&["submit", "--shell", "echo waited"]);
+    let id = String::from_utf8_lossy(&id.stdout).trim().to_string();
+
+    let out = ended(installed.update(Asked::NoRelease, Build::Works));
+    assert!(!out.status.success());
+    let told = said(&out);
+    assert!(told.contains("there is no release of rtq yet"), "{told}");
+    assert!(told.contains("rtq update --dev"), "{told}");
+    assert!(!installed.replaced());
+    assert!(!installed.running());
+
+    let out = ended(installed.update(Asked::Release, Build::Works));
+    assert!(out.status.success(), "{}", said(&out));
+    let told = String::from_utf8_lossy(&out.stdout);
+    let wanted = format!(", the latest release, {TAG}; it is running");
+    assert!(told.contains(&wanted), "{told}");
+    assert!(installed.replaced());
+    assert!(installed.running());
+    installed.rtq.ok(&["wait", &id]);
+}
+
+#[test]
 fn whatever_becomes_of_an_update_the_queue_is_complete() {
     let strategy = (
+        select(&[Asked::Dev, Asked::Release, Asked::NoRelease, Asked::Error][..]),
         select(&[Build::Works, Build::Fails, Build::Broken][..]),
         // Whether rtq runs, or is stopped for an update by hand.
         any::<bool>(),
@@ -3472,10 +3547,10 @@ fn whatever_becomes_of_an_update_the_queue_is_complete() {
     // Each case copies and starts programs, so fewer are tried than usual.
     let config = ProptestConfig {
         failure_persistence: None,
-        ..ProptestConfig::with_cases(6)
+        ..ProptestConfig::with_cases(10)
     };
     TestRunner::new(config)
-        .run(&strategy, |(build, running, waiting)| {
+        .run(&strategy, |(asked, build, running, waiting)| {
             let installed = Installed::new("upgrade-any");
             let rtq = &installed.rtq;
             let done = |args: &[&str]| {
@@ -3501,11 +3576,12 @@ fn whatever_becomes_of_an_update_the_queue_is_complete() {
                 std::fs::write(rtq.home.join("go"), "").unwrap();
             }
 
-            let update = installed.update(build);
+            let update = installed.update(asked, build);
             std::fs::write(rtq.home.join("go"), "").unwrap();
             let out = ended(update);
 
-            let works = build == Build::Works;
+            let found = matches!(asked, Asked::Dev | Asked::Release);
+            let works = found && build == Build::Works;
             prop_assert_eq!(out.status.success(), works, "{}", said(&out));
             prop_assert_eq!(installed.replaced(), works);
             // One that was stopped by hand stays so when nothing was done.
@@ -3664,7 +3740,7 @@ fn a_task_is_found_by_its_own_name_with_a_typo() {
 #[test]
 fn a_new_program_is_taken_only_when_it_answers_as_its_version() {
     use rtq_core::store::Store;
-    use rtq_core::upgrade::{Main, System};
+    use rtq_core::upgrade::{Source, System};
 
     let rtq = Rtq::new("first-start");
     let store = Store {
@@ -3674,13 +3750,13 @@ fn a_new_program_is_taken_only_when_it_answers_as_its_version() {
     // On record, as during an update, and with rtq stopped.
     rtq.ok(&["stop", "--for-update"]);
 
-    let wrong = Main::new().first_start(&store, real, "9.9.9", true);
+    let wrong = Source::main().first_start(&store, real, "9.9.9", true);
     let wrong = wrong.unwrap_err().to_string();
     assert!(wrong.starts_with("it answers as version '"), "{wrong}");
     assert!(rtq.ok(&["list"]).contains("rtq is not running"));
 
     // As the new program would be: it takes tasks and runs none.
-    Main::new()
+    Source::main()
         .first_start(&store, real, rtq_core::VERSION, true)
         .unwrap();
     let id = rtq.ok(&["submit", "--shell", "echo held"]);

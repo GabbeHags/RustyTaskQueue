@@ -165,6 +165,27 @@ The repository owner reviews and decides. Changes are merged by rebase, so each 
 lands on `main` as it is: keep them few, with subjects that say what they do. The
 branch is deleted after the merge. Do not force-push `main`.
 
+## Publish a release
+
+Only the repository owner publishes releases, and agents only when the owner
+asks. `rtq update` installs the latest one.
+
+1. Set `version` in `Cargo.toml` to the new number, run `cargo build` so that
+   `Cargo.lock` follows, and merge that into `main`. The first release is the
+   version that is there.
+2. When the checks on `main` are done, publish the release on its newest commit,
+   with the version after a `v` as its tag:
+
+   ```powershell
+   gh release create v0.1.0 --target main --title v0.1.0 --generate-notes
+   ```
+
+3. Check that `rtq update` installs it: `rtq --version` shows the commit of the
+   tag.
+
+A tag alone is not a release, and neither is a draft or a prerelease. No program
+is attached: everyone builds it from the tag.
+
 ## Use of AI
 
 AI agents may write changes here. Whoever submits a change answers for it: read

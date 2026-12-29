@@ -1714,14 +1714,14 @@ mod tests {
 
     #[test]
     fn an_update_finds_a_running_rtq_and_does_not_start_another() {
-        use crate::upgrade::{Main, System};
+        use crate::upgrade::{Source, System};
         let queue = Queue::new("update-finds");
         let store = &queue.0;
         serve(store, CONFIG_VERSION, |_| Act::HangUp);
-        assert!(Main::new().running(store));
+        assert!(Source::main().running(store));
         // Nothing has to be started, so the program is not looked at.
         let none = store.home.join("none");
-        Main::new().start(store, &none).unwrap();
+        Source::main().start(store, &none).unwrap();
     }
 
     #[test]

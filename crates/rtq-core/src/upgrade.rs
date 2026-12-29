@@ -72,32 +72,43 @@ pub trait System {
     }
 }
 
-/// The newest code on `main`, built with cargo straight from the repository.
-pub struct Main {
+/// Code of the repository, built with cargo straight from it.
+pub struct Source {
     cargo: OsString,
     repository: String,
+    /// The tag of a release; without one, the newest code on `main`.
+    release: Option<String>,
 }
 
-impl Main {
-    pub fn new() -> Main {
-        Main {
+impl Source {
+    pub fn main() -> Source {
+        Source {
             // Set by cargo and rustup for what they run; else found on PATH.
             cargo: std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
             repository: env!("CARGO_PKG_REPOSITORY").to_string(),
+            release: None,
+        }
+    }
+
+    pub fn release(tag: &str) -> Source {
+        Source {
+            release: Some(tag.to_string()),
+            ..Source::main()
         }
     }
 }
 
-impl Default for Main {
-    fn default() -> Main {
-        Main::new()
-    }
-}
-
-impl System for Main {
+impl System for Source {
     fn head(&self) -> Option<String> {
+        let refs = match &self.release {
+            None => vec!["refs/heads/main".to_string()],
+            // An annotated tag is an object of its own, and `^{}` names the
+            // commit that it is on.
+            Some(tag) => vec![format!("refs/tags/{tag}"), format!("refs/tags/{tag}^{{}}")],
+        };
         let output = Command::new("git")
-            .args(["ls-remote", &self.repository, "refs/heads/main"])
+            .args(["ls-remote", &self.repository])
+            .args(refs)
             // A question for a password would never be answered.
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
@@ -105,13 +116,16 @@ impl System for Main {
             .output()
             .ok()?;
         let said = String::from_utf8(output.stdout).ok()?;
-        let commit = said.split_whitespace().next()?;
-        output.status.success().then(|| commit.to_string())
+        output.status.success().then(|| commit(&said))?
     }
 
     fn build(&self, folder: &Path) -> Result<PathBuf> {
         let status = Command::new(&self.cargo)
-            .args(["install", "--git", &self.repository, "--branch", "main"])
+            .args(["install", "--git", &self.repository])
+            .args(match &self.release {
+                None => ["--branch", "main"],
+                Some(tag) => ["--tag", tag],
+            })
             .args(["--locked", "--force", "--root"])
             .arg(folder)
             .arg("rtq")
@@ -129,7 +143,7 @@ impl System for Main {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Updated {
-    /// The installed program is built from the newest commit.
+    /// The installed program is built from the commit that was to be built.
     AlreadyNewest,
     /// The program was replaced by one of this version.
     Installed(String),
@@ -302,6 +316,17 @@ fn beside(program: &Path, tag: &str) -> PathBuf {
         name.push(extension);
     }
     program.with_file_name(name)
+}
+
+/// The commit in what `git ls-remote` printed for one branch or tag.
+fn commit(listed: &str) -> Option<String> {
+    let mut refs = listed.lines().filter_map(|line| line.split_once('\t'));
+    let first = refs.next()?;
+    // What an annotated tag is on comes after the tag itself.
+    let commit = refs
+        .find(|(_, name)| name.ends_with("^{}"))
+        .unwrap_or(first);
+    Some(commit.0.to_string())
 }
 
 /// Whether a version such as `0.1.0 (a1b2c3d)` was built from the commit
@@ -739,9 +764,10 @@ mod tests {
         let folder = Folder::new();
         let into = folder.path().join("into");
         std::fs::create_dir(&into).unwrap();
-        let cargo = |name, windows: &str, unix: &str| Main {
+        let cargo = |name, windows: &str, unix: &str| Source {
             cargo: scripted::program(&folder, name, windows, unix).into(),
             repository: "https://example.invalid/rtq".into(),
+            release: None,
         };
         let good = cargo("good", ">asked echo %*", "echo \"$@\" > asked");
         let built = good.build(&into).unwrap();
@@ -753,10 +779,18 @@ mod tests {
                       --root ";
         assert!(asked.replace('"', "").starts_with(wanted), "{asked}");
         assert!(asked.trim().replace('"', "").ends_with(" rtq"), "{asked}");
+        let release = Source {
+            release: Some("v1.2.3".into()),
+            ..good
+        };
+        release.build(&into).unwrap();
+        let asked = std::fs::read_to_string(into.join("asked")).unwrap();
+        let wanted = "install --git https://example.invalid/rtq --tag v1.2.3 --locked ";
+        assert!(asked.replace('"', "").starts_with(wanted), "{asked}");
         assert!(cargo("bad", "exit /b 1", "exit 1").build(&into).is_err());
-        let none = Main {
+        let none = Source {
             cargo: folder.path().join("none").into(),
-            ..Main::new()
+            ..Source::main()
         };
         assert!(none.build(&into).is_err());
     }
@@ -777,29 +811,44 @@ mod tests {
             String::from_utf8(output.stdout).unwrap().trim().to_string()
         };
         git(&["init", "--quiet", "--initial-branch=main"]);
-        let repository = |path: &Path| Main {
+        let repository = |path: &Path| Source {
             repository: path.display().to_string(),
-            ..Main::new()
+            ..Source::main()
         };
         // No commit yet, so no branch.
         assert_eq!(repository(folder.path()).head(), None);
         git(&["commit", "--quiet", "--allow-empty", "-m", "one"]);
         let head = git(&["rev-parse", "HEAD"]);
-        assert_eq!(repository(folder.path()).head(), Some(head));
+        assert_eq!(repository(folder.path()).head(), Some(head.clone()));
         assert_eq!(repository(&folder.path().join("none")).head(), None);
+
+        // A release is at the commit of its tag, whichever kind of tag.
+        git(&["tag", "light"]);
+        git(&["tag", "--annotate", "--no-sign", "-m", "one", "noted"]);
+        git(&["commit", "--quiet", "--allow-empty", "-m", "two"]);
+        let release = |tag: &str| Source {
+            release: Some(tag.to_string()),
+            ..repository(folder.path())
+        };
+        assert_eq!(release("light").head(), Some(head.clone()));
+        assert_eq!(release("noted").head(), Some(head));
+        assert_eq!(release("none").head(), None);
     }
 
     #[test]
     fn the_code_comes_from_the_repository_of_this_program() {
-        assert_eq!(Main::default().repository, env!("CARGO_PKG_REPOSITORY"));
-        assert!(!Main::default().cargo.is_empty());
+        let source = Source::release("v1");
+        assert_eq!(source.repository, env!("CARGO_PKG_REPOSITORY"));
+        assert_eq!(source.release.as_deref(), Some("v1"));
+        assert_eq!(Source::main().release, None);
+        assert!(!source.cargo.is_empty());
     }
 
     #[test]
     fn a_queue_that_is_not_running_has_nothing_to_stop() {
         let _limit = time_limit();
         let (_folder, store, program) = installed();
-        let system = Main::new();
+        let system = Source::main();
         assert!(!system.running(&store));
         let stopped = system.stop(&store, &mut |_| ()).unwrap();
         assert_eq!(stopped, Stopped::NotRunning);
@@ -815,6 +864,22 @@ mod properties {
 
     use super::tests::{Fails, Fake, installed, read};
     use super::*;
+
+    proptest! {
+        /// However a tag is listed, the commit is the one that it is on.
+        #[test]
+        fn a_listed_tag_gives_the_commit_it_is_on(
+            object in "[0-9a-f]{40}",
+            on in proptest::option::of("[0-9a-f]{40}"),
+            tag in "v[0-9]{1,3}",
+        ) {
+            let mut listed = format!("{object}\trefs/tags/{tag}\n");
+            if let Some(on) = &on {
+                listed += &format!("{on}\trefs/tags/{tag}^{{}}\n");
+            }
+            prop_assert_eq!(commit(&listed), Some(on.unwrap_or(object)));
+        }
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
