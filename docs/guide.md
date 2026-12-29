@@ -840,6 +840,25 @@ scripts alone.
 - A program that runs very briefly can be missed, and is then shown as
   `skipped`.
 
+### Commands joined with `&&`
+
+A line such as `cargo clippy --all-targets && cargo test` has a `Command graph`,
+with a box for each command, in order. It is drawn for a `--shell` line and for
+the line given to `cmd /c` or `sh -c`. A command that calls a script has that
+script, with what it calls and runs, to the right of its box.
+
+As each command runs only when the one before it succeeded, a command that is
+seen to run shows that all before it are `done`, even one that could not be seen.
+
+- A command that is built into the shell, such as `echo` or `cd`, is never seen.
+  It has no time, and is `unknown` when `rtq` cannot tell whether it ran.
+- When the task fails, the commands after the one that failed are `skipped`.
+- Commands that run the same program are told apart by their arguments. Where
+  those do not tell them apart, they are taken to run in order, and the boxes
+  are guesses, with times marked `~`.
+- A line joined with `||`, `;`, `&` or a pipe, or with parentheses or blocks,
+  gets no boxes for its commands, and the page says why.
+
 ### The processes of a task
 
 Once a task has started, its view has a `Processes` drop-down with the tree of
