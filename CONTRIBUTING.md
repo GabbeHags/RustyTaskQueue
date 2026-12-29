@@ -147,7 +147,10 @@ one and must pass, and it needs the repository owner's approval. The owner canno
 approve their own pull requests, so they may merge those without one.
 
 A change to documentation alone (Markdown files, `LICENSE`, `.gitignore` and
-`CODEOWNERS`) is not tested: `checks` passes without running them.
+`CODEOWNERS`) is not tested: `checks` passes without running them. A change only
+to code that one system compiles (`unix.rs`, `unix/`, `windows.rs`, `windows/`),
+with or without documentation, is built on both systems and tested on that one
+alone.
 
 The repository owner reviews and decides. Changes are merged by rebase, so each commit
 lands on `main` as it is: keep them few, with subjects that say what they do. The

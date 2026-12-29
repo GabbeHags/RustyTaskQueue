@@ -1,7 +1,8 @@
 # The checks in CONTRIBUTING.md, on every system rtq is built for. Merging into
-# main requires the job `checks`, so it runs on every pull request. The tests are
-# left out when only documentation changed, and after a merge when what landed on
-# main was already tested.
+# main requires the job `checks`, so it runs on every pull request. Building and
+# testing are left out when only documentation changed, and after a merge when
+# what landed on main was already tested. When only code for one system changed,
+# both are still built, and only that system runs the tests.
 # Also the text of the badge in the README.
 name: checks
 on:
@@ -22,7 +23,9 @@ jobs:
   # Says when the tests can be left out: only documentation changed, or a push to
   # main holds files that its pull request already tested. A rebase merge of a
   # branch that already contained main does that. Anything less certain than
-  # either is tested.
+  # either is tested. It also says when the tests of one system are enough: a
+  # file in `unix.rs`, `unix/`, `windows.rs` or `windows/` is compiled for that
+  # system alone.
   tested:
     name: needs testing?
     runs-on: ubuntu-latest
@@ -32,6 +35,8 @@ jobs:
       pull-requests: read
     outputs:
       skip: ${{ steps.code.outputs.skip || steps.find.outputs.skip }}
+      # The one system whose tests are needed, or nothing when both are.
+      only: ${{ steps.code.outputs.only }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -49,17 +54,25 @@ jobs:
           fi
 
           # --no-renames also names the old path, so that code renamed to a
-          # document still counts.
+          # document, or moved between systems, still counts.
           files=$(git diff --name-only --no-renames "$base" HEAD)
+          linux=
+          windows=
           while IFS= read -r file; do
             case $file in
               '' | *.md | LICENSE | .gitignore | .github/CODEOWNERS) ;;
-              *) echo "$file is not documentation."; exit 0 ;;
+              crates/*/unix.rs | crates/*/unix/*) linux=true ;;
+              crates/*/windows.rs | crates/*/windows/*) windows=true ;;
+              *) echo "$file is for both systems."; exit 0 ;;
             esac
           done <<< "$files"
 
-          echo "Only documentation changed."
-          echo "skip=true" >> "$GITHUB_OUTPUT"
+          case "$linux $windows" in
+            "true true") echo "Code for each system changed." ;;
+            "true ") echo "Only Unix code changed."; echo "only=Linux" >> "$GITHUB_OUTPUT" ;;
+            " true") echo "Only Windows code changed."; echo "only=Windows" >> "$GITHUB_OUTPUT" ;;
+            *) echo "Only documentation changed."; echo "skip=true" >> "$GITHUB_OUTPUT" ;;
+          esac
 
       - id: find
         if: github.event_name == 'push' && steps.code.outputs.skip != 'true'
@@ -148,9 +161,11 @@ jobs:
           tool: nextest@0.9.154
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --profile ci --all-targets -- -D warnings
-      - run: cargo nextest run --locked --cargo-profile ci --no-fail-fast
+      - if: needs.tested.outputs.only == '' || needs.tested.outputs.only == runner.os
+        run: cargo nextest run --locked --cargo-profile ci --no-fail-fast
       # nextest does not run the examples in the documentation.
-      - run: cargo test --locked --profile ci --doc
+      - if: needs.tested.outputs.only == '' || needs.tested.outputs.only == runner.os
+        run: cargo test --locked --profile ci --doc
       - run: cargo build --locked --profile ci-release
 
   test-windows:
