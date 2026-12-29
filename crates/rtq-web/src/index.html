@@ -74,6 +74,7 @@
   #task-processes ul { list-style: none; margin: 0; padding-left: 1.1rem; }
   #task-processes > ul { padding-left: 0; max-height: 65vh; overflow: auto; }
   #task-processes li { margin: .15rem 0; }
+  #task-processes li button { margin-right: .3rem; }
   /* Lines up a process without children with those that can be closed. */
   #task-processes li > div { padding-left: 1.1em; }
   #task-processes code { display: block; font-size: .8rem; padding-left: 1.1rem; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -1270,36 +1271,63 @@ function fillUsage(view, usage, state) {
   drawUsage(view);
 }
 
-// The tree of processes. A branch keeps being open or closed, as `update`
-// leaves the attributes of the nodes it keeps alone. So `open` below is only how
-// a branch starts: open if its process is alone on its level, as a click would
-// else be needed for each step down to where there is a choice.
+// The tree of processes. A task can start so many that the page holds only the
+// parts it shows: what the open branches started, some at a time. A branch keeps
+// being open or closed, as `update` leaves the attributes of the nodes it keeps
+// alone. So `open` below is only how a branch starts: open if its process is
+// alone on its level, as a click would else be needed for each step down to
+// where there is a choice.
 function fillProcesses(view, tree) {
   const box = $('task-processes');
   box.hidden = tree === null;
   if (tree === null) return;
-  const all = tree.processes;
-  box.querySelector('summary').textContent = 'Processes (' + all.length + (tree.limit_reached ? '+' : '') + ')';
-  box.querySelector('p').textContent = (all.length ? '' : 'None was seen. ') +
+  box.querySelector('summary').textContent = 'Processes (' + tree.total + (tree.limit_reached ? '+' : '') + ')';
+  box.querySelector('p').textContent = (tree.total ? '' : 'None was seen. ') +
     'A process that lives very briefly can be missing.' +
     (tree.unread ? ' ' + tree.unread + ' ended before anything could be read about them.' : '') +
-    (tree.limit_reached ? ' Only the first ' + all.length + ' are kept.' : '');
-  const children = all.map(() => []);
-  const roots = [];
-  all.forEach((p, i) => (p.parent === null ? roots : children[p.parent]).push(i));
+    (tree.limit_reached ? ' Some were left out, as there were too many: ' + tree.total + ' are kept.' : '') +
+    (tree.cut ? ' Some long command lines were cut short to save space.' : '');
+  const levels = new Map(tree.levels.map(l => [l.under ?? 'r', l]));
   const ran = ms => span(Math.max(0, Math.floor(ms / 1000)));
-  const level = list => list.map(i => item(i, list.length === 1));
-  const item = (i, alone) => {
-    const p = all[i];
+  const pager = (under, level) => {
+    const li = el('li');
+    const { from, count } = level;
+    li.dataset.key = 'pager ' + from + ' ' + count;
+    const last = from + level.processes.length;
+    li.append(el('span', 'meta', (from + 1) + '–' + last + ' of ' + count + ' '));
+    const step = tree.per_level;
+    for (const [name, to, there] of [
+      ['First', 0, from > 0], ['Earlier', from - step, from > 0],
+      ['Later', from + step, last < count], ['Last', 999999999, last < count],
+    ]) {
+      const button = el('button', '', name);
+      button.type = 'button';
+      button.dataset.key = name;
+      button.dataset.under = under;
+      button.dataset.from = Math.max(0, to);
+      button.disabled = !there;
+      li.append(button);
+    }
+    return li;
+  };
+  const items = under => {
+    const level = levels.get(under);
+    if (!level) return [];
+    const list = level.processes.map(p => item(p, level.count === 1));
+    if (level.count > level.processes.length) list.unshift(pager(under, level));
+    return list;
+  };
+  const item = (p, alone) => {
     const head = el('span', '', p.name || 'unknown');
     const time = p.ended_ms !== null ? 'ran ' + ran(p.ended_ms - p.started_ms)
       : p.left_running ? null : 'running for ' + ran(Date.now() - p.started_ms);
-    head.append(el('span', 'meta', '  ' + p.pid + (time ? ', ' + time : '')));
+    head.append(el('span', 'meta', '  ' + p.pid + (time ? ', ' + time : '') +
+      (p.children > 1 ? ', started ' + p.children : '')));
     if (p.left_running) head.append(el('span', 'badge', ', still running when the task finished'));
     const command = el('code', '', p.command || 'command line not read');
     const li = el('li');
-    li.dataset.key = i;
-    if (!children[i].length) {
+    li.dataset.key = p.at;
+    if (!p.children) {
       const leaf = el('div');
       leaf.append(head, command);
       li.append(leaf);
@@ -1307,16 +1335,47 @@ function fillProcesses(view, tree) {
     }
     const branch = el('details');
     branch.open = alone;
+    branch.dataset.at = p.at;
     const summary = el('summary');
     summary.append(head);
     const list = el('ul');
-    list.append(...level(children[i]));
+    list.append(...items(p.at));
     branch.append(summary, command, list);
     li.append(branch);
     return li;
   };
-  update(view, box.querySelector('ul'), level(roots));
+  update(view, box.querySelector('ul'), items('r'));
 }
+
+async function refreshProcesses(view) {
+  // An answer to an older question must not replace that to a newer one.
+  const ask = ++view.processAsk;
+  const show = [...view.levels].map(([under, from]) => under + '.' + from).join(',');
+  const answer = await fetch('/api/processes/' + view.id + '?show=' + show, { cache: 'no-store' });
+  if (!answer.ok) return;
+  const tree = await answer.json();
+  if (view === openTask && ask === view.processAsk) fillProcesses(view, tree);
+}
+
+// A finished task is no longer asked about, so opening a branch or turning to
+// another part asks at once. `toggle` does not bubble, so it is caught on the
+// way down.
+$('task-processes').querySelector('ul').addEventListener('toggle', event => {
+  const branch = event.target;
+  if (openTask === null || branch.dataset.at === undefined) return;
+  const at = Number(branch.dataset.at);
+  if (!branch.open) return openTask.levels.delete(at);
+  if (openTask.levels.has(at)) return;
+  openTask.levels.set(at, 0);
+  if (!branch.querySelector(':scope > ul > li')) refreshProcesses(openTask).catch(() => {});
+}, true);
+$('task-processes').querySelector('ul').addEventListener('click', event => {
+  const button = event.target.closest('button[data-under]');
+  if (openTask === null || button === null) return;
+  const under = button.dataset.under;
+  openTask.levels.set(under === 'r' ? under : Number(under), Number(button.dataset.from));
+  refreshProcesses(openTask).catch(() => {});
+});
 
 // A fact's value is text, or an element such as the list of options.
 function factValue(value) {
@@ -1609,11 +1668,9 @@ async function refreshTask() {
     let graph;
     const graphAnswer = await fetch('/api/graph/' + view.id, { cache: 'no-store' });
     if (graphAnswer.ok) graph = await graphAnswer.json();
-    let processes;
     let usage;
     if (t.started_ms !== null) {
-      const answer = await fetch('/api/processes/' + view.id, { cache: 'no-store' });
-      if (answer.ok) processes = await answer.json();
+      await refreshProcesses(view);
       const used = await fetch('/api/usage/' + view.id, { cache: 'no-store' });
       if (used.ok) usage = await used.json();
     }
@@ -1629,7 +1686,6 @@ async function refreshTask() {
       fillRefusal(refusal);
       view.refusalRead = true;
     }
-    if (processes !== undefined) fillProcesses(view, processes);
     if (usage !== undefined) fillUsage(view, usage, t.state);
     if (script !== undefined) {
       view.scripts = script;
@@ -1672,7 +1728,7 @@ $('task-log').addEventListener('scroll', () => { if (openTask) openTask.follow =
 
 function show(id) {
   if (openTask?.id === id) return;
-  openTask = id === null ? null : { id, read: 0, chars: 0, cut: '', done: false, busy: false, stale: false, follow: false, scripts: null, selected: null, decoder: new TextDecoder() };
+  openTask = id === null ? null : { id, read: 0, chars: 0, cut: '', done: false, busy: false, stale: false, follow: false, scripts: null, selected: null, levels: new Map([['r', 0]]), processAsk: 0, decoder: new TextDecoder() };
   for (const part of ['task-head', 'task-resubmit', 'task-facts', 'task-log', 'task-log-note']) $(part).replaceChildren();
   $('task-resubmit').hidden = true;
   $('task-log').hidden = $('task-log-link').hidden = true;

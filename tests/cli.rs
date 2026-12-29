@@ -943,17 +943,18 @@ fn the_processes_of_a_task_are_kept_as_a_tree() {
     let id = rtq.ok(&["submit", "--shell", &inner]);
     let url = rtq.ok(&["web", "--print"]);
     let address = url.trim_start_matches("http://").trim_end_matches('/');
-    let tree = || -> serde_json::Value {
+    let get = |query: &str| -> serde_json::Value {
         let mut stream = TcpStream::connect(address).unwrap();
         write!(
             stream,
-            "GET /api/processes/{id} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+            "GET /api/processes/{id}{query} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
         )
         .unwrap();
         let mut answer = String::new();
         stream.read_to_string(&mut answer).unwrap();
         serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
+    let tree = || get("");
     let sleeper = if cfg!(windows) { "ping" } else { "sleep" };
     // The place of the sleeping program and of the two shells above it.
     let chain = |tree: &serde_json::Value| -> Option<Vec<serde_json::Value>> {
@@ -988,6 +989,10 @@ fn the_processes_of_a_task_are_kept_as_a_tree() {
         assert_eq!(process["left_running"], false, "{kept}");
     }
     assert!(chain.last().unwrap()["parent"].is_null(), "{kept}");
+    // The page asks for the parts it shows.
+    let shown = get("?show=r.0");
+    assert_eq!(shown["total"], kept["processes"].as_array().unwrap().len());
+    assert_eq!(shown["levels"][0]["processes"][0]["at"], 0, "{shown}");
     assert!(
         rtq.home
             .join("tasks")

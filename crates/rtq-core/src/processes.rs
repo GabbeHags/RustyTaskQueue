@@ -6,13 +6,25 @@ use std::collections::{HashMap, HashSet};
 use rtq_sys::Process;
 use serde::{Deserialize, Serialize};
 
+use crate::graph::is_shell;
 use crate::model::{HIDDEN, Spec, is_secret_name};
 
-/// A build can start far more, and the tree is kept on disk and sent to the
-/// page.
-const MAX_PROCESSES: usize = 2000;
+/// A build starts thousands. Past this the record would take too long to read.
+const MAX_PROCESSES: usize = 100_000;
+/// Shells are still kept past the limit, up to this many in all: they run the
+/// scripts, which the graph is made of.
+const MAX_WITH_SHELLS: usize = 110_000;
 /// In characters. Compilers are given very long command lines.
 const MAX_COMMAND: usize = 2000;
+/// The record is kept on disk and in memory. Once its command lines take this
+/// many bytes, the long ones are cut shorter.
+const MAX_TEXT: usize = 32 << 20;
+/// In characters. Still enough to say which script or program it is.
+const SHORT_COMMAND: usize = 300;
+/// The page shows this many processes of one parent at a time.
+const PER_LEVEL: usize = 200;
+/// How far the page is sent down a row of processes with one child each.
+const FOLLOWED: usize = 32;
 /// A shorter value would match by chance all over a command line.
 const MIN_SECRET: usize = 4;
 
@@ -43,6 +55,120 @@ pub struct Tree {
     /// read about them.
     #[serde(default)]
     pub unread: u32,
+    /// Some command lines were cut shorter than usual, to save space.
+    #[serde(default)]
+    pub cut: bool,
+}
+
+/// Some of the processes that one process started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ask {
+    /// The place in the list of that process; `None` for those with no parent.
+    pub under: Option<usize>,
+    /// How many of them come before the ones wanted.
+    pub from: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Shown {
+    /// The place in the list.
+    pub at: usize,
+    /// How many processes it started.
+    pub children: usize,
+    #[serde(flatten)]
+    pub entry: Entry,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Level {
+    pub under: Option<usize>,
+    /// How many there are in all.
+    pub count: usize,
+    pub from: usize,
+    pub processes: Vec<Shown>,
+}
+
+/// The parts of a tree that the page shows: all of it can be too much for it.
+#[derive(Debug, Serialize)]
+pub struct View {
+    pub total: usize,
+    pub per_level: usize,
+    pub limit_reached: bool,
+    pub cut: bool,
+    pub unread: u32,
+    pub levels: Vec<Level>,
+}
+
+impl Tree {
+    /// Those with no parent, those asked for, and, down from a process that is
+    /// alone on its level, what it started: the page shows that without a click.
+    pub fn view(&self, asked: &[Ask]) -> View {
+        // Place 0 is for those with no parent.
+        let mut children = vec![Vec::new(); self.processes.len() + 1];
+        for (at, entry) in self.processes.iter().enumerate() {
+            let under = entry.parent.map_or(0, |parent| parent + 1);
+            if let Some(list) = children.get_mut(under) {
+                list.push(at);
+            }
+        }
+        let mut wanted: Vec<Ask> = vec![Ask {
+            under: None,
+            from: 0,
+        }];
+        for ask in asked {
+            match wanted.iter_mut().find(|w| w.under == ask.under) {
+                Some(found) => found.from = ask.from,
+                None => wanted.push(*ask),
+            }
+        }
+        let mut levels = Vec::new();
+        let mut followed = 0;
+        let mut next = 0;
+        while let Some(&Ask { under, from }) = wanted.get(next) {
+            next += 1;
+            let Some(list) = children.get(under.map_or(0, |at| at.saturating_add(1))) else {
+                continue;
+            };
+            // Past the end is the last part, which a running task keeps adding to.
+            let from = from.min(list.len().saturating_sub(1) / PER_LEVEL * PER_LEVEL);
+            let processes: Vec<Shown> = list
+                .iter()
+                .skip(from)
+                .take(PER_LEVEL)
+                .map(|&at| Shown {
+                    at,
+                    children: children[at + 1].len(),
+                    entry: self.processes[at].clone(),
+                })
+                .collect();
+            if let [only] = &processes[..]
+                && list.len() == 1
+                && only.children > 0
+                && followed < FOLLOWED
+                && !wanted.iter().any(|w| w.under == Some(only.at))
+            {
+                followed += 1;
+                wanted.push(Ask {
+                    under: Some(only.at),
+                    from: 0,
+                });
+            }
+            levels.push(Level {
+                under,
+                count: list.len(),
+                from,
+                processes,
+            });
+        }
+        View {
+            total: self.processes.len(),
+            per_level: PER_LEVEL,
+            limit_reached: self.limit_reached,
+            cut: self.cut,
+            unread: self.unread,
+            levels,
+        }
+    }
 }
 
 /// Builds the tree of one running task.
@@ -55,6 +181,12 @@ pub(crate) struct Tracker {
     /// The latest process with each id, to find parents by.
     by_pid: HashMap<u32, usize>,
     secrets: Vec<String>,
+    /// The bytes of the command lines kept so far.
+    text: usize,
+    /// The limits, apart so that tests need not reach the real ones.
+    most: usize,
+    most_with_shells: usize,
+    most_text: usize,
 }
 
 impl Tracker {
@@ -75,6 +207,10 @@ impl Tracker {
             live: HashMap::new(),
             by_pid: HashMap::new(),
             secrets,
+            text: 0,
+            most: MAX_PROCESSES,
+            most_with_shells: MAX_WITH_SHELLS,
+            most_text: MAX_TEXT,
         }
     }
 
@@ -121,16 +257,23 @@ impl Tracker {
             };
             if self.live.contains_key(&key) && (entry.name != name || entry.command.is_empty()) {
                 let command = self.hide(command_of(process.pid));
-                let entry = &mut self.tree.processes[place];
-                entry.name = name;
+                self.tree.processes[place].name = name;
                 if !command.is_empty() {
-                    entry.command = command;
+                    self.text -= self.tree.processes[place].command.len();
+                    self.tree.processes[place].command = self.fit(command);
                 }
             }
             return;
         }
-        if self.tree.processes.len() >= MAX_PROCESSES {
+        let listed = self.tree.processes.len();
+        let shell = listed < self.most_with_shells
+            && is_shell(&process.name)
+            && self.by_pid.contains_key(&process.parent);
+        if listed >= self.most && !shell {
             self.tree.limit_reached = true;
+            // Or an older process with this id would be taken for the parent
+            // of what this one starts.
+            self.by_pid.remove(&process.pid);
             return;
         }
         // The id of a parent that has ended may belong to a newer process.
@@ -143,7 +286,10 @@ impl Tracker {
         // Once it has ended, its id may lead to another process.
         let command = match process.ended_ms {
             Some(_) => String::new(),
-            None => self.hide(command_of(process.pid)),
+            None => {
+                let command = self.hide(command_of(process.pid));
+                self.fit(command)
+            }
         };
         self.tree.processes.push(Entry {
             pid: process.pid,
@@ -188,6 +334,20 @@ impl Tracker {
                 entry.left_running = true;
             }
         }
+    }
+
+    /// Cuts a command line shorter if the record has little room left, and
+    /// counts it.
+    fn fit(&mut self, mut command: String) -> String {
+        if self.text + command.len() > self.most_text
+            && let Some((end, _)) = command.char_indices().nth(SHORT_COMMAND)
+        {
+            command.truncate(end);
+            command.push('…');
+            self.tree.cut = true;
+        }
+        self.text += command.len();
+        command
     }
 
     /// A command line as it may be kept: without the values that are secret,
@@ -376,14 +536,250 @@ mod tests {
         assert_eq!(cut, format!("{padding}***…"));
     }
 
+    /// A tracker that keeps at most `most` processes, or `with_shells`.
+    fn small(most: usize, with_shells: usize) -> Tracker {
+        Tracker {
+            most,
+            most_with_shells: with_shells,
+            ..Tracker::new(&Spec::default())
+        }
+    }
+
     #[test]
-    fn processes_over_the_limit_are_left_out_and_said_to_be() {
+    fn a_task_may_start_far_more_than_a_few_thousand_processes() {
         let mut tracker = Tracker::new(&Spec::default());
         let many = (0..MAX_PROCESSES as u32 + 1)
             .map(|n| process(n + 1, 0, u64::from(n), "a"))
             .collect();
-        look(&mut tracker, 1, many);
-        assert_eq!(tracker.tree.processes.len(), MAX_PROCESSES);
+        tracker.update(1, many, |_| None);
+        assert_eq!(tracker.tree.processes.len(), 100_000);
         assert!(tracker.tree.limit_reached);
+    }
+
+    #[test]
+    fn past_the_limit_only_shells_below_a_listed_process_are_kept() {
+        let mut tracker = small(2, 3);
+        look(
+            &mut tracker,
+            1,
+            vec![process(1, 0, 1, "cmd.exe"), process(2, 1, 2, "a")],
+        );
+        assert!(!tracker.tree.limit_reached);
+        look(
+            &mut tracker,
+            2,
+            vec![
+                process(3, 1, 3, "b"),
+                // Its parent was left out.
+                process(4, 3, 4, "cmd.exe"),
+                process(5, 1, 5, "sh"),
+                // No room left, even for a shell.
+                process(6, 1, 6, "sh"),
+            ],
+        );
+        assert_eq!(parents(&tracker), [(1, None), (2, Some(1)), (5, Some(1))]);
+        assert!(tracker.tree.limit_reached);
+    }
+
+    #[test]
+    fn a_process_left_out_hides_the_older_one_with_its_id() {
+        let mut tracker = small(2, 3);
+        look(
+            &mut tracker,
+            1,
+            vec![process(1, 0, 1, "a"), process(2, 1, 2, "b")],
+        );
+        look(
+            &mut tracker,
+            2,
+            vec![process(1, 0, 3, "a"), process(9, 1, 4, "sh")],
+        );
+        assert_eq!(tracker.tree.processes.len(), 2);
+    }
+
+    #[test]
+    fn long_commands_are_cut_shorter_once_the_record_is_large() {
+        let mut tracker = Tracker {
+            most_text: 700,
+            ..Tracker::new(&Spec::default())
+        };
+        let long = |_| Some("x".repeat(500));
+        tracker.add(process(1, 0, 1, "a"), long);
+        assert!(!tracker.tree.cut);
+        tracker.add(process(2, 0, 2, "b"), long);
+        tracker.add(process(3, 0, 3, "c"), |_| Some("short".into()));
+        let lengths: Vec<_> = tracker
+            .tree
+            .processes
+            .iter()
+            .map(|e| e.command.chars().count())
+            .collect();
+        assert_eq!(lengths, [500, SHORT_COMMAND + 1, 5]);
+        assert!(tracker.tree.cut);
+    }
+
+    #[test]
+    fn a_command_read_again_gives_back_the_room_of_the_old_one() {
+        let mut tracker = Tracker {
+            most_text: 700,
+            ..Tracker::new(&Spec::default())
+        };
+        tracker.update(1, vec![process(1, 0, 1, "a")], |_| Some("x".repeat(500)));
+        tracker.update(2, vec![process(1, 0, 1, "b")], |_| Some("y".repeat(600)));
+        assert!(!tracker.tree.cut);
+        assert_eq!(tracker.text, 600);
+    }
+
+    fn view_of(parents: &[Option<usize>], asked: &[(Option<usize>, usize)]) -> View {
+        let tree = Tree {
+            processes: parents
+                .iter()
+                .map(|&parent| Entry {
+                    pid: 1,
+                    parent,
+                    name: "a".into(),
+                    command: String::new(),
+                    started_ms: 0,
+                    ended_ms: None,
+                    left_running: false,
+                })
+                .collect(),
+            ..Tree::default()
+        };
+        let asked: Vec<Ask> = asked
+            .iter()
+            .map(|&(under, from)| Ask { under, from })
+            .collect();
+        tree.view(&asked)
+    }
+
+    /// Each level as its parent, count, start and the places shown.
+    fn levels(view: &View) -> Vec<(Option<usize>, usize, usize, Vec<usize>)> {
+        view.levels
+            .iter()
+            .map(|l| {
+                let shown = l.processes.iter().map(|p| p.at).collect();
+                (l.under, l.count, l.from, shown)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_view_follows_lone_processes_and_holds_what_is_asked_for() {
+        // 0 started 1, which started 2 and 3; 3 started 4.
+        let parents = [None, Some(0), Some(1), Some(1), Some(3)];
+        let followed = [
+            (None, 1, 0, vec![0]),
+            (Some(0), 1, 0, vec![1]),
+            (Some(1), 2, 0, vec![2, 3]),
+        ];
+        assert_eq!(levels(&view_of(&parents, &[])), followed);
+        let view = view_of(&parents, &[(Some(3), 0), (Some(99), 0)]);
+        assert_eq!(levels(&view)[1], (Some(3), 1, 0, vec![4]));
+        assert_eq!(view.levels.len(), 4);
+        assert_eq!(view.total, 5);
+        let below = &view.levels.iter().find(|l| l.under == Some(1)).unwrap();
+        let children: Vec<_> = below.processes.iter().map(|p| p.children).collect();
+        assert_eq!(children, [0, 1]);
+    }
+
+    #[test]
+    fn a_long_level_is_shown_in_parts() {
+        let parents = vec![None; PER_LEVEL * 2 + 1];
+        let part = |from| {
+            let view = view_of(&parents, &[(None, from)]);
+            let level = &view.levels[0];
+            (level.from, level.processes.len(), level.processes[0].at)
+        };
+        assert_eq!(part(0), (0, PER_LEVEL, 0));
+        assert_eq!(part(PER_LEVEL), (PER_LEVEL, PER_LEVEL, PER_LEVEL));
+        assert_eq!(part(usize::MAX), (PER_LEVEL * 2, 1, PER_LEVEL * 2));
+    }
+
+    #[test]
+    fn a_long_row_of_lone_processes_is_followed_only_so_far() {
+        let parents: Vec<_> = (0usize..100).map(|at| at.checked_sub(1)).collect();
+        assert_eq!(view_of(&parents, &[]).levels.len(), FOLLOWED + 1);
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    const NAMES: &[&str] = &["cmd.exe", "rustc.exe", "sh"];
+
+    proptest! {
+        /// Whatever starts and ends, under whatever limits: the record stays
+        /// within them, each process is listed after its parent, and the page
+        /// reaches every one of them exactly once, part by part.
+        #[test]
+        fn every_recorded_process_is_reached_through_the_parts(
+            // For each process: which of the earlier ids started it, its name,
+            // and whether all before it have ended.
+            started in proptest::collection::vec(
+                (0usize..5, 0..NAMES.len(), proptest::bool::weighted(0.1)), 1..700),
+            most in 1usize..600,
+            shells in 0usize..50,
+        ) {
+            let mut tracker = Tracker {
+                most,
+                most_with_shells: most + shells,
+                most_text: 1000,
+                ..Tracker::new(&Spec::default())
+            };
+            let mut live = Vec::new();
+            for (at, &(back, name, ended)) in started.iter().enumerate() {
+                if ended {
+                    live.clear();
+                }
+                let pid = at as u32 + 1;
+                live.push((pid, pid.saturating_sub(back as u32), at as u64, name));
+                let found = live
+                    .iter()
+                    .map(|&(pid, parent, at, name)| Process {
+                        pid,
+                        parent,
+                        stamp: at,
+                        started_ms: at,
+                        ended_ms: None,
+                        name: NAMES[name].into(),
+                    })
+                    .collect();
+                tracker.update(at as u64, found, |_| Some("x".repeat(400)));
+            }
+            let tree = &tracker.tree;
+            let count = tree.processes.len();
+            prop_assert!(count <= most + shells);
+            prop_assert_eq!(tree.limit_reached, count < started.len());
+            for (at, entry) in tree.processes.iter().enumerate() {
+                prop_assert!(entry.parent.is_none_or(|parent| parent < at));
+            }
+
+            let mut reached = vec![0; count];
+            let mut waiting = vec![None];
+            while let Some(under) = waiting.pop() {
+                let mut from = 0;
+                loop {
+                    let view = tree.view(&[Ask { under, from }]);
+                    let level = view.levels.iter().find(|l| l.under == under).unwrap();
+                    prop_assert!(level.processes.len() <= PER_LEVEL);
+                    for shown in &level.processes {
+                        reached[shown.at] += 1;
+                        prop_assert_eq!(shown.entry.parent, under);
+                        if shown.children > 0 {
+                            waiting.push(Some(shown.at));
+                        }
+                    }
+                    from += PER_LEVEL;
+                    if from >= level.count {
+                        break;
+                    }
+                }
+            }
+            prop_assert_eq!(reached, vec![1; count]);
+        }
     }
 }
