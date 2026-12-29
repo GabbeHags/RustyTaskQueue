@@ -853,6 +853,8 @@ seen to run shows that all before it are `done`, even one that could not be seen
 - A command that is built into the shell, such as `echo` or `cd`, is never seen.
   It has no time, and is `unknown` when `rtq` cannot tell whether it ran.
 - When the task fails, the commands after the one that failed are `skipped`.
+  One that failed very quickly can be missed, and is then shown as `skipped`
+  too.
 - Commands that run the same program are told apart by their arguments. Where
   those do not tell them apart, they are taken to run in order, and the boxes
   are guesses, with times marked `~`.

@@ -1241,6 +1241,8 @@ fn the_graph_of_a_task_shows_which_scripts_ran() {
 #[test]
 fn a_chain_of_commands_has_a_box_for_each() {
     let rtq = Rtq::new("chain");
+    // The one that fails lasts a while off Windows, where a process that is
+    // soon over can be missed.
     let (line, script, text) = if cfg!(windows) {
         (
             "ping -n 2 127.0.0.1 >nul && echo x && call .\\sub.cmd && cmd /d /c exit 3 \
@@ -1250,7 +1252,7 @@ fn a_chain_of_commands_has_a_box_for_each() {
         )
     } else {
         (
-            "sleep 1 && echo x && sh ./sub.sh && sh -c 'exit 3' && sleep 4",
+            "sleep 1 && echo x && sh ./sub.sh && sh -c 'sleep 1.5; exit 3' && sleep 4",
             "sub.sh",
             "sleep 2\n:\n",
         )
