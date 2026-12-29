@@ -53,5 +53,39 @@ tray-icon = "0.29.0"
 which = "8.0.7"
 windows-sys = "0.101.0"
 
+# What is installed: as fast to run as it gets, at the cost of a slower build.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+# No debug info or symbols, and none of the builder's own folders.
+debug = false
+strip = true
+trim-paths = "object"
+
+# Debug info only for the file and line of our own code, which is what a
+# backtrace needs. CI turns it off altogether.
+[profile.dev]
+debug = "line-tables-only"
+
+# The dependencies seldom change, so optimizing them costs one slow build and
+# makes the program and its tests faster after that. Our own crates are not
+# optimized.
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+# What CI builds is thrown away, so these are for build speed. No debug info: a
+# failed test names the file and line without it.
+[profile.ci]
+inherits = "dev"
+debug = false
+
+# Only shows that the release build still builds.
+[profile.ci-release]
+inherits = "release"
+opt-level = 1
+lto = "off"
+codegen-units = 16
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
