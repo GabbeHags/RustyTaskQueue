@@ -625,6 +625,12 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_page_links_to_the_repository() {
+        let link = format!("href=\"{}\"", env!("CARGO_PKG_REPOSITORY"));
+        assert!(PAGE.contains(&link), "no {link}");
+    }
+
     /// A state without a color would leave its card with no left edge.
     #[test]
     fn every_state_has_a_color() {
