@@ -53,7 +53,7 @@
   dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
   dl.options { margin: 0; }
   #task-variables ol { margin: .2rem 0; padding-left: 1.4rem; }
-  #task-script details, #task-estimator-script details { margin: .5rem 0 .5rem 1rem; }
+  #task-estimator-script details { margin: .5rem 0 .5rem 1rem; }
   #task-graph > div { overflow: auto; max-height: 65vh; }
   #task-graph svg { display: block; font-size: .8rem; }
   #task-graph .edge { fill: none; stroke: var(--muted); }
@@ -159,10 +159,6 @@
   <label><input type="checkbox" id="task-graph-programs" checked> Show programs</label>
   <div></div>
   <section></section>
-</details>
-<details id="task-script" hidden>
-  <summary></summary>
-  <div></div>
 </details>
 <details id="task-estimator-script" hidden>
   <summary></summary>
@@ -903,14 +899,7 @@ function fillEnvFile(file) {
 }
 
 // Kept apart from the facts, which are redrawn while the task runs: that would
-// close it again.
-function fillScript(view, script) {
-  const text = JSON.stringify(script);
-  if (view.script === text) return;
-  if (fillScriptBox($('task-script'), 'Script', script)) view.script = text;
-}
-
-// Says whether the box now shows the script.
+// close it again. Says whether the box now shows the script.
 function fillScriptBox(box, label, script, copied) {
   box.hidden = script === null;
   if (script === null) return true;
@@ -1037,9 +1026,10 @@ function fillGraph(view, graph) {
   const box = $('task-graph');
   const programs = graph?.programs ?? [];
   const chain = graph?.chain ?? false;
-  // A script that calls none and runs nothing has nothing to draw, but why a
-  // line of commands has no boxes is still said.
-  const drawn = graph !== null && graph.nodes.length + programs.length >= 2;
+  // One box is drawn too, as it is where the script is read. A line of commands
+  // with no script has none, but why it has no boxes is still said.
+  const boxes = (graph?.nodes.length ?? 0) + programs.length;
+  const drawn = boxes > 0;
   box.hidden = !drawn && !graph?.note;
   const hidden = localStorage.getItem(PROGRAMS_HIDDEN) === 'yes';
   const toggle = $('task-graph-programs');
@@ -1058,6 +1048,10 @@ function fillGraph(view, graph) {
   view.programs = programs;
   const { nodes, edges } = graph;
   view.nodes = nodes;
+  // A graph of one box is opened to read it, so it is selected from the start,
+  // once, so that it stays closed if closed.
+  if (boxes === 1 && !view.picked && nodes.length) view.selected = nodes[0].path;
+  view.picked ||= boxes > 0;
   const note = $('task-graph-note');
   note.textContent = graph.note ?? '';
   note.hidden = !graph.note;
@@ -1724,9 +1718,8 @@ async function refreshTask() {
     if (usage !== undefined) fillUsage(view, usage, t.state);
     if (script !== undefined) {
       view.scripts = script;
-      fillScript(view, script);
       // Looked at again until the task has ended, as more may be found then.
-      view.scriptKept = t.state !== 'queued' && t.state !== 'running' && !script?.as_now && view.script === JSON.stringify(script);
+      view.scriptKept = t.state !== 'queued' && t.state !== 'running' && !script?.as_now;
     }
     if (graph !== undefined) {
       fillGraph(view, graph);
@@ -1768,7 +1761,7 @@ function show(id) {
   for (const part of ['task-head', 'task-resubmit', 'task-facts', 'task-log', 'task-log-note']) $(part).replaceChildren();
   $('task-resubmit').hidden = true;
   $('task-log').hidden = $('task-log-link').hidden = true;
-  for (const part of ['task-variables', 'task-env-file', 'task-refusal', 'task-graph', 'task-script', 'task-estimator-script', 'task-processes']) {
+  for (const part of ['task-variables', 'task-env-file', 'task-refusal', 'task-graph', 'task-estimator-script', 'task-processes']) {
     $(part).hidden = true;
     $(part).open = false;
   }
@@ -1776,7 +1769,7 @@ function show(id) {
   $('task-usage').querySelector('.graphs').replaceChildren();
   // Or a list of changes or a script of the last task could stay open in this one.
   $('task-variables').querySelector('dl').replaceChildren();
-  for (const part of ['task-script', 'task-estimator-script']) $(part).querySelector('div').replaceChildren();
+  $('task-estimator-script').querySelector('div').replaceChildren();
   for (const part of ['div', 'section']) $('task-graph').querySelector(part).replaceChildren();
   $('task-processes').querySelector('ul').replaceChildren();
   if (id !== null) {
