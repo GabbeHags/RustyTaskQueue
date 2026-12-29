@@ -241,11 +241,65 @@ mod tests {
 
     #[test]
     fn nothing_is_picked_from_a_folder_the_text_does_not_tell() {
-        for change in ["cd %WHERE%", "start /d sub cmd /c echo"] {
+        for change in [
+            "cd %WHERE%",
+            "start /d sub cmd /c echo",
+            "powershell -wd sub -Command echo",
+            "powershell -WorkingDirectory sub -Command echo",
+        ] {
             let folder = Folder::new();
             let lines = format!("cd sub\n{change}\n{BUILD}");
             let job = found(&folder, &lines, &["sub/scripts/build.ps1"], &[BUILD]);
             assert!(job.calls.iter().all(|c| c.text.is_none()), "{change}");
+        }
+    }
+
+    #[test]
+    fn the_options_of_a_change_of_folder_are_no_folder() {
+        for change in ["cd /d sub", "Set-Location -Path sub"] {
+            let folder = Folder::new();
+            let lines = format!("{change}\n{BUILD}");
+            let job = found(&folder, &lines, &["sub/scripts/build.ps1"], &[BUILD]);
+            assert!(job.calls[0].text.is_some(), "{change}");
+        }
+    }
+
+    #[test]
+    fn each_folder_is_listed_once_and_not_without_end() {
+        let folders_of = |lines: &str| {
+            let folder = Folder::new();
+            let job = folder.write("job.cmd", lines);
+            let ctx = script::context(&Spec {
+                cwd: folder.path().display().to_string(),
+                ..Spec::default()
+            });
+            folders(&Script::read(&job), &ctx).0.len()
+        };
+        assert_eq!(folders_of("cd .\ncd ."), 1);
+        let many: String = (0..100).map(|i| format!("cd d{i}\n")).collect();
+        assert_eq!(folders_of(&many), FOLDERS);
+    }
+
+    #[test]
+    fn what_a_found_script_calls_is_told_only_from_a_known_folder() {
+        const VARIABLE: &str = "cmd /c %NAME%.cmd";
+        for (lines, told) in [
+            (VARIABLE.to_string(), true),
+            (format!("cd .\n{VARIABLE}"), true),
+            (format!("cd sub\n{VARIABLE}"), false),
+        ] {
+            let folder = Folder::new();
+            folder.write("inner.cmd", "echo inner");
+            folder.write("tool.cmd", "call inner.cmd");
+            let job = folder.write("job.cmd", &lines);
+            let ctx = script::context(&Spec {
+                cwd: folder.path().display().to_string(),
+                ..Spec::default()
+            });
+            let script = calls::tree(&job, ctx.clone(), false);
+            let found = find(&script, &ran(&["cmd /c tool.cmd"]), &ctx);
+            let inner = &found["%NAME%.cmd"].calls[0];
+            assert_eq!(inner.text.is_some(), told, "{lines}");
         }
     }
 
