@@ -175,6 +175,28 @@ fn a_look_tells_the_memory_of_running_processes() {
     assert_eq!(meter.read(&[]).memory, None);
 }
 
+#[test]
+fn the_pages_of_a_small_process_are_counted() {
+    let status = |all: u64| format!("Name:\tsh\nVmRSS:\t{all} kB\nRssAnon:\t0 kB\n");
+    let rollup = || Some("Rss: 900 kB\nAnonymous: 100 kB\n".to_string());
+    let limit = COUNT_BELOW >> 10;
+    assert_eq!(own_memory(&status(limit - 1), rollup), Some(100 << 10));
+    assert_eq!(own_memory(&status(limit), rollup), Some(0));
+    assert_eq!(own_memory(&status(1), || None), Some(0));
+    // A process that has ended but is not yet collected has no memory.
+    assert_eq!(own_memory("Name:\tsh\n", rollup), None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_small_process_is_not_said_to_use_no_memory() {
+    let mut child = process::Command::new("sleep").arg("60").spawn().unwrap();
+    let memory = anonymous(child.id());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(memory.unwrap() > 0, "{memory:?}");
+}
+
 mod properties {
     use super::*;
 
@@ -221,6 +243,24 @@ mod properties {
     }
 
     proptest! {
+        #[test]
+        fn only_a_small_process_has_its_pages_counted(
+            all in prop_oneof![0..COUNT_BELOW >> 10, COUNT_BELOW >> 10..1 << 30],
+            quick in 0..1u64 << 30,
+            counted in prop::option::of(0..1u64 << 30),
+        ) {
+            let status = format!("VmRSS:\t{all} kB\nRssAnon:\t{quick} kB\n");
+            let mut walked = false;
+            let memory = own_memory(&status, || {
+                walked = true;
+                counted.map(|n| format!("Anonymous: {n} kB\n"))
+            });
+            let small = all < COUNT_BELOW >> 10;
+            prop_assert_eq!(walked, small);
+            let expected = counted.filter(|_| small).unwrap_or(quick);
+            prop_assert_eq!(memory, Some(expected << 10));
+        }
+
         #[test]
         fn a_written_gpu_file_reads_back(mut client in any_client()) {
             prop_assert_eq!(super::super::client(&written(&client)).map(|mut read| {
