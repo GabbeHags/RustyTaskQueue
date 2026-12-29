@@ -737,6 +737,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_name_that_cannot_be_told_is_left_to_the_processes() {
+        let mut script = Script::read(Path::new("no-such-file.cmd"));
+        assert!(!script.unresolved());
+        for note in [MOVED, VARIABLE] {
+            script.note = Some(note.into());
+            assert!(script.unresolved());
+        }
+        script.text = Some(String::new());
+        assert!(!script.unresolved());
+    }
+
+    #[test]
     fn a_backtick_of_powershell_escapes_a_quote() {
         let words = |line| split(line, Dialect::PowerShell).concat();
         assert_eq!(words(r#"a "`"$x`"" b"#), ["a", "\"$x\"", "b"]);
