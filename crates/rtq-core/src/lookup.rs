@@ -126,4 +126,24 @@ mod tests {
         assert!(text(None, &root.join("missing").display().to_string()).is_err());
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn a_folder_without_parent_steps_is_searched_as_it_was_given() {
+        let root = std::env::temp_dir().join(format!("rtq-lookup-gone-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(NAME), "above").unwrap();
+
+        // It is not resolved, so it need not exist.
+        let found = find(None, &root.join("gone"), NAME, "").unwrap().unwrap();
+        assert_eq!(found.path, root.join(NAME));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_looked_for_is_an_error() {
+        // No system can look for a name with a zero byte in it.
+        let error = find(None, &std::env::temp_dir(), "rtq\0lookup", "").unwrap_err();
+        assert!(error.to_string().starts_with("cannot read "), "{error}");
+    }
 }
