@@ -92,6 +92,21 @@ mod tests {
     }
 
     #[test]
+    fn the_text_is_kept_up_to_256_kib() {
+        // Written out, so that a change to the limit is noticed.
+        let largest = 256 * 1024;
+        let kept = |length| {
+            let file = Found {
+                path: "refused".into(),
+                text: "a".repeat(length),
+            };
+            Refusal::new(&file, false, None).text.map(|text| text.len())
+        };
+        assert_eq!(kept(largest), Some(largest));
+        assert_eq!(kept(largest + 1), None);
+    }
+
+    #[test]
     fn a_bad_pattern_is_an_error() {
         let error = check("cargo\n(", "cargo build").unwrap_err();
         assert!(format!("{error:#}").contains("line 2"), "{error:#}");
@@ -129,6 +144,26 @@ mod properties {
             text: text.into(),
         };
         matching(&file, command)
+    }
+
+    proptest! {
+        // The texts are large, so a few cases are enough.
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn a_file_is_kept_whole_and_without_its_mark_or_not_at_all(
+            // It also has to compile with a mutant that makes the limit tiny.
+            length in LIMIT.saturating_sub(4)..LIMIT + 4,
+            mark in prop_oneof![Just(""), Just("\u{feff}")],
+        ) {
+            let text = "a".repeat(length);
+            let file = Found {
+                path: "refused".into(),
+                text: format!("{mark}{text}"),
+            };
+            let kept = Refusal::new(&file, false, None).text;
+            prop_assert_eq!(kept, (length <= LIMIT).then_some(text));
+        }
     }
 
     proptest! {
