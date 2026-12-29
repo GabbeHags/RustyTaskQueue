@@ -273,6 +273,9 @@ mod tests {
     fn a_typo_in_a_short_word_is_made_up_for_by_the_rest() {
         let tasks = [task(1, "run it", "make")];
         assert_eq!(find("run ot", &tasks), [1]);
+        // Also in a line of five letters, and of more than two words.
+        assert_eq!(find("un ot", &tasks), [1]);
+        assert_eq!(find("run ot make", &[task(2, "", "run it make")]), [2]);
         // Not two of them, not in a single word and not in a very short line.
         assert_eq!(find("ran ot", &tasks), [0u64; 0]);
         assert_eq!(find("ot", &tasks), [0u64; 0]);
