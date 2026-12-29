@@ -216,14 +216,13 @@ pub fn run_message_loop(_every_millis: u32, _after: impl FnMut()) {}
 /// Nothing to do here: the handles given by `spawn_detached` are real ones.
 pub fn close_std_handles() {}
 
-pub fn spawn_detached(mut command: Command) -> io::Result<()> {
+pub fn spawn_detached(mut command: Command) -> io::Result<Child> {
     command
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()?;
-    Ok(())
+        .spawn()
 }
 
 // These read `/proc`, which other Unix systems do not have. `test` stands alone

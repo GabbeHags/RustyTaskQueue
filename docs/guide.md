@@ -1062,8 +1062,9 @@ rtq update --dev
    nothing.
 2. It waits for the running task to finish. No other task starts, and `rtq` then
    stops.
-3. It puts the new program in place of the one you ran, and starts it. The
-   waiting tasks run.
+3. It tries the new program on a copy of the queue, which shows that it starts.
+4. It puts the new program in place of the one you ran, and starts it. Once it
+   answers as the new version, the waiting tasks run.
 
 When the program is already built from the newest commit, nothing is built. A
 replacement that fails leaves the old version in place and running. The old
@@ -1075,8 +1076,23 @@ While `rtq` waits for the running task, the update is
 run `rtq start --end-update`. Do not run `rtq update` from inside a task: it
 would wait for itself.
 
-If `rtq` says that the new version was installed but did not start, run
-`rtq daemon` to see why. The old program is still beside it.
+### When the new version does not start
+
+The update goes back to the old version when the new one cannot be run, ends or
+crashes while starting, does not answer within 15 seconds, or answers as another
+version than the one that was built. It then starts the old version, says what
+went wrong and ends with exit code 1. This also starts an `rtq` that was stopped
+before the update.
+
+Nothing is lost by it. A new version runs no task and changes no file of the
+queue until its start is confirmed, so the settings are as they were, and every
+waiting task is still queued, those added during the update too.
+
+An update that is killed, or cut off by a restart of the computer, before it has
+tried the new program leaves the old one installed. Cut off later, it leaves the
+new program, which has started once on a copy of the queue. In both cases
+`rtq start --end-update` starts what is installed. If that does not run, rename
+`rtq.old.exe` (`rtq.old` elsewhere) beside it back to `rtq.exe`.
 
 ### While rtq is being updated
 

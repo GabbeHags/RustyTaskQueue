@@ -3660,3 +3660,33 @@ fn a_task_is_found_by_its_own_name_with_a_typo() {
         })
         .unwrap();
 }
+
+#[test]
+fn a_new_program_is_taken_only_when_it_answers_as_its_version() {
+    use rtq_core::store::Store;
+    use rtq_core::upgrade::{Main, System};
+
+    let rtq = Rtq::new("first-start");
+    let store = Store {
+        home: rtq.home.clone(),
+    };
+    let real = Path::new(env!("CARGO_BIN_EXE_rtq"));
+    // On record, as during an update, and with rtq stopped.
+    rtq.ok(&["stop", "--for-update"]);
+
+    let wrong = Main::new().first_start(&store, real, "9.9.9", true);
+    let wrong = wrong.unwrap_err().to_string();
+    assert!(wrong.starts_with("it answers as version '"), "{wrong}");
+    assert!(rtq.ok(&["list"]).contains("rtq is not running"));
+
+    // As the new program would be: it takes tasks and runs none.
+    Main::new()
+        .first_start(&store, real, rtq_core::VERSION, true)
+        .unwrap();
+    let id = rtq.ok(&["submit", "--shell", "echo held"]);
+    std::thread::sleep(Duration::from_secs(1));
+    let list = rtq.ok(&["list", "--json"]);
+    assert!(list.contains("\"queued\""), "{list}");
+    rtq.ok(&["start", "--end-update"]);
+    rtq.until(&id, "succeeded");
+}

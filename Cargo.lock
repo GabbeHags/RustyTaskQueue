@@ -1012,6 +1012,7 @@ version = "0.1.0"
 dependencies = [
  "proptest",
  "rtq-cli",
+ "rtq-core",
  "serde_json",
 ]
 

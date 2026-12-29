@@ -266,6 +266,7 @@ mod properties {
                 token: token.clone(),
                 in_use: Default::default(),
                 config_version: 0,
+                version: String::new(),
             };
             let sent = answer.clone();
             let server = thread::spawn(move || {

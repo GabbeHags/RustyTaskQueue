@@ -202,7 +202,8 @@ fn starts_a_detached_process() {
     command
         .args(["/d", "/c", "echo done>done.txt"])
         .current_dir(&dir);
-    spawn_detached(command).unwrap();
+    let mut child = spawn_detached(command).unwrap();
+    child.wait().unwrap();
     let written = until(|| fs::read_to_string(dir.join("done.txt")).is_ok_and(|t| !t.is_empty()));
     // It may still hold the folder for a moment.
     until(|| fs::remove_dir_all(&dir).is_ok());

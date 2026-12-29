@@ -276,7 +276,8 @@ fn starts_a_detached_process_in_a_group_of_its_own_with_no_streams() {
          mv told done",
     );
     command.current_dir(&dir);
-    spawn_detached(command).unwrap();
+    let mut child = spawn_detached(command).unwrap();
+    child.wait().unwrap();
     assert!(until(|| dir.join("done").exists()));
     let told = fs::read_to_string(dir.join("done")).unwrap();
     let told: Vec<&str> = told.split_whitespace().collect();
