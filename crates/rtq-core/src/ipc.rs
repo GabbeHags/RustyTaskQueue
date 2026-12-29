@@ -123,3 +123,146 @@ pub fn reply(mut stream: &TcpStream, response: &Response) -> Result<()> {
     stream.write_all(message.as_bytes())?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::Shutdown;
+    use std::thread;
+
+    use super::*;
+
+    /// Two ends of one connection on this machine.
+    fn connection() -> (TcpStream, TcpStream) {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (far, _) = listener.accept().unwrap();
+        // A message that never comes fails the test instead of hanging it.
+        for end in [&near, &far] {
+            end.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        }
+        (near, far)
+    }
+
+    /// What `read_line` makes of `sent` followed by the end of the connection.
+    fn read(sent: Vec<u8>) -> Result<String> {
+        let (mut near, far) = connection();
+        // A large message does not fit in the buffers, so it is written while
+        // it is read. Writing fails when the reader stops before the end.
+        let writer = thread::spawn(move || {
+            let _ = near.write_all(&sent);
+            let _ = near.shutdown(Shutdown::Write);
+        });
+        let result = read_line(&far);
+        drop(far);
+        writer.join().unwrap();
+        result
+    }
+
+    /// All that arrives at `end` until the other end is closed.
+    fn arrived(mut end: TcpStream) -> String {
+        let mut text = String::new();
+        end.read_to_string(&mut text).unwrap();
+        text
+    }
+
+    #[test]
+    fn one_line_is_read_and_only_that() {
+        assert_eq!(read(b"first\nsecond\n".to_vec()).unwrap(), "first\n");
+    }
+
+    #[test]
+    fn a_line_cut_off_means_the_connection_closed() {
+        for sent in ["", "half a line"] {
+            let error = read(sent.into()).unwrap_err();
+            assert_eq!(error.to_string(), CLOSED);
+        }
+    }
+
+    #[test]
+    fn a_message_may_be_eight_mebibytes_and_no_more() {
+        let line = |bytes: usize| {
+            let mut line = vec![b'a'; bytes - 1];
+            line.push(b'\n');
+            line
+        };
+        let limit = 8 * 1024 * 1024;
+        assert_eq!(read(line(limit)).unwrap().len(), limit);
+        let error = read(line(limit + 1)).unwrap_err();
+        assert_eq!(error.to_string(), CLOSED);
+    }
+
+    #[test]
+    fn a_line_is_written_with_its_end() {
+        let (near, far) = connection();
+        line(&near, "an event").unwrap();
+        line(&near, "").unwrap();
+        drop(near);
+        assert_eq!(arrived(far), "an event\n\n");
+    }
+
+    #[test]
+    fn a_request_is_taken_only_with_the_right_token() {
+        for (token, taken) in [("secret", true), ("guess", false)] {
+            let (mut near, far) = connection();
+            writeln!(near, r#"{{"token":"{token}","request":{{"Cancel":7}}}}"#).unwrap();
+            match receive(&far, "secret") {
+                Ok(request) => assert!(taken && matches!(request, Request::Cancel(7))),
+                Err(error) => assert!(!taken && error.to_string() == "wrong token"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_reply_is_one_line() {
+        let (near, far) = connection();
+        reply(&near, &Response::Submitted(7)).unwrap();
+        drop(near);
+        assert_eq!(arrived(far), "{\"Submitted\":7}\n");
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use std::net::TcpListener;
+    use std::thread;
+
+    use proptest::prelude::*;
+
+    use super::*;
+
+    const PIECES: &[&str] = &["\n", "\r\n", "\"", "\\", "{", "}", " ", "token", "é"];
+
+    proptest! {
+        // Every case opens connections of its own.
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// A call as the command line makes it, answered as the background
+        /// process does, keeps every text whole, line breaks included.
+        #[test]
+        fn what_is_asked_and_answered_arrives_unchanged(
+            token in crate::testing::text(PIECES),
+            answer in crate::testing::text(PIECES),
+            id in any::<u64>(),
+        ) {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let info = DaemonInfo {
+                pid: 0,
+                port: listener.local_addr().unwrap().port(),
+                web_port: 0,
+                token: token.clone(),
+                in_use: Default::default(),
+                config_version: 0,
+            };
+            let sent = answer.clone();
+            let server = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let request = receive(&stream, &token).unwrap();
+                assert!(matches!(request, Request::Cancel(asked) if asked == id));
+                reply(&stream, &Response::Cancelled(sent)).unwrap();
+            });
+            let response = call(&info, Request::Cancel(id));
+            server.join().unwrap();
+            prop_assert!(matches!(response, Ok(Response::Cancelled(got)) if got == answer));
+        }
+    }
+}
