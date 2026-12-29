@@ -113,14 +113,36 @@ impl Default for Meter {
     }
 }
 
+/// A process with less than this in RAM has its pages counted one by one. The
+/// quick count of older kernels, such as that of WSL, leaves out what each
+/// processor has not yet added to the total, which can be megabytes: a small
+/// process reads as 0.
+const COUNT_BELOW: u64 = 32 << 20;
+
 /// The RAM a process has to itself. Shared pages would count once for each
 /// process, and splitting them fairly means walking its page tables, which
-/// slows the process down.
+/// slows a large process down.
 fn anonymous(pid: u32) -> Option<u64> {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("RssAnon:"))
+    let read = |file| fs::read_to_string(format!("/proc/{pid}/{file}")).ok();
+    own_memory(&read("status")?, || read("smaps_rollup"))
+}
+
+/// The above, from the text of `status` and, for a small process, of
+/// `smaps_rollup`. The quick count stands where the latter cannot be read.
+fn own_memory(status: &str, rollup: impl FnOnce() -> Option<String>) -> Option<u64> {
+    let quick = field(status, "RssAnon:")?;
+    if field(status, "VmRSS:").is_some_and(|all| all < COUNT_BELOW)
+        && let Some(counted) = rollup().and_then(|text| field(&text, "Anonymous:"))
+    {
+        return Some(counted);
+    }
+    Some(quick)
+}
+
+/// The size on the line of `text` that starts with `name`.
+fn field(text: &str, name: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|line| line.strip_prefix(name))
         .and_then(bytes)
 }
 
