@@ -713,10 +713,7 @@ impl Daemon {
         let processes = self.processes(id);
         let note = match chain::of_task(&task.spec) {
             Some((chain::Parsed::Steps(steps), dialect)) => {
-                let kept = self.store.load_chain(id);
-                let live = matches!(task.state, State::Queued | State::Running);
-                let (mut script, steps) = chain::read(&task.spec, &steps, dialect, kept, live);
-                found::apply(&mut script, &self.store.load_found(id));
+                let (script, steps) = self.read_chain(&task, &steps, dialect);
                 let tree = processes.as_ref();
                 return Some(graph::build_chain(&script, &steps, tree, &task, now_ms()));
             }
@@ -730,6 +727,32 @@ impl Daemon {
         };
         graph.note = note;
         Some(graph)
+    }
+
+    /// The scripts of a line of commands joined with `&&`: the line with one
+    /// command to each of its lines, and what those call. `None` for a task
+    /// whose graph is not of such a line.
+    pub fn chain_script(&self, id: u64) -> Option<Script> {
+        let task = self.core().tasks.get(&id)?.clone();
+        match chain::of_task(&task.spec)? {
+            (chain::Parsed::Steps(steps), dialect) => {
+                Some(self.read_chain(&task, &steps, dialect).0)
+            }
+            (chain::Parsed::Unsupported(_), _) => None,
+        }
+    }
+
+    fn read_chain(
+        &self,
+        task: &Task,
+        commands: &[String],
+        dialect: script::Dialect,
+    ) -> (Script, Vec<chain::Step>) {
+        let kept = self.store.load_chain(task.id);
+        let live = matches!(task.state, State::Queued | State::Running);
+        let (mut script, steps) = chain::read(&task.spec, commands, dialect, kept, live);
+        found::apply(&mut script, &self.store.load_found(task.id));
+        (script, steps)
     }
 
     /// Ends the record of a task's processes and writes it to disk.
@@ -1568,6 +1591,11 @@ mod tests {
         assert!(refused.note.is_some() && refused.nodes.is_empty());
         add(&daemon, 3, State::Queued, home.spec("make"));
         assert!(daemon.graph(3).is_none());
+        // The page reads the scripts of the boxes apart from the graph.
+        let shown = daemon.chain_script(1).unwrap();
+        assert_eq!(shown.text.as_deref(), Some("sh a.sh\nmake"));
+        assert_eq!(shown.calls[0].text.as_deref(), Some("make"));
+        assert!(daemon.chain_script(2).is_none() && daemon.chain_script(3).is_none());
     }
 
     #[test]

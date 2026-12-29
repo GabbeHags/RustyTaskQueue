@@ -322,6 +322,7 @@ mod tests {
             as_now: false,
             calls: Vec::new(),
             line: None,
+            again: Vec::new(),
             own_process: false,
         }
     }
@@ -623,6 +624,7 @@ mod properties {
                 as_now,
                 calls: Vec::new(),
                 line: None,
+                again: Vec::new(),
                 own_process: false,
             })
             .boxed();

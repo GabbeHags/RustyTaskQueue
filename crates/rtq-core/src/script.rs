@@ -44,6 +44,9 @@ pub struct Script {
     /// The line of the caller that first calls this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
+    /// The later lines of the caller that call this one too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub again: Vec<usize>,
     /// Whether the caller runs it as a process of its own, which cannot change
     /// the caller's variables.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -64,6 +67,7 @@ impl Script {
             as_now: true,
             calls: Vec::new(),
             line: None,
+            again: Vec::new(),
             own_process: false,
         }
     }
@@ -76,7 +80,7 @@ impl Script {
 
     /// Marks a tree read just now as the copy. Not read as one, as a file that
     /// is missing would then be said to be missing when the task started.
-    fn keep(&mut self) {
+    pub(crate) fn keep(&mut self) {
         self.as_now = false;
         self.calls.iter_mut().for_each(Script::keep);
     }
@@ -115,6 +119,7 @@ pub(crate) fn shown(task: &Task, kept: Option<Script>) -> Option<Script> {
         as_now: false,
         calls: Vec::new(),
         line: None,
+        again: Vec::new(),
         own_process: false,
     })
 }
@@ -766,6 +771,7 @@ mod tests {
             as_now: false,
             calls: Vec::new(),
             line: None,
+            again: Vec::new(),
             own_process: false,
         };
         assert!(script(None, MOVED).unresolved());

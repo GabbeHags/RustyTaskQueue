@@ -54,7 +54,8 @@ impl Walk {
             return false;
         };
         ctx.own = path.parent().map(Path::to_path_buf);
-        let mut listed = std::collections::HashSet::new();
+        // Where in `calls` each name that was called is.
+        let mut listed = HashMap::new();
         let mut full = false;
         let mut changed = false;
         // The folder as it was before each `pushd` and `setlocal`.
@@ -97,7 +98,14 @@ impl Walk {
                     Err(_) => target.word.clone(),
                 };
                 let identity = target.file.as_ref().ok().map(|file| identity(file));
-                if !full && listed.insert(name.clone()) {
+                if let Some(&at) = listed.get(&name) {
+                    let call: &mut Script = &mut script.calls[at];
+                    // One line may call it twice.
+                    if call.again.last().copied().or(call.line) != Some(number) {
+                        call.again.push(number);
+                    }
+                } else if !full {
+                    listed.insert(name.clone(), script.calls.len());
                     let limit = if depth == DEPTH {
                         Some(format!("scripts are followed {DEPTH} levels deep"))
                     } else if self.count == COUNT {
@@ -109,7 +117,9 @@ impl Walk {
                     };
                     if let Some(limit) = limit {
                         let note = format!("Not read, and nor are later calls here: {limit}.");
-                        script.calls.push(self.unread(name, note));
+                        let mut unread = self.unread(name, note);
+                        unread.line = Some(number);
+                        script.calls.push(unread);
                         full = true;
                     } else {
                         self.count += 1;
@@ -136,6 +146,7 @@ impl Walk {
             as_now: self.as_now,
             calls: Vec::new(),
             line: None,
+            again: Vec::new(),
             own_process: false,
         }
     }
@@ -478,6 +489,25 @@ mod tests {
             out.extend(names(call).iter().map(|x| format!(" {x}")));
         }
         out
+    }
+
+    #[test]
+    fn keeps_every_line_that_calls_a_script() {
+        let folder = Folder::new(
+            "lines",
+            &[
+                (
+                    "job.sh",
+                    "sh a.sh; sh a.sh\nsh b.sh\nsh a.sh\nsh b.sh\nsh a.sh\n",
+                ),
+                ("a.sh", "make"),
+                ("b.sh", "make"),
+            ],
+        );
+        let job = folder.read(&["sh", "job.sh"]);
+        let lines = |call: &Script| (call.line, call.again.clone());
+        assert_eq!(lines(&job.calls[0]), (Some(1), vec![3, 5]));
+        assert_eq!(lines(&job.calls[1]), (Some(2), vec![4]));
     }
 
     #[test]
@@ -831,7 +861,20 @@ mod tests {
 mod properties {
     use proptest::prelude::*;
 
-    use super::{Dialect, lines, statements};
+    use super::{Dialect, lines, statements, tree};
+    use crate::model::Spec;
+    use crate::script;
+    use crate::testing::Folder;
+
+    /// How each language calls the script `t<n>`, on one line and on two.
+    const CALLS: [(&str, &str, &str); 3] = [
+        ("cmd", "call t{}.cmd", "call ^\n t{}.cmd"),
+        ("ps1", "& ./t{}.ps1", "& `\n ./t{}.ps1"),
+        ("sh", "sh ./t{}.sh", "sh \\\n ./t{}.sh"),
+    ];
+
+    /// Lines that call nothing.
+    const QUIET: [&str; 3] = ["", "# call t0.cmd", "echo t0"];
 
     const PIECES: &[&str] = &[
         "a",
@@ -882,6 +925,70 @@ mod properties {
     ];
 
     proptest! {
+        /// Each script that is called knows every line of its caller that calls
+        /// it, by the number that the page shows: that of the line which ends
+        /// the command. The page marks these.
+        #[test]
+        fn a_called_script_has_the_lines_that_call_it(
+            steps in proptest::collection::vec(
+                prop_oneof![
+                    (0..QUIET.len()).prop_map(Err),
+                    // The last of the scripts is not there.
+                    (0..4usize, any::<bool>()).prop_map(Ok),
+                ],
+                0..20,
+            ),
+            dialect in 0..CALLS.len(),
+            crlf in any::<bool>(),
+        ) {
+            let (kind, one, two) = CALLS[dialect];
+            let mut lines: Vec<String> = Vec::new();
+            // Each script that is called, with the lines that do, in the order
+            // they are first called.
+            let mut expected: Vec<(usize, Vec<usize>)> = Vec::new();
+            for step in &steps {
+                match *step {
+                    // `#` starts no comment in a batch file, where the line
+                    // names a program called `#`.
+                    Err(quiet) => lines.push(QUIET[quiet].into()),
+                    Ok((target, split)) => {
+                        let call = if split { two } else { one };
+                        let call = call.replace("{}", &target.to_string());
+                        lines.extend(call.split('\n').map(str::to_string));
+                        match expected.iter_mut().find(|(t, _)| *t == target) {
+                            Some((_, at)) => at.push(lines.len()),
+                            None => expected.push((target, vec![lines.len()])),
+                        }
+                    }
+                }
+            }
+            let folder = Folder::new();
+            for target in 0..3 {
+                folder.write(&format!("t{target}.{kind}"), "echo hello\n");
+            }
+            let text = lines.join(if crlf { "\r\n" } else { "\n" });
+            let job = folder.write(&format!("job.{kind}"), &text);
+            let spec = Spec {
+                cwd: folder.path().display().to_string(),
+                ..Spec::default()
+            };
+            let read = tree(&job, script::context(&spec), false);
+            let found: Vec<(String, Vec<usize>)> = read
+                .calls
+                .iter()
+                .map(|call| {
+                    let name = call.path.rsplit(['/', '\\']).next().unwrap().to_string();
+                    let at = call.line.into_iter().chain(call.again.iter().copied());
+                    (name, at.collect())
+                })
+                .collect();
+            let expected: Vec<(String, Vec<usize>)> = expected
+                .into_iter()
+                .map(|(target, at)| (format!("t{target}.{kind}"), at))
+                .collect();
+            prop_assert_eq!(found, expected, "{}", text);
+        }
+
         /// With what reads the lines next, as that is given the same free text.
         #[test]
         fn any_script_is_read_in_every_dialect(text in crate::testing::text(PIECES)) {

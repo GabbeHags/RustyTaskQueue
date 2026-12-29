@@ -155,6 +155,7 @@ fn fill(script: &mut Script, found: &Found, filled: &mut BTreeSet<String>) {
         && let Some(file) = found.get(&script.path)
     {
         let (line, own_process) = (script.line, script.own_process);
+        let again = std::mem::take(&mut script.again);
         // Once is enough: a tree shows each script once.
         if filled.insert(script.path.clone()) {
             *script = file.clone();
@@ -163,6 +164,7 @@ fn fill(script: &mut Script, found: &Found, filled: &mut BTreeSet<String>) {
             script.note = Some("Shown elsewhere in this tree.".into());
         }
         (script.line, script.own_process) = (line, own_process);
+        script.again = again;
         return;
     }
     for call in &mut script.calls {
@@ -228,6 +230,13 @@ mod tests {
         assert_eq!(build.text.as_deref(), Some("echo built"));
         assert_eq!(build.note.as_deref(), Some(script::FOUND));
         assert_eq!(build.line, Some(2));
+        let job = found(
+            &folder,
+            &format!("{lines}\n{BUILD}"),
+            &["sub/scripts/build.ps1"],
+            &[BUILD],
+        );
+        assert_eq!(job.calls[0].again, [3]);
     }
 
     #[test]
