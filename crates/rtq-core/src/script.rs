@@ -76,7 +76,7 @@ impl Script {
 
     /// Marks a tree read just now as the copy. Not read as one, as a file that
     /// is missing would then be said to be missing when the task started.
-    fn keep(&mut self) {
+    pub(crate) fn keep(&mut self) {
         self.as_now = false;
         self.calls.iter_mut().for_each(Script::keep);
     }

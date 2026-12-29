@@ -213,6 +213,15 @@ fn script(daemon: &Daemon, id: &str) -> ResponseBox {
     }
 }
 
+/// The scripts that the commands of a chain call, for the boxes of its graph;
+/// `null` if the task is no chain.
+fn chain_scripts(daemon: &Daemon, id: &str) -> ResponseBox {
+    match id.parse::<u64>() {
+        Ok(id) => json(&daemon.chain_scripts(id)),
+        Err(_) => text(404, "not found"),
+    }
+}
+
 /// The script a task's estimator ran; `null` if its line named none.
 fn estimator_script(daemon: &Daemon, id: &str) -> ResponseBox {
     match id.parse::<u64>() {
@@ -474,6 +483,9 @@ fn answer(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> Respon
         }
         (Method::Get, url) if url.starts_with("/api/script/") => {
             script(daemon, &url["/api/script/".len()..])
+        }
+        (Method::Get, url) if url.starts_with("/api/chain-scripts/") => {
+            chain_scripts(daemon, &url["/api/chain-scripts/".len()..])
         }
         (Method::Get, url) if url.starts_with("/api/estimator-script/") => {
             estimator_script(daemon, &url["/api/estimator-script/".len()..])

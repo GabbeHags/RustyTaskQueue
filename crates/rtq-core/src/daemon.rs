@@ -25,7 +25,7 @@ use crate::lookup::FileCopy;
 use crate::model::{OwnEstimates, Spec, State, Stopping, Task, now_ms};
 use crate::processes::{Ask, Tracker, Tree, View};
 use crate::sched::{self, Snapshot};
-use crate::script::{self, Script};
+use crate::script::{self, Dialect, Script};
 use crate::store::{self, Config, DaemonInfo, History, Store, write_replace};
 use crate::usage::{self, Usage};
 use crate::variables::{self, Variable};
@@ -654,6 +654,32 @@ impl Daemon {
         Some(script)
     }
 
+    /// The scripts of a task whose line is a chain of commands: the line as a
+    /// script of its own, which calls those that the commands name. `None` for
+    /// any other task.
+    pub fn chain_scripts(&self, id: u64) -> Option<Script> {
+        let task = self.core().tasks.get(&id)?.clone();
+        match chain::of_task(&task.spec)? {
+            (chain::Parsed::Steps(steps), dialect) => {
+                Some(self.read_chain(&task, &steps, dialect).0)
+            }
+            (chain::Parsed::Unsupported(_), _) => None,
+        }
+    }
+
+    fn read_chain(
+        &self,
+        task: &Task,
+        steps: &[String],
+        dialect: Dialect,
+    ) -> (Script, Vec<chain::Step>) {
+        let kept = self.store.load_chain(task.id);
+        let live = matches!(task.state, State::Queued | State::Running);
+        let (mut script, steps) = chain::read(&task.spec, steps, dialect, kept, live);
+        found::apply(&mut script, &self.store.load_found(task.id));
+        (script, steps)
+    }
+
     /// The script that the line of a task's estimator named when it was asked.
     pub fn estimator_script(&self, id: u64) -> Option<Script> {
         self.store.load_estimator_script(id)
@@ -713,10 +739,7 @@ impl Daemon {
         let processes = self.processes(id);
         let note = match chain::of_task(&task.spec) {
             Some((chain::Parsed::Steps(steps), dialect)) => {
-                let kept = self.store.load_chain(id);
-                let live = matches!(task.state, State::Queued | State::Running);
-                let (mut script, steps) = chain::read(&task.spec, &steps, dialect, kept, live);
-                found::apply(&mut script, &self.store.load_found(id));
+                let (script, steps) = self.read_chain(&task, &steps, dialect);
                 let tree = processes.as_ref();
                 return Some(graph::build_chain(&script, &steps, tree, &task, now_ms()));
             }
@@ -1561,6 +1584,10 @@ mod tests {
         daemon.keep_script(1, &spec);
         std::fs::remove_file(home.0.join("a.sh")).unwrap();
         let graph = daemon.graph(1).unwrap();
+        // The page gets the scripts of the other commands from here.
+        let calls = daemon.chain_scripts(1).unwrap().calls;
+        assert_eq!(calls[0].text.as_deref(), Some("make"));
+        assert!(!calls[0].as_now);
         assert_eq!(graph.programs.last().unwrap().written, "make");
         assert!(graph.programs.iter().any(|p| p.script == 1));
         add(&daemon, 2, State::Queued, chain("a || b"));
@@ -1568,6 +1595,7 @@ mod tests {
         assert!(refused.note.is_some() && refused.nodes.is_empty());
         add(&daemon, 3, State::Queued, home.spec("make"));
         assert!(daemon.graph(3).is_none());
+        assert!(daemon.chain_scripts(2).is_none() && daemon.chain_scripts(3).is_none());
     }
 
     #[test]
@@ -2870,6 +2898,136 @@ mod properties {
                 expected.insert(0, running);
             }
             prop_assert_eq!(next, expected);
+        }
+    }
+
+    /// One line of a generated script: a program, a call of a later script, or
+    /// nothing that runs.
+    #[derive(Clone, Debug)]
+    enum Written {
+        Program,
+        Call(usize),
+        Nothing(&'static str),
+    }
+
+    /// The script with this path in a tree, as the page looks it up.
+    fn find<'a>(script: &'a Script, path: &str) -> Option<&'a Script> {
+        if script.path == path && script.text.is_some() {
+            return Some(script);
+        }
+        script.calls.iter().find_map(|call| find(call, path))
+    }
+
+    /// Each script that calls `path`, with the line that the tree gives.
+    fn callers<'a>(script: &'a Script, path: &str, found: &mut Vec<(&'a Script, usize)>) {
+        for call in &script.calls {
+            if let Some(line) = call.line
+                && call.path == path
+            {
+                found.push((script, line));
+            }
+            callers(call, path, found);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        /// The page marks in a script the line that a box of the graph comes
+        /// from. So each box must lead to a script that the page is given, and
+        /// to the line of it that runs what the box says.
+        #[test]
+        fn every_box_below_a_script_leads_to_its_line(
+            scripts in proptest::collection::vec(
+                proptest::collection::vec(
+                    prop_oneof![
+                        3 => Just(Written::Program),
+                        2 => (1..4usize).prop_map(Written::Call),
+                        1 => select(&["", "echo text", "   "][..]).prop_map(Written::Nothing),
+                    ],
+                    1..8,
+                ),
+                4,
+            ),
+            // Several commands make a chain, whose scripts come from elsewhere.
+            commands in proptest::collection::vec(0..4usize, 1..4),
+        ) {
+            let folder = std::env::temp_dir()
+                .join(format!("rtq-test-lines-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let name = |i: usize| format!("s{i}.{}", if cfg!(windows) { "cmd" } else { "sh" });
+            let call = |i: usize| if cfg!(windows) {
+                format!("call .\\{}", name(i))
+            } else {
+                format!("sh {}", name(i))
+            };
+            for (i, lines) in scripts.iter().enumerate() {
+                let text: String = lines
+                    .iter()
+                    .enumerate()
+                    .map(|(at, line)| match line {
+                        Written::Program => format!("tool{i}x{at} --flag\n"),
+                        // Only later ones, so that no script calls itself.
+                        Written::Call(on) if i + on < 4 => call(i + on) + "\n",
+                        Written::Call(_) => "\n".into(),
+                        Written::Nothing(text) => format!("{text}\n"),
+                    })
+                    .collect();
+                std::fs::write(folder.join(name(i)), text).unwrap();
+            }
+            let line: Vec<String> = commands.iter().map(|&i| call(i)).collect();
+            let spec = Spec {
+                command: vec![line.join(" && ")],
+                shell: true,
+                cwd: folder.display().to_string(),
+                ..Spec::default()
+            };
+
+            let home = folder.join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let daemon = tests::daemon_in(&home);
+            daemon.core().tasks.insert(1, Task::new(1, spec));
+            let graph = daemon.graph(1).unwrap();
+            let trees = [daemon.script_run(1), daemon.chain_scripts(1)];
+            let _ = std::fs::remove_dir_all(&folder);
+            let lookup = |path: &str| trees.iter().flatten().find_map(|tree| find(tree, path));
+            let at = |script: &Script, line: usize| {
+                let text = script.text.as_deref().unwrap_or_default();
+                line.checked_sub(1).and_then(|i| text.lines().nth(i)).map(str::to_string)
+            };
+
+            prop_assert_eq!(graph.chain, commands.len() > 1);
+            // The commands of a chain are no lines of a script.
+            let below = graph.programs.iter().filter(|p| !(graph.chain && p.script == 0));
+            for program in below {
+                let path = &graph.nodes[program.script].path;
+                let script = lookup(path);
+                prop_assert!(script.is_some(), "no text of {path}");
+                let line = at(script.unwrap(), program.line);
+                prop_assert!(line.is_some(), "no line {} in {path}", program.line);
+                // A box that stands for several names none of them.
+                if program.more == 0 {
+                    let line = line.unwrap();
+                    prop_assert!(line.contains(&program.written), "{line:?}: {:?}", program.written);
+                }
+            }
+            // The line of a chain is no script that the page marks.
+            let first = usize::from(graph.chain);
+            for (n, node) in graph.nodes.iter().enumerate().skip(1) {
+                prop_assert!(lookup(&node.path).is_some(), "no text of {}", node.path);
+                let mut found = Vec::new();
+                for tree in trees.iter().flatten() {
+                    callers(tree, &node.path, &mut found);
+                }
+                let called_by_a_script = graph.edges.iter().any(|&(a, b)| b == n && a >= first);
+                prop_assert!(!called_by_a_script || !found.is_empty(), "no caller of {}", node.path);
+                for (caller, line) in found {
+                    let file = node.path.rsplit(['/', '\\']).next().unwrap();
+                    let line = at(caller, line);
+                    prop_assert!(line.is_some_and(|l| l.contains(file)), "{file} in {}", caller.path);
+                }
+            }
         }
     }
 }

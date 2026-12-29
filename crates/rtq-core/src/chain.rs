@@ -184,7 +184,12 @@ pub(crate) fn read(
             };
             let from_kept = kept.iter().flat_map(|k| &k.calls).find(|c| c.path == name);
             calls.push(match (from_kept, target.file) {
-                (Some(copy), _) => copy.clone(),
+                (Some(copy), _) => {
+                    // It was saved as it was read, which is not how it is now.
+                    let mut copy = copy.clone();
+                    copy.keep();
+                    copy
+                }
                 (None, Ok(file)) if live => {
                     let mut ctx = ctx.clone();
                     ctx.moved = target.moved;

@@ -79,7 +79,8 @@ script is read when its task starts, not when it is submitted, so do not reuse a
 temporary script's file name for another task. The web page shows that script and
 the scripts it calls, with a graph of how far the task has got through them and
 the programs they run, and
-copies of them are kept with the task. A line of commands joined with `&&` has
+copies of them are kept with the task. Scripts are shown with line numbers,
+and selecting a box of the graph marks the line it comes from. A line of commands joined with `&&` has
 a graph with a box for each command.
 It also shows
 [the tree of processes](docs/guide.md#the-processes-of-a-task) that the task

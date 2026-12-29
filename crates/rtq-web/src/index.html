@@ -71,6 +71,11 @@
   #task-graph .node.not_started rect { stroke-dasharray: 6 4; }
   #task-graph .node.skipped rect, #task-graph .node.unknown rect { stroke-dasharray: 2 3; }
   pre { border: 1px solid var(--line); border-radius: 6px; padding: .6rem .8rem; max-height: 65vh; overflow: auto; font-size: .82rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+  /* The numbers are drawn here and are no text, so a copy has none of them. */
+  pre.numbered > * { display: block; position: relative; padding-left: calc((var(--digits) + 4) * 1ch); }
+  pre.numbered > ::before { content: attr(data-key); position: absolute; left: 0; width: calc((var(--digits) + 3) * 1ch); white-space: nowrap; text-align: right; color: var(--muted); user-select: none; }
+  /* The arrow and the weight say it too, apart from the color. */
+  pre.numbered > mark::before { content: '▶ ' attr(data-key); color: inherit; font-weight: bold; }
   #task-processes ul { list-style: none; margin: 0; padding-left: 1.1rem; }
   #task-processes > ul { padding-left: 0; max-height: 65vh; overflow: auto; }
   #task-processes li { margin: .15rem 0; }
@@ -155,7 +160,7 @@
 <details id="task-graph" hidden>
   <summary></summary>
   <p class="meta" id="task-graph-note" hidden></p>
-  <p class="meta">Worked out from the programs seen to run, so it is a guess, and a time marked ~ is rough. Select a script to read it, or a program to see what ran.</p>
+  <p class="meta">Worked out from the programs seen to run, so it is a guess, and a time marked ~ is rough. Select a box to read the script and the line it comes from.</p>
   <label><input type="checkbox" id="task-graph-programs" checked> Show programs</label>
   <div></div>
   <section></section>
@@ -924,12 +929,30 @@ function fillScriptBox(box, label, script, copied) {
 
 const fileName = path => path.split(/[\\/]/).pop();
 
+// The text of a script with a number for each line, and `marked` set apart.
+function scriptText(path, text, marked) {
+  // Each with the line break that ends it, so that together they are the text.
+  const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  const digits = String(lines.length).length;
+  const pre = el('pre', 'numbered');
+  // Another script, or a wider number, gets a new box rather than this one
+  // with its width and place.
+  pre.dataset.key = digits + path;
+  pre.style.setProperty('--digits', digits);
+  pre.append(...lines.map((line, i) => {
+    const e = el(i + 1 === marked ? 'mark' : 'span', '', line);
+    e.dataset.key = i + 1;
+    return e;
+  }));
+  return pre;
+}
+
 // What is shown of one script, followed by the scripts that it calls.
-function scriptContents(script, copied = 'when the task started') {
+function scriptContents(script, copied = 'when the task started', marked) {
   const version = script.text === null ? ''
     : script.as_now ? ', as the file is now' : ', as it was ' + copied;
   const parts = [el('p', 'meta', script.note ? script.path + ': ' + script.note : script.path + version)];
-  if (script.text !== null) parts.push(el('pre', '', script.text));
+  if (script.text !== null) parts.push(scriptText(script.path, script.text, marked));
   for (const call of script.calls ?? []) {
     const details = el('details');
     details.dataset.key = call.path;
@@ -989,6 +1012,27 @@ function findScript(script, path) {
   return script.path === path ? script : null;
 }
 
+// Each script that calls `path`, with the line that first does.
+function callersOf(script, path, found = []) {
+  for (const call of script?.calls ?? []) {
+    if (call.path === path && call.line != null && script.path !== path && !found.some(c => c.script.path === script.path)) {
+      found.push({ script, line: call.line });
+    }
+    callersOf(call, path, found);
+  }
+  return found;
+}
+
+// A script of the graph. The command of a task names only the first script of a
+// chain, so the rest are among those of the chain.
+function graphScript(view, path) {
+  const found = findScript(view.scripts, path);
+  return found?.text != null ? found : findScript(view.chain, path) ?? found;
+}
+
+// A script with the line that a box of the graph comes from.
+const markedScript = (script, line) => scriptContents({ ...script, calls: [] }, undefined, line);
+
 // A program box is known by where its line is, not by what it says.
 const programKey = p => '\n' + p.script + ':' + p.line + ':' + p.written;
 
@@ -1000,6 +1044,19 @@ const FOUND = 'The text does not say which this is: found in the processes.';
 // The script or program of the selected box, below the graph.
 function showSelected(view) {
   const panel = $('task-graph').querySelector('section');
+  update({}, panel, selectedParts(view));
+  // Only once for each click, or the script could not be scrolled while the
+  // task is looked at again.
+  const mark = view.reveal && panel.querySelector('pre.numbered > mark');
+  if (!mark) return;
+  view.reveal = false;
+  const pre = mark.parentElement;
+  pre.scrollTop += mark.getBoundingClientRect().top - pre.getBoundingClientRect().top - (pre.clientHeight - mark.offsetHeight) / 2;
+  // All of the box, so that the lines around the marked one are seen too.
+  pre.scrollIntoView({ block: 'nearest' });
+}
+
+function selectedParts(view) {
   const program = view.programs?.find(p => programKey(p) === view.selected);
   if (program) {
     const seen = program.seen === null ? 'Not seen to run.' : 'Seen to run:';
@@ -1007,15 +1064,24 @@ function showSelected(view) {
     const parts = [el('p', 'meta', where), el('p', 'meta', seen)];
     if (program.found) parts.unshift(el('p', 'meta', FOUND));
     if (program.seen !== null) parts.push(el('pre', '', program.seen));
-    update({}, panel, parts);
-    return;
+    // The commands of a chain are no lines of a script.
+    const inScript = !program.seen_only && !(view.chained && program.script === 0);
+    const script = inScript ? graphScript(view, view.nodes[program.script].path) : null;
+    if (script) parts.push(...markedScript(script, program.line));
+    return parts;
   }
-  const script = view.selected === null ? null : findScript(view.scripts, view.selected);
-  const parts = script === null ? [] : scriptContents({ ...script, calls: [] });
+  if (view.selected === null) return [];
+  const callers = [view.scripts, view.chain].map(tree => callersOf(tree, view.selected)).find(c => c.length) ?? [];
+  const parts = callers.flatMap(({ script, line }) => [
+    el('p', 'meta', 'Called at line ' + line + ' of ' + fileName(script.path) + ':'),
+    ...markedScript(script, line),
+  ]);
+  const script = graphScript(view, view.selected);
+  if (script !== null) parts.push(...scriptContents({ ...script, calls: [] }));
   const node = view.nodes?.find(n => n.path === view.selected);
   if (node?.seen_only) parts.push(el('p', 'meta', node.path), el('p', 'meta', SEEN_ONLY));
   if (node?.found != null) parts.push(el('p', 'meta', 'Seen to run: ' + node.found), el('p', 'meta', FOUND));
-  update({}, panel, parts);
+  return parts;
 }
 
 // Remembered, as it is a way of looking rather than something about one task.
@@ -1058,6 +1124,7 @@ function fillGraph(view, graph) {
   view.programs = programs;
   const { nodes, edges } = graph;
   view.nodes = nodes;
+  view.chained = chain;
   const note = $('task-graph-note');
   note.textContent = graph.note ?? '';
   note.hidden = !graph.note;
@@ -1113,6 +1180,7 @@ function fillGraph(view, graph) {
         other.setAttribute('aria-pressed', other.dataset.path === view.selected);
       }
       // The next look draws it again, with the same node selected.
+      view.reveal = true;
       showSelected(view);
     };
     node.addEventListener('click', select);
@@ -1688,6 +1756,10 @@ async function refreshTask() {
     if (!view.scriptKept) {
       const answer = await fetch('/api/script/' + view.id, { cache: 'no-store' });
       if (answer.ok) script = await answer.json();
+      const chain = await fetch('/api/chain-scripts/' + view.id, { cache: 'no-store' });
+      // Asked for again with the script if this fails.
+      if (chain.ok) view.chain = await chain.json();
+      else script = undefined;
     }
     // Copied when the task was added, like the env file.
     let estimator;
@@ -1764,7 +1836,7 @@ $('task-log').addEventListener('scroll', () => { if (openTask) openTask.follow =
 
 function show(id) {
   if (openTask?.id === id) return;
-  openTask = id === null ? null : { id, read: 0, chars: 0, cut: '', done: false, busy: false, stale: false, follow: false, scripts: null, selected: null, levels: new Map([['r', 0]]), processAsk: 0, decoder: new TextDecoder() };
+  openTask = id === null ? null : { id, read: 0, chars: 0, cut: '', done: false, busy: false, stale: false, follow: false, scripts: null, chain: null, selected: null, levels: new Map([['r', 0]]), processAsk: 0, decoder: new TextDecoder() };
   for (const part of ['task-head', 'task-resubmit', 'task-facts', 'task-log', 'task-log-note']) $(part).replaceChildren();
   $('task-resubmit').hidden = true;
   $('task-log').hidden = $('task-log-link').hidden = true;
