@@ -63,16 +63,13 @@ fn line(spec: &Spec) -> Option<(String, Dialect)> {
 /// for a line with one command only.
 pub(crate) fn parse(line: &str, dialect: Dialect) -> Option<Parsed> {
     let cmd = dialect == Dialect::Cmd;
-    let chars: Vec<char> = line.chars().collect();
+    let mut chars = line.chars().peekable();
     let mut steps = vec![String::new()];
     let mut other = None;
     let mut quote = None;
     let mut depth = 0usize;
-    let mut at = 0;
-    while at < chars.len() {
-        let c = chars[at];
-        let next = chars.get(at + 1).copied();
-        at += 1;
+    while let Some(c) = chars.next() {
+        let next = chars.peek().copied();
         let step = steps.last_mut()?;
         let escape = if cmd {
             c == '^' && quote.is_none()
@@ -81,10 +78,7 @@ pub(crate) fn parse(line: &str, dialect: Dialect) -> Option<Parsed> {
         };
         if escape {
             step.push(c);
-            if let Some(next) = next {
-                step.push(next);
-                at += 1;
-            }
+            step.extend(chars.next());
             continue;
         }
         if let Some(open) = quote {
@@ -103,7 +97,7 @@ pub(crate) fn parse(line: &str, dialect: Dialect) -> Option<Parsed> {
             // Part of a redirection, as in `2>&1` and `&>file`.
             '&' if step.ends_with(['>', '<']) || (!cmd && next == Some('>')) => {}
             '&' if depth == 0 && next == Some('&') => {
-                at += 1;
+                chars.next();
                 steps.push(String::new());
                 continue;
             }
@@ -114,7 +108,7 @@ pub(crate) fn parse(line: &str, dialect: Dialect) -> Option<Parsed> {
                 } else {
                     why!("has a pipe")
                 });
-                at += usize::from(next == Some('|'));
+                chars.next_if_eq(&'|');
             }
             '&' if depth == 0 => {
                 other.get_or_insert(why!("has a single &"));
@@ -297,9 +291,9 @@ fn assign(steps: &[Step], sources: &[Source], ctx: &Ctx, ran: &mut Vec<Ran>) -> 
             return true;
         };
         // What a script before it runs is that script's first.
-        let script = inside
-            .iter_mut()
-            .find(|(i, line, taken)| !*taken && *i >= last && *i < at && fits(line, &words, &name));
+        let script = inside.iter_mut().find(|(i, line, taken)| {
+            !*taken && (last..at).contains(i) && fits(line, &words, &name)
+        });
         if let Some((_, _, taken)) = script {
             *taken = true;
             return true;
@@ -506,10 +500,124 @@ mod tests {
         assert_eq!(of_task(&spec(&["cargo", "a && b"], false)), None);
     }
 
+    #[test]
+    fn a_hash_or_a_separator_counts_only_where_the_shell_reads_it() {
+        for (line, dialect) in [
+            ("a#x && b", Dialect::Sh),
+            ("a # && b", Dialect::Cmd),
+            ("a; b && c", Dialect::Cmd),
+            ("echo $(a | b; c & d) && e", Dialect::Sh),
+            ("echo $(a\nb) && c", Dialect::Sh),
+            ("a >| f && b", Dialect::Sh),
+        ] {
+            steps(line, dialect);
+        }
+        let why = |line| match parse(line, Dialect::Sh) {
+            Some(Parsed::Unsupported(why)) => why,
+            other => panic!("{line}: {other:?}"),
+        };
+        assert!(why("a || b").ends_with("has ||."));
+        assert!(why("a | b").ends_with("has a pipe."));
+        assert!(why("a\nb").ends_with("has several lines."));
+    }
+
+    #[test]
+    fn only_a_shell_that_is_given_a_line_has_one() {
+        for command in [
+            &["sh", "--norc", "a && b"][..],
+            &["sh", "-x", "a && b"],
+            &["sh", "c", "a && b"],
+        ] {
+            let spec = Spec {
+                command: command.iter().map(|w| w.to_string()).collect(),
+                ..Spec::default()
+            };
+            assert_eq!(of_task(&spec), None, "{command:?}");
+        }
+    }
+
+    fn script(path: &str, text: &str) -> Script {
+        Script {
+            path: path.into(),
+            text: Some(text.into()),
+            note: None,
+            as_now: false,
+            calls: Vec::new(),
+            line: None,
+            own_process: false,
+        }
+    }
+
+    #[test]
+    fn scripts_come_from_the_copy_and_else_from_disk_while_the_task_lasts() {
+        let folder = std::env::temp_dir().join(format!("rtq-chain-read-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.sh"), "make now").unwrap();
+        let spec = Spec {
+            cwd: folder.display().to_string(),
+            ..Spec::default()
+        };
+        let commands = ["sh a.sh".to_string(), "make".to_string()];
+        let read = |dialect, kept, live| read(&spec, &commands, dialect, kept, live).0;
+        let live = read(Dialect::Sh, None, true);
+        assert!(live.path.ends_with("chain.sh"));
+        assert!(read(Dialect::Cmd, None, true).path.ends_with("chain.cmd"));
+        assert_eq!(live.text.as_deref(), Some("sh a.sh\nmake"));
+        assert_eq!(live.calls[0].text.as_deref(), Some("make now"));
+        let later = read(Dialect::Sh, None, false);
+        assert_eq!(later.calls[0].text, None);
+        assert!(later.calls[0].note.is_some());
+        let mut kept = live.clone();
+        kept.calls[0].text = Some("make then".into());
+        kept.calls.insert(0, script("other.sh", "other"));
+        for still in [false, true] {
+            let copy = read(Dialect::Sh, Some(kept.clone()), still);
+            assert_eq!(copy.calls[0].text.as_deref(), Some("make then"));
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_script_after_a_change_of_folder_is_not_told() {
+        let commands = ["cd sub".to_string(), "sh a.sh".to_string()];
+        let (script, _) = read(&Spec::default(), &commands, Dialect::Sh, None, true);
+        assert_eq!(script.calls[0].path, "a.sh");
+    }
+
+    #[test]
+    fn a_process_fits_a_line_by_its_name_and_arguments() {
+        let commands = ["make x".to_string(), "make".to_string()];
+        let (_, steps) = read(&Spec::default(), &commands, Dialect::Sh, None, false);
+        let line = steps[0].line.as_ref().unwrap();
+        let fits = |words: &[&str]| {
+            let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            let name = words.first().map_or("make", String::as_str);
+            super::fits(line, &words, name)
+        };
+        assert!(fits(&["make", "x"]));
+        assert!(!fits(&["make", "y"]));
+        assert!(!fits(&["ninja", "x"]));
+        assert!(!fits(&[]));
+        let mut elsewhere = line.clone();
+        elsewhere.elsewhere = true;
+        let words = ["make".to_string(), "x".to_string()];
+        assert!(!super::fits(&elsewhere, &words, "make"));
+    }
+
     /// The graph of a chain after a task that started these processes, each
     /// with its parent, start and end. The first is the shell.
     pub(super) fn graph(
         line: &str,
+        processes: &[(usize, &str, u64, Option<u64>)],
+        state: State,
+    ) -> Graph {
+        graph_with(line, &[], processes, state)
+    }
+
+    /// `graph`, where these scripts were kept when the task started.
+    fn graph_with(
+        line: &str,
+        scripts: &[(&str, &str)],
         processes: &[(usize, &str, u64, Option<u64>)],
         state: State,
     ) -> Graph {
@@ -544,13 +652,100 @@ mod tests {
         let Some((Parsed::Steps(commands), dialect)) = of_task(&task.spec) else {
             panic!("no chain: {line}");
         };
-        let (script, steps) = read(&task.spec, &commands, dialect, None, false);
+        let (mut kept, _) = read(&task.spec, &commands, dialect, None, false);
+        for call in &mut kept.calls {
+            let found = scripts.iter().find(|s| call.path.ends_with(s.0));
+            call.text = found.map(|s| s.1.to_string());
+        }
+        let (script, steps) = read(&task.spec, &commands, dialect, Some(kept), false);
         graph::build_chain(&script, &steps, Some(&tree), &task, 1000)
     }
 
     fn states(graph: &Graph) -> Vec<Progress> {
         let commands = graph.programs.iter().filter(|p| p.script == 0);
         commands.map(|p| p.state).collect()
+    }
+
+    /// What a script in the same shell runs is not taken for a later command.
+    #[test]
+    fn a_sourced_script_runs_its_programs_first() {
+        let inside = [("a.sh", "make x")];
+        let ran = [(0, "make x", 1, Some(2)), (0, "make x", 5, Some(9))];
+        let graph = graph_with(". ./a.sh && make x", &inside, &ran, State::Succeeded);
+        assert_eq!(graph.programs[1].ran_ms, Some(4));
+        assert!(graph.chain);
+        // One that is past, or still to come, takes nothing.
+        let ran = [(0, "other", 1, Some(2)), (0, "make x", 5, Some(9))];
+        let past = graph_with(
+            ". ./a.sh && other && make x",
+            &inside,
+            &ran,
+            State::Succeeded,
+        );
+        assert_eq!(past.programs[2].ran_ms, Some(4));
+        let ran = [(0, "make x", 5, Some(9))];
+        let later = graph_with("make x && . ./a.sh", &inside, &ran, State::Succeeded);
+        assert_eq!(later.programs[0].ran_ms, Some(4));
+        // Nor does one that runs something else.
+        let other = [("a.sh", "ninja")];
+        let graph = graph_with(". ./a.sh && make x", &other, &ran, State::Succeeded);
+        assert_eq!(graph.programs[1].ran_ms, Some(4));
+    }
+
+    #[test]
+    fn only_a_command_that_could_be_another_is_a_guess() {
+        let guessed = |line, process| {
+            let ran = [(0, process, 1, Some(2))];
+            graph(line, &ran, State::Failed).programs[0].guessed
+        };
+        assert!(!guessed("make && echo x", "make"));
+        assert!(!guessed("make x && echo x", "make x"));
+        assert!(!guessed("make x $Y && echo x", "make x y"));
+        assert!(guessed("make $Y && echo x", "make y"));
+    }
+
+    #[test]
+    fn a_command_that_calls_a_script_shows_that_run_of_it() {
+        let ran = [(0, "sh a.sh", 1, Some(5)), (0, "make", 5, None)];
+        let shown = graph("sh a.sh && make", &ran, State::Running);
+        assert_eq!(states(&shown), [Done, Running]);
+        let first = &shown.programs[0];
+        assert_eq!(
+            (first.calls, first.runs, first.ran_ms),
+            (Some(1), 1, Some(4))
+        );
+        assert_eq!((first.line, shown.programs[1].line), (1, 2));
+        let ran = [(0, "sh a.sh", 1, None)];
+        let twice = graph("sh a.sh && sh a.sh", &ran, State::Running);
+        assert_eq!(states(&twice), [Running, NotStarted]);
+        assert_eq!(twice.programs[1].ran_ms, None);
+        let ran = [(0, "sh a.sh", 1, Some(5)), (0, "sh a.sh", 5, None)];
+        let both = graph("sh a.sh && sh a.sh", &ran, State::Running);
+        assert_eq!(states(&both), [Done, Running]);
+        let ran = [(0, "sh a.sh", 1, Some(5)), (0, "sh b.sh", 5, Some(9))];
+        let two = graph("sh a.sh && sh b.sh", &ran, State::Succeeded);
+        assert_eq!(two.programs[1].runs, 1);
+        let ran = [(0, "make", 1, Some(5))];
+        let failed = graph("make && sh b.sh", &ran, State::Failed);
+        assert_eq!(states(&failed), [Done, Skipped]);
+    }
+
+    #[test]
+    fn what_cannot_be_seen_is_not_said_to_be_skipped() {
+        let ran = [(0, "make a", 1, Some(5))];
+        let failed = graph("make a && $X go && make c", &ran, State::Failed);
+        assert_eq!(states(&failed), [Done, Unknown, Skipped]);
+        let between = graph("make a && echo x && make c", &ran, State::Running);
+        assert_eq!(states(&between), [Done, Unknown, NotStarted]);
+        let waiting = graph("make a && make b", &ran, State::Running);
+        assert_eq!(states(&waiting), [Done, NotStarted]);
+        let ended = [(0, "make a", 1, None)];
+        let over = graph("make a && make b", &ended, State::Failed);
+        assert_eq!(states(&over), [Done, Skipped]);
+        // After `exit` nothing need have run.
+        let line = "make a && exit 0 && make c && make d";
+        let exited = graph(line, &ran, State::Succeeded);
+        assert_eq!(states(&exited), [Done, Done, Unknown, Unknown]);
     }
 
     #[test]
