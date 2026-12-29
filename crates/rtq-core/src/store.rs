@@ -385,6 +385,23 @@ impl Store {
         serde_json::from_slice(&bytes).ok()
     }
 
+    fn estimator_script_path(&self, id: u64) -> PathBuf {
+        self.task_dir(id).join("estimator_script.json")
+    }
+
+    /// Keeps the script of a task's estimator, in its folder like the script.
+    pub fn save_estimator_script(&self, id: u64, script: &Script) -> Result<()> {
+        write_replace(
+            &self.estimator_script_path(id),
+            &serde_json::to_vec(script)?,
+        )
+    }
+
+    pub fn load_estimator_script(&self, id: u64) -> Option<Script> {
+        let bytes = fs::read(self.estimator_script_path(id)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
     fn env_file_path(&self, id: u64) -> PathBuf {
         self.task_dir(id).join("env_file.json")
     }

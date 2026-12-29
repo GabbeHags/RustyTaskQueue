@@ -842,6 +842,31 @@ fn the_script_of_a_task_is_kept_as_it_was_when_it_started() {
 }
 
 #[test]
+fn the_script_of_an_estimator_can_be_read_in_the_view_of_its_task() {
+    let rtq = Rtq::new("estimator-script");
+    let (name, text, line) = if cfg!(windows) {
+        ("guess.cmd", "@echo 75\n", "call .\\guess.cmd")
+    } else {
+        ("guess.sh", "echo 75\n", "sh guess.sh")
+    };
+    std::fs::write(rtq.home.join(name), text).unwrap();
+    let id = rtq.ok(&["submit", "--estimator-shell", line, "--shell", "echo hi"]);
+    std::fs::remove_file(rtq.home.join(name)).unwrap();
+    let url = rtq.ok(&["web", "--print"]);
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let mut stream = TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "GET /api/estimator-script/{id} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.contains("echo 75"), "{answer}");
+    assert!(answer.contains("\"as_now\":false"), "{answer}");
+}
+
+#[test]
 fn the_env_file_of_a_task_is_kept_without_comments_and_secrets() {
     let rtq = Rtq::new("env-file-view");
     let file = rtq.home.join("build.env");

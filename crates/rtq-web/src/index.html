@@ -53,7 +53,7 @@
   dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
   dl.options { margin: 0; }
   #task-variables ol { margin: .2rem 0; padding-left: 1.4rem; }
-  #task-script details { margin: .5rem 0 .5rem 1rem; }
+  #task-script details, #task-estimator-script details { margin: .5rem 0 .5rem 1rem; }
   #task-graph > div { overflow: auto; max-height: 65vh; }
   #task-graph svg { display: block; font-size: .8rem; }
   #task-graph .edge { fill: none; stroke: var(--muted); }
@@ -155,6 +155,10 @@
   <section></section>
 </details>
 <details id="task-script" hidden>
+  <summary></summary>
+  <div></div>
+</details>
+<details id="task-estimator-script" hidden>
   <summary></summary>
   <div></div>
 </details>
@@ -877,33 +881,34 @@ function fillEnvFile(file) {
 function fillScript(view, script) {
   const text = JSON.stringify(script);
   if (view.script === text) return;
-  const box = $('task-script');
+  if (fillScriptBox($('task-script'), 'Script', script)) view.script = text;
+}
+
+// Says whether the box now shows the script.
+function fillScriptBox(box, label, script, copied) {
   box.hidden = script === null;
-  if (script === null) {
-    view.script = text;
-    return;
-  }
-  box.querySelector('summary').textContent = 'Script ' + fileName(script.path);
+  if (script === null) return true;
+  box.querySelector('summary').textContent = label + ' ' + fileName(script.path);
   // Only what changed is touched, so the scripts that were opened stay open.
   const state = {};
-  update(state, box.querySelector('div'), scriptContents(script));
+  update(state, box.querySelector('div'), scriptContents(script, copied));
   // Text the user holds is left as it was, and is come back to.
-  if (!state.stale) view.script = text;
+  return !state.stale;
 }
 
 const fileName = path => path.split(/[\\/]/).pop();
 
 // What is shown of one script, followed by the scripts that it calls.
-function scriptContents(script) {
+function scriptContents(script, copied = 'when the task started') {
   const version = script.text === null ? ''
-    : script.as_now ? ', as the file is now' : ', as it was when the task started';
+    : script.as_now ? ', as the file is now' : ', as it was ' + copied;
   const parts = [el('p', 'meta', script.note ? script.path + ': ' + script.note : script.path + version)];
   if (script.text !== null) parts.push(el('pre', '', script.text));
   for (const call of script.calls ?? []) {
     const details = el('details');
     details.dataset.key = call.path;
     const name = 'Script ' + fileName(call.path) + (call.text === null ? ' (not shown)' : '');
-    details.append(el('summary', '', name), ...scriptContents(call));
+    details.append(el('summary', '', name), ...scriptContents(call, copied));
     parts.push(details);
   }
   return parts;
@@ -1512,6 +1517,12 @@ async function refreshTask() {
       const answer = await fetch('/api/script/' + view.id, { cache: 'no-store' });
       if (answer.ok) script = await answer.json();
     }
+    // Copied when the task was added, like the env file.
+    let estimator;
+    if (!view.estimatorKept) {
+      const answer = await fetch('/api/estimator-script/' + view.id, { cache: 'no-store' });
+      if (answer.ok) estimator = await answer.json();
+    }
     let refusal;
     if (!view.refusalRead) {
       const answer = await fetch('/api/refusal/' + view.id, { cache: 'no-store' });
@@ -1532,6 +1543,9 @@ async function refreshTask() {
     if (envFile !== undefined) {
       fillEnvFile(envFile);
       view.envFileKept = true;
+    }
+    if (estimator !== undefined) {
+      view.estimatorKept = fillScriptBox($('task-estimator-script'), 'Estimator script', estimator, 'when the task was added');
     }
     if (refusal !== undefined) {
       fillRefusal(refusal);
@@ -1584,7 +1598,7 @@ function show(id) {
   for (const part of ['task-head', 'task-resubmit', 'task-facts', 'task-log', 'task-log-note']) $(part).replaceChildren();
   $('task-resubmit').hidden = true;
   $('task-log').hidden = $('task-log-link').hidden = true;
-  for (const part of ['task-variables', 'task-env-file', 'task-refusal', 'task-graph', 'task-script', 'task-processes']) {
+  for (const part of ['task-variables', 'task-env-file', 'task-refusal', 'task-graph', 'task-script', 'task-estimator-script', 'task-processes']) {
     $(part).hidden = true;
     $(part).open = false;
   }
@@ -1592,7 +1606,7 @@ function show(id) {
   $('task-usage').querySelector('.graphs').replaceChildren();
   // Or a list of changes or a script of the last task could stay open in this one.
   $('task-variables').querySelector('dl').replaceChildren();
-  $('task-script').querySelector('div').replaceChildren();
+  for (const part of ['task-script', 'task-estimator-script']) $(part).querySelector('div').replaceChildren();
   for (const part of ['div', 'section']) $('task-graph').querySelector(part).replaceChildren();
   $('task-processes').querySelector('ul').replaceChildren();
   if (id !== null) {

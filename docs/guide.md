@@ -294,6 +294,13 @@ rtq run --estimator-shell "python tools/estimate.py --fast" -- cmake --build bui
 `--estimator-shell` cannot be given together with `--estimate`. No file in a
 project makes `rtq` run a line to ask: only this option does.
 
+When the line names a script, such as `.\tools\estimate.cmd` or
+`python tools/estimate.py`, the task's view shows it under `Estimator script`,
+with the scripts it calls. It is found and read as
+[the script of a task](#the-script-of-a-task) is, but copied when the task is
+added, just before the line runs. It is not part of the script graph, the sum of
+scripts, the list of variables or what `resubmit` compares.
+
 ### Running a task again
 
 ```powershell
@@ -696,7 +703,8 @@ Open it with `rtq web` or from the tray icon. It is normally at
   Click a task to see its details: state, the command that ran, the `rtq` command
   that added it, folder, branch,
   [environment variables](#environment-variables), times, output,
-  [the script it runs](#the-script-of-a-task),
+  [the script it runs](#the-script-of-a-task) and
+  [the one its estimator ran](#asking-a-program-for-the-estimate),
   [how far its scripts have got](#how-far-the-scripts-have-got),
   [the processes it started](#the-processes-of-a-task) and
   [what it used of the computer](#what-a-task-used).

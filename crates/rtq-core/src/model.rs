@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::deny::Refusal;
 use crate::launch;
 use crate::lookup::FileCopy;
+use crate::script::Script;
 
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
@@ -93,6 +94,10 @@ pub struct Spec {
     /// in `own_estimates`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimator_secs: Option<u64>,
+    /// The script that line names, as it was before it was asked. Only carried
+    /// to the background process, which keeps it apart, as it can be large.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimator_script: Option<Script>,
     #[serde(default)]
     pub priority: Priority,
     /// Tasks with the same key share their run time history.

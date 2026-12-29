@@ -63,6 +63,24 @@ impl Script {
             own_process: false,
         }
     }
+
+    /// Marks a tree read just now as the copy. Not read as one, as a file that
+    /// is missing would then be said to be missing when the task started.
+    fn keep(&mut self) {
+        self.as_now = false;
+        self.calls.iter_mut().for_each(Script::keep);
+    }
+}
+
+/// The script that the line of an estimator names, with those that it calls, as
+/// a copy to keep. Read before the line runs, which may change or remove them.
+pub(crate) fn of_estimator(spec: &Spec) -> Option<Script> {
+    let mut ctx = context(spec);
+    let target = in_line(spec.estimator_shell.as_ref()?, SHELL_DIALECT, ctx.clone())?;
+    ctx.moved = target.moved;
+    let mut script = crate::calls::tree(&target.file.ok()?, ctx, true);
+    script.keep();
+    Some(script)
 }
 
 /// What to show for a task, given the copy kept when it started, if any.
