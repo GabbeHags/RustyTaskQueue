@@ -209,7 +209,7 @@ pub(crate) fn read(
         };
         let line = match script {
             Some(_) => None,
-            None => programs::read(&source, &ctx, &HashSet::new())
+            None => programs::read(&source, &ctx, &HashSet::new(), &mut HashSet::new())
                 .into_iter()
                 .next(),
         };
@@ -263,7 +263,7 @@ fn assign(steps: &[Step], sources: &[Source], ctx: &Ctx, ran: &mut Vec<Ran>) -> 
                 .is_some_and(|name| graph::key(name) == graph::key(s.path))
         });
         for source in called {
-            let lines = programs::read(source, ctx, &HashSet::new());
+            let lines = programs::read(source, ctx, &HashSet::new(), &mut HashSet::new());
             inside.extend(lines.into_iter().map(|line| (i, line, false)));
         }
     }
@@ -402,6 +402,7 @@ pub(crate) fn boxes(
         let (node, shows) = calls[i];
         let mut program = Program {
             seen_only: false,
+            found: false,
             script: 0,
             line: i + 1,
             written: step.written.clone(),

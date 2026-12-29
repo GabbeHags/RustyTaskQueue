@@ -757,6 +757,23 @@ mod tests {
         assert_eq!(words("a '`' b"), ["a", "`", "b"]);
     }
 
+    #[test]
+    fn only_a_file_that_the_text_does_not_tell_is_unresolved() {
+        let script = |text: Option<&str>, note: &str| Script {
+            path: "a.ps1".into(),
+            text: text.map(String::from),
+            note: Some(note.into()),
+            as_now: false,
+            calls: Vec::new(),
+            line: None,
+            own_process: false,
+        };
+        assert!(script(None, MOVED).unresolved());
+        assert!(script(None, VARIABLE).unresolved());
+        assert!(!script(None, "There is no such file.").unresolved());
+        assert!(!script(Some("zq"), MOVED).unresolved());
+    }
+
     fn spec(command: &[&str], shell: bool) -> Spec {
         Spec {
             command: command.iter().map(|w| w.to_string()).collect(),
