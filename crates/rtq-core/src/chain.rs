@@ -184,7 +184,12 @@ pub(crate) fn read(
             };
             let from_kept = kept.iter().flat_map(|k| &k.calls).find(|c| c.path == name);
             calls.push(match (from_kept, target.file) {
-                (Some(copy), _) => copy.clone(),
+                (Some(copy), _) => {
+                    // Kept as it was read, which was as the file then was.
+                    let mut copy = copy.clone();
+                    copy.keep();
+                    copy
+                }
                 (None, Ok(file)) if live => {
                     let mut ctx = ctx.clone();
                     ctx.moved = target.moved;
@@ -197,6 +202,7 @@ pub(crate) fn read(
                     as_now: false,
                     calls: Vec::new(),
                     line: None,
+                    again: Vec::new(),
                     own_process: false,
                 },
             });
@@ -228,6 +234,7 @@ pub(crate) fn read(
         as_now: false,
         calls,
         line: None,
+        again: Vec::new(),
         own_process: false,
     };
     (script, steps)
@@ -548,6 +555,7 @@ mod tests {
             as_now: false,
             calls: Vec::new(),
             line: None,
+            again: Vec::new(),
             own_process: false,
         }
     }
@@ -577,6 +585,8 @@ mod tests {
         for still in [false, true] {
             let copy = read(Dialect::Sh, Some(kept.clone()), still);
             assert_eq!(copy.calls[0].text.as_deref(), Some("make then"));
+            // Read as the file then was, and a copy of it ever since.
+            assert!(live.calls[0].as_now && !copy.calls[0].as_now);
         }
         std::fs::remove_dir_all(folder).unwrap();
     }
@@ -812,9 +822,10 @@ mod properties {
     use proptest::prelude::*;
 
     use super::tests::graph;
-    use super::{Parsed, Progress, parse};
-    use crate::model::State;
+    use super::{Parsed, Progress, parse, read};
+    use crate::model::{Spec, State, Task};
     use crate::script::Dialect;
+    use crate::testing::Folder;
 
     #[derive(Clone, Copy, Debug)]
     enum Command {
@@ -832,6 +843,49 @@ mod properties {
     }
 
     proptest! {
+        /// The page shows where a box of a chain comes from: a command is the
+        /// line of its number in the script made of the chain, and the script
+        /// that a command calls is among those that script calls.
+        #[test]
+        fn each_box_is_found_in_the_scripts_of_the_chain(
+            commands in proptest::collection::vec(0..5usize, 2..8),
+        ) {
+            let folder = Folder::new();
+            let (kind, call, dialect) = if cfg!(windows) {
+                ("cmd", "call ", Dialect::Cmd)
+            } else {
+                ("sh", "sh ./", Dialect::Sh)
+            };
+            for n in 0..2 {
+                folder.write(&format!("t{n}.{kind}"), "one-program\n");
+            }
+            let commands: Vec<String> = commands
+                .iter()
+                .map(|&c| match c {
+                    0 | 1 => format!("{call}t{c}.{kind}"),
+                    2 => "echo x".into(),
+                    c => format!("program{c} go"),
+                })
+                .collect();
+            let spec = Spec {
+                cwd: folder.path().display().to_string(),
+                ..Spec::default()
+            };
+            let (script, steps) = read(&spec, &commands, dialect, None, true);
+            let mut task = Task::new(1, spec);
+            task.state = State::Queued;
+            let graph = crate::graph::build_chain(&script, &steps, None, &task, 1);
+            let lines: Vec<&str> = script.text.as_deref().unwrap().split('\n').collect();
+            for shown in graph.programs.iter().filter(|p| p.script == 0) {
+                prop_assert_eq!(lines[shown.line - 1], &shown.written);
+                if let Some(node) = shown.calls {
+                    let path = &graph.nodes[node].path;
+                    prop_assert!(script.calls.iter().any(|c| &c.path == path), "{}", path);
+                    prop_assert!(graph.edges.contains(&(0, node)));
+                }
+            }
+        }
+
         /// A chain is run up to where it fails or is looked at. Whatever it is
         /// made of, a command that ran is never said to be skipped or not
         /// started, and one that did not run is never said to be done.

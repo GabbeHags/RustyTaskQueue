@@ -71,6 +71,14 @@
   #task-graph .node.not_started rect { stroke-dasharray: 6 4; }
   #task-graph .node.skipped rect, #task-graph .node.unknown rect { stroke-dasharray: 2 3; }
   pre { border: 1px solid var(--line); border-radius: 6px; padding: .6rem .8rem; max-height: 65vh; overflow: auto; font-size: .82rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+  /* Line numbers are drawn here and are no part of the text, so a copy of a
+     script holds none. A line that wraps goes on beside its number. */
+  pre.code { position: relative; --gutter: calc(var(--digits) * 1ch + 3ch); }
+  pre.code > * { display: block; padding-left: var(--gutter); text-indent: calc(-1 * var(--gutter)); }
+  pre.code > *::before { content: attr(data-n); display: inline-block; width: calc(var(--gutter) - 1ch); margin-right: 1ch; text-align: right; text-indent: 0; color: var(--muted); }
+  /* The arrow and the bar say it too, so that it does not depend on color alone. */
+  pre.code > mark { color: inherit; background: light-dark(#e3b34140, #e3b34133); box-shadow: inset 3px 0 currentColor; }
+  pre.code > mark::before { content: '▶ ' attr(data-n); color: inherit; font-weight: 700; }
   #task-processes ul { list-style: none; margin: 0; padding-left: 1.1rem; }
   #task-processes > ul { padding-left: 0; max-height: 65vh; overflow: auto; }
   #task-processes li { margin: .15rem 0; }
@@ -913,12 +921,43 @@ function fillScriptBox(box, label, script, copied) {
 
 const fileName = path => path.split(/[\\/]/).pop();
 
+// What joins a line to the next, where it is not a backslash.
+const CONTINUES = { cmd: '^', bat: '^', ps1: '`' };
+
+// The text of a script with a number on each line, and the lines of `marked`
+// pointed out.
+function codeLines(path, text, marked = []) {
+  const lines = text.split('\n');
+  // What follows the last line break is no line.
+  if (lines.length > 1 && lines.at(-1) === '') lines.pop();
+  const join = CONTINUES[path.split('.').pop().toLowerCase()] ?? '\\';
+  const hit = new Set();
+  for (const n of marked) {
+    if (n < 1 || n > lines.length) continue;
+    hit.add(n);
+    // A command over several lines is numbered by its last one.
+    for (let above = n - 1; above > 0 && lines[above - 1].trimEnd().endsWith(join); above--) hit.add(above);
+  }
+  const pre = el('pre', 'code');
+  const digits = String(lines.length).length;
+  pre.style.setProperty('--digits', digits);
+  // A wider number needs a block of its own, as `update` keeps the style.
+  pre.dataset.key = digits + ' ' + path;
+  pre.append(...lines.map((line, i) => {
+    const end = i + 1 < lines.length || text.endsWith('\n') ? '\n' : '';
+    const row = el(hit.has(i + 1) ? 'mark' : 'span', '', line + end);
+    row.dataset.n = row.dataset.key = i + 1;
+    return row;
+  }));
+  return pre;
+}
+
 // What is shown of one script, followed by the scripts that it calls.
-function scriptContents(script, copied = 'when the task started') {
+function scriptContents(script, copied = 'when the task started', marked = []) {
   const version = script.text === null ? ''
     : script.as_now ? ', as the file is now' : ', as it was ' + copied;
   const parts = [el('p', 'meta', script.note ? script.path + ': ' + script.note : script.path + version)];
-  if (script.text !== null) parts.push(el('pre', '', script.text));
+  if (script.text !== null) parts.push(codeLines(script.path, script.text, marked));
   for (const call of script.calls ?? []) {
     const details = el('details');
     details.dataset.key = call.path;
@@ -986,25 +1025,72 @@ const SEEN_ONLY = 'Seen in the processes, not in the text of a script.';
 // Said of what the text names only by a variable or from an unknown folder.
 const FOUND = 'The text does not say which this is: found in the processes.';
 
+// The scripts that the boxes of the graph stand for. A line of commands has a
+// tree of its own, with a script of one command to each line at its head.
+const graphScripts = view => view.chain ? view.chainScripts : view.scripts;
+
+// A script of the graph with lines of it pointed out.
+function graphScript(view, script, marked) {
+  if (view.chain && script.path === view.nodes[0].path) {
+    return [el('p', 'meta', 'The command line, one command to a line'), codeLines(script.path, script.text ?? '', marked)];
+  }
+  return scriptContents({ ...script, calls: [] }, undefined, marked);
+}
+
+// The lines of the script at `from` that call the one at `to`, both as places
+// among the nodes.
+function callLines(view, caller, from, to) {
+  const lines = (caller.calls ?? [])
+    .filter(c => c.path === view.nodes[to].path && c.line != null)
+    .flatMap(c => [c.line, ...(c.again ?? [])]);
+  if (lines.length) return lines;
+  // A line of commands says it with the box of the command.
+  return view.programs.filter(p => p.script === from && p.calls === to).map(p => p.line);
+}
+
+// Each script that calls the selected one, with the lines that do.
+function callers(view) {
+  const to = view.nodes?.findIndex(n => n.path === view.selected) ?? -1;
+  return (view.edges ?? []).filter(([, b]) => b === to).flatMap(([from]) => {
+    const caller = findScript(graphScripts(view), view.nodes[from].path);
+    if (!caller || caller.text === null) return [];
+    const lines = callLines(view, caller, from, to);
+    if (!lines.length) return [];
+    const name = view.chain && from === 0 ? 'the command line' : fileName(caller.path);
+    const says = 'Called on line' + (lines.length > 1 ? 's ' : ' ') + lines.join(', ') + ' of ' + name + ':';
+    return [el('p', 'meta', says), ...graphScript(view, caller, lines)];
+  });
+}
+
 // The script or program of the selected box, below the graph.
 function showSelected(view) {
   const panel = $('task-graph').querySelector('section');
   const program = view.programs?.find(p => programKey(p) === view.selected);
+  let parts;
   if (program) {
     const seen = program.seen === null ? 'Not seen to run.' : 'Seen to run:';
     const where = program.seen_only ? program.written + '. ' + SEEN_ONLY : 'Line ' + program.line + ': ' + program.written;
-    const parts = [el('p', 'meta', where), el('p', 'meta', seen)];
+    parts = [el('p', 'meta', where), el('p', 'meta', seen)];
     if (program.found) parts.unshift(el('p', 'meta', FOUND));
     if (program.seen !== null) parts.push(el('pre', '', program.seen));
-    update({}, panel, parts);
-    return;
+    // No text names what only the processes show, so it has no line.
+    const script = program.seen_only ? null : findScript(graphScripts(view), view.nodes[program.script].path);
+    if (script && script.text !== null) parts.push(...graphScript(view, script, [program.line]));
+  } else {
+    const script = view.selected === null ? null : findScript(graphScripts(view), view.selected);
+    parts = script === null ? [] : [...callers(view), ...graphScript(view, script, [])];
+    const node = view.nodes?.find(n => n.path === view.selected);
+    if (node?.seen_only) parts.push(el('p', 'meta', node.path), el('p', 'meta', SEEN_ONLY));
+    if (node?.found != null) parts.push(el('p', 'meta', 'Seen to run: ' + node.found), el('p', 'meta', FOUND));
   }
-  const script = view.selected === null ? null : findScript(view.scripts, view.selected);
-  const parts = script === null ? [] : scriptContents({ ...script, calls: [] });
-  const node = view.nodes?.find(n => n.path === view.selected);
-  if (node?.seen_only) parts.push(el('p', 'meta', node.path), el('p', 'meta', SEEN_ONLY));
-  if (node?.found != null) parts.push(el('p', 'meta', 'Seen to run: ' + node.found), el('p', 'meta', FOUND));
   update({}, panel, parts);
+  // Only once for each selection, or a new look would undo the user's scrolling.
+  const line = view.scroll ? panel.querySelector('mark') : null;
+  view.scroll = false;
+  if (!line) return;
+  const box = line.parentElement;
+  box.scrollTop = line.offsetTop - (box.clientHeight - line.offsetHeight) / 2;
+  line.scrollIntoView({ block: 'nearest' });
 }
 
 // Remembered, as it is a way of looking rather than something about one task.
@@ -1048,6 +1134,8 @@ function fillGraph(view, graph) {
   view.programs = programs;
   const { nodes, edges } = graph;
   view.nodes = nodes;
+  view.edges = edges;
+  view.chain = chain;
   // A graph of one box is opened to read it, so it is selected from the start,
   // once, so that it stays closed if closed.
   if (boxes === 1 && !view.picked && nodes.length) view.selected = nodes[0].path;
@@ -1106,6 +1194,7 @@ function fillGraph(view, graph) {
       for (const other of picture.querySelectorAll('.node')) {
         other.setAttribute('aria-pressed', other.dataset.path === view.selected);
       }
+      view.scroll = true;
       // The next look draws it again, with the same node selected.
       showSelected(view);
     };
@@ -1697,6 +1786,10 @@ async function refreshTask() {
     let graph;
     const graphAnswer = await fetch('/api/graph/' + view.id, { cache: 'no-store' });
     if (graphAnswer.ok) graph = await graphAnswer.json();
+    if (graph?.chain) {
+      const answer = await fetch('/api/chain/' + view.id, { cache: 'no-store' });
+      if (answer.ok) view.chainScripts = await answer.json();
+    }
     let usage;
     if (t.started_ms !== null) {
       await refreshProcesses(view);
@@ -1757,7 +1850,7 @@ $('task-log').addEventListener('scroll', () => { if (openTask) openTask.follow =
 
 function show(id) {
   if (openTask?.id === id) return;
-  openTask = id === null ? null : { id, read: 0, chars: 0, cut: '', done: false, busy: false, stale: false, follow: false, scripts: null, selected: null, levels: new Map([['r', 0]]), processAsk: 0, decoder: new TextDecoder() };
+  openTask = id === null ? null : { id, read: 0, chars: 0, cut: '', done: false, busy: false, stale: false, follow: false, scripts: null, chainScripts: null, scroll: false, selected: null, levels: new Map([['r', 0]]), processAsk: 0, decoder: new TextDecoder() };
   for (const part of ['task-head', 'task-resubmit', 'task-facts', 'task-log', 'task-log-note']) $(part).replaceChildren();
   $('task-resubmit').hidden = true;
   $('task-log').hidden = $('task-log-link').hidden = true;

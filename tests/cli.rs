@@ -1296,6 +1296,26 @@ fn a_chain_of_commands_has_a_box_for_each() {
     let called = boxes[2]["calls"].as_u64().unwrap() as usize;
     let path = graph["nodes"][called]["path"].as_str().unwrap();
     assert!(path.ends_with(script), "{graph}");
+
+    // The page reads the scripts of the boxes from here.
+    let mut stream = TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "GET /api/chain/{id} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let chain: serde_json::Value =
+        serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let lines: Vec<&str> = chain["text"].as_str().unwrap().split('\n').collect();
+    for command in boxes {
+        let number = command["line"].as_u64().unwrap() as usize;
+        assert_eq!(command["written"], lines[number - 1], "{chain}");
+    }
+    assert_eq!(chain["calls"][0]["path"], path, "{chain}");
+    // The copy from when the task started, and said to be.
+    assert_eq!(chain["calls"][0]["as_now"], false, "{chain}");
 }
 
 /// Processes that are over long before the next look at them all.

@@ -951,6 +951,7 @@ mod tests {
             as_now: false,
             calls,
             line: None,
+            again: Vec::new(),
             own_process: false,
         }
     }
@@ -2502,6 +2503,7 @@ mod seen_only_properties {
                 as_now: false,
                 calls: Vec::new(),
                 line: None,
+                again: Vec::new(),
                 own_process: false,
             };
             let tree = Tree {
@@ -2619,6 +2621,7 @@ mod program_properties {
                 as_now: false,
                 calls: Vec::new(),
                 line: None,
+                again: Vec::new(),
                 own_process: false,
             };
             let processes = processes

@@ -877,6 +877,7 @@ mod tests {
             as_now: false,
             calls,
             line: None,
+            again: Vec::new(),
             own_process: false,
         }
     }

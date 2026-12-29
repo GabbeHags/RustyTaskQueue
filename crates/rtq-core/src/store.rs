@@ -1312,6 +1312,7 @@ mod tests {
             as_now: false,
             calls: Vec::new(),
             line: None,
+            again: Vec::new(),
             own_process: false,
         };
         let file = FileCopy {

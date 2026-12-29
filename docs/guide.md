@@ -736,7 +736,8 @@ can differ from what you typed. Tasks added with an older version say
 
 When a task runs a script file, its view has a `Script graph` drop-down. The
 script is a box in it: select the box to read the script. The box of a graph
-with no other is selected from the start.
+with no other is selected from the start. Each line of a script has a number,
+which copying from it leaves out.
 The file is one of `.cmd`, `.bat`, `.ps1`, `.sh`, `.bash`, `.py` or `.js`, and
 is either run directly or given to `cmd /c`, PowerShell, `sh`, `bash`, `python`,
 `py` or `node`, with or without `--shell`.
@@ -790,6 +791,8 @@ page.
 
 In the `Script graph`, each script is a box, with a line to each script it
 calls; one that is called from several places is one box with several lines.
+Select a box to read the script. Above it is each script that calls it, with `▶`
+at the lines that do.
 Below a script are [the programs it runs](#the-programs-of-a-script).
 
 | State | What it means |
@@ -843,8 +846,9 @@ expected to take, as `est. 2m 10s`.
 
 Each line of a script that runs a program has a box of its own below the
 script's, whatever the program is, with its state and how long it ran. Select it
-to see the command line that was seen to run. Clear `Show programs` to see the
-scripts alone.
+to see the command line that was seen to run, and below that the whole script,
+with `▶` at the line of the box. A program that no script names has no line to
+mark. Clear `Show programs` to see the scripts alone.
 
 - Commands built into the shell, such as `echo`, `cd` or `Remove-Item`, and the
   functions of the scripts get no box. Neither do the processes that a program
@@ -871,7 +875,8 @@ scripts alone.
 A line such as `cargo clippy --all-targets && cargo test` has a `Command graph`,
 with a box for each command, in order. It is drawn for a `--shell` line and for
 the line given to `cmd /c` or `sh -c`. A command that calls a script has that
-script, with what it calls and runs, to the right of its box.
+script, with what it calls and runs, to the right of its box. Selecting a box
+shows the line with one command to each line, the one of the box marked.
 
 As each command runs only when the one before it succeeded, a command that is
 seen to run shows that all before it are `done`, even one that could not be seen.
