@@ -12,6 +12,15 @@ on:
 permissions:
   contents: read
 
+# What CI builds is thrown away, so build it for speed. The cache is keyed on
+# these, so they are set here for every job alike.
+env:
+  # No debug info: nothing runs a debugger, and a failed test still names the
+  # file and line. Tests build much faster and take less than half the space.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  # The release build only shows that it still builds.
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: 1
+
 # A new push to a pull request makes the run for the old one useless, so cancel
 # it. Each push to main has a group of its own and is never cancelled.
 concurrency:
