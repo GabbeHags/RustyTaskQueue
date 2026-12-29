@@ -1,0 +1,1365 @@
+//! The programs that the scripts of a task run: a box in the graph for each line
+//! that runs one, with the processes that are taken to be that line. Any program
+//! counts. A line is known by the words it has, so a variable stands for
+//! whatever was there when it ran.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::calls;
+use crate::graph::{self, Progress, Span};
+use crate::script::{self, Ctx, Dialect, OWN, builtin};
+use crate::wrappers;
+
+/// So that a script that runs very many programs still gives a graph that can
+/// be read. The rest of them share one box.
+const SHOWN: usize = 20;
+
+/// Stands for the `$` of a variable that PowerShell runs with `&`.
+const RUN: char = '\u{2}';
+/// Stands for a quoted text that PowerShell does not run.
+const TEXT: &str = "$_";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Program {
+    /// The script that runs it, as its place in the nodes of the graph.
+    pub script: usize,
+    /// The line of the script.
+    pub line: usize,
+    /// As the script has it.
+    pub written: String,
+    /// The last command line that was seen to run for it.
+    pub seen: Option<String>,
+    pub state: Progress,
+    /// How many times it was seen to run.
+    pub runs: u32,
+    pub ran_ms: Option<u64>,
+    /// Which processes are this line could not be told for certain.
+    pub guessed: bool,
+    /// How many further programs of the script this box stands for; 0 if it is
+    /// one of its own.
+    #[serde(default)]
+    pub more: u32,
+}
+
+/// One argument as a script has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Word {
+    Is(String),
+    /// Holds a variable among other text, so it is some one argument.
+    One,
+    /// Stands for as many arguments as there turn out to be, or none.
+    Any,
+}
+
+/// One line of a script that runs a program.
+#[derive(Clone, Debug)]
+struct Line {
+    number: usize,
+    written: String,
+    /// `None` when a variable says which program it is.
+    name: Option<String>,
+    args: Vec<Word>,
+    /// Where its processes are not seen.
+    elsewhere: bool,
+}
+
+/// What of one process matters here.
+pub(crate) struct Ran<'a> {
+    /// Its name as the system gives it, which is known even when the command
+    /// line is not.
+    pub name: &'a str,
+    pub command: &'a str,
+    pub span: Span,
+    /// The script that a process above it was started to run.
+    pub under: Option<usize>,
+}
+
+/// What the lines of one script need.
+pub(crate) struct Source<'a> {
+    pub path: &'a str,
+    pub text: Option<&'a str>,
+    /// How far the script itself has got.
+    pub state: Progress,
+}
+
+/// The names of the functions that the scripts define, which are not programs.
+fn functions(sources: &[Source]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for source in sources {
+        for line in source.text.iter().flat_map(|text| text.lines()) {
+            let mut words = line.split_whitespace();
+            let Some(first) = words.next() else {
+                continue;
+            };
+            if ["function", "filter"]
+                .iter()
+                .any(|k| first.eq_ignore_ascii_case(k))
+            {
+                if let Some(name) = words.next() {
+                    let name = name.split(['(', '{']).next().unwrap_or_default();
+                    names.insert(name.to_ascii_lowercase());
+                }
+            } else if let Some((name, rest)) = line.trim_start().split_once('(')
+                && rest.trim_start().starts_with(')')
+                && !name.trim_end().contains(char::is_whitespace)
+            {
+                names.insert(name.trim_end().to_ascii_lowercase());
+            }
+        }
+    }
+    names
+}
+
+/// Takes out of the lines of a script what `script::split` would take for
+/// commands and is none, such as the patterns of a `case`.
+struct Cleaner {
+    dialect: Dialect,
+    /// A quoted text that goes on in the next line.
+    quote: Option<char>,
+    /// The quoted text is one that is replaced.
+    dropping: bool,
+    /// A `case` of `sh` has not come to its `in`.
+    cased: bool,
+    /// How many `case` of `sh` are open, and whether a pattern comes next.
+    cases: usize,
+    pattern: bool,
+}
+
+impl Cleaner {
+    fn new(dialect: Dialect) -> Cleaner {
+        Cleaner {
+            dialect,
+            quote: None,
+            dropping: false,
+            cased: false,
+            cases: 0,
+            pattern: false,
+        }
+    }
+
+    /// Whether this ends `case x in`, after which come its patterns. The `x`
+    /// may hold a command of its own, as in `case $(uname) in`.
+    fn opens_case(&mut self, command: &str) -> bool {
+        let mut words = command.split_whitespace();
+        self.cased |= words.clone().next() == Some("case");
+        let opens = self.cased && words.next_back() == Some("in");
+        if opens {
+            self.cased = false;
+            self.cases += 1;
+            self.pattern = true;
+        }
+        opens
+    }
+
+    fn line(&mut self, line: &str) -> String {
+        let chars: Vec<char> = line.chars().collect();
+        let sh = self.dialect == Dialect::Sh;
+        let cmd = self.dialect == Dialect::Cmd;
+        let ps = self.dialect == Dialect::PowerShell;
+        let mut out = String::new();
+        // Where the current command starts in `out`, and what stood before it.
+        let mut start = 0;
+        let mut before = ' ';
+        // Parentheses that are only text, as after `echo`.
+        let mut literal = 0;
+        // What is left of a quoted text from the line before is no command.
+        let continued = self.quote.is_some();
+        self.dropping |= continued;
+        let mut at = 0;
+        while at < chars.len() {
+            let c = chars[at];
+            at += 1;
+            if let Some(quote) = self.quote {
+                let escaped = (sh && quote == '"' && c == '\\') || (ps && quote == '"' && c == '`');
+                if !self.dropping {
+                    out.push(c);
+                }
+                if escaped && at < chars.len() {
+                    if !self.dropping {
+                        out.push(chars[at]);
+                    }
+                    at += 1;
+                } else if c == quote {
+                    self.quote = None;
+                    self.dropping = false;
+                }
+                continue;
+            }
+            let command = out[start..].trim();
+            if self.pattern {
+                // The patterns of a `case` end in `)`, and `esac` ends them all.
+                if c == ')' {
+                    self.pattern = false;
+                    out.truncate(start);
+                    out.push(';');
+                    start = out.len();
+                } else {
+                    out.push(c);
+                    if out[start..].trim() == "esac" {
+                        self.pattern = false;
+                        self.cases = self.cases.saturating_sub(1);
+                    }
+                }
+                continue;
+            }
+            match c {
+                '"' | '\'' if !(cmd && c == '\'') => {
+                    self.quote = Some(c);
+                    // A text that starts a command is only printed or handed
+                    // on, unless `&` runs it.
+                    let assigned = command.starts_with('$') && command.ends_with('=');
+                    self.dropping = ps && (assigned || (command.is_empty() && before != '&'));
+                    if self.dropping {
+                        out.push_str(TEXT);
+                    } else {
+                        out.push(c);
+                    }
+                }
+                '#' if !cmd && (at == 1 || chars[at - 2].is_whitespace()) => break,
+                '`' if sh => {
+                    out.push(';');
+                    start = out.len();
+                }
+                '$' if ps && command.is_empty() && before == '&' => out.push(RUN),
+                '$' if sh && chars[at..].starts_with(&['(', '(']) => {
+                    at = after_closing(&chars, at, '(', ')');
+                    out.push_str(TEXT);
+                }
+                '(' if sh && command.is_empty() && chars.get(at) == Some(&'(') => {
+                    at = after_closing(&chars, at - 1, '(', ')');
+                }
+                '[' if sh && command.is_empty() && chars.get(at) == Some(&'[') => {
+                    at = after_closing(&chars, at - 1, '[', ']');
+                }
+                // The values of an array.
+                '(' if sh && command.ends_with('=') => at = after_closing(&chars, at - 1, '(', ')'),
+                // What a `for` goes through.
+                '(' if cmd && goes_through(command) => {
+                    at = after_closing(&chars, at - 1, '(', ')');
+                    while chars.get(at).is_some_and(|c| c.is_whitespace()) {
+                        at += 1;
+                    }
+                    let next = chars.get(at..at + 2).unwrap_or_default();
+                    if next.iter().collect::<String>().eq_ignore_ascii_case("do") {
+                        at += 2;
+                    }
+                    // The words of the `for` itself go.
+                    out.truncate(start);
+                }
+                '(' if cmd && prints(command) => {
+                    literal += 1;
+                    out.push(' ');
+                }
+                ')' if cmd && literal > 0 => {
+                    literal -= 1;
+                    out.push(' ');
+                }
+                '<' | '>' => {
+                    // The number of the stream is not an argument.
+                    let digits = out.trim_end_matches(|c: char| c.is_ascii_digit());
+                    if digits.len() < out.len() && digits.ends_with(char::is_whitespace) {
+                        out.truncate(digits.len());
+                    }
+                    out.push(c);
+                    // `>&1` names a stream, and ends no command.
+                    if chars.get(at) == Some(&'&') {
+                        at += 1;
+                    }
+                }
+                '&' | '|' | '(' | ')' | '{' | '}' | ';' => {
+                    let ends = match c {
+                        ';' => !cmd,
+                        '{' | '}' => ps,
+                        _ => true,
+                    };
+                    out.push(c);
+                    if ends {
+                        if sh && self.cases > 0 && c == ';' && chars.get(at) == Some(&';') {
+                            self.pattern = true;
+                            at += 1;
+                            out.push(';');
+                        }
+                        (start, before) = (out.len(), c);
+                    }
+                }
+                _ => {
+                    out.push(c);
+                    if sh && c.is_whitespace() && self.opens_case(&out[start..]) {
+                        out.truncate(start);
+                    }
+                }
+            }
+        }
+        // `case x in` at the end of its line.
+        if sh && self.opens_case(&out[start..]) {
+            out.truncate(start);
+        }
+        // A quote does not go on to the next line of a batch file.
+        if cmd {
+            self.quote = None;
+        }
+        // Closed here, and what it goes on to hold is not known.
+        if let Some(quote) = self.quote
+            && !self.dropping
+        {
+            out.push_str(TEXT);
+            out.push(quote);
+        }
+        out
+    }
+}
+
+/// The place after the bracket that closes the one at `from`, or the end.
+fn after_closing(chars: &[char], from: usize, open: char, close: char) -> usize {
+    let mut depth = 0;
+    for (at, &c) in chars.iter().enumerate().skip(from) {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return at + 1;
+            }
+        }
+    }
+    chars.len()
+}
+
+/// Whether a command of a batch file only takes its parentheses as text.
+fn prints(command: &str) -> bool {
+    command.split_whitespace().any(|word| {
+        let word = word.trim_start_matches('@').to_ascii_lowercase();
+        matches!(word.as_str(), "echo" | "set" | "title")
+    })
+}
+
+fn goes_through(command: &str) -> bool {
+    let mut words = command.split_whitespace();
+    let starts = words.any(|w| w.trim_start_matches('@').eq_ignore_ascii_case("for"));
+    starts
+        && command
+            .split_whitespace()
+            .next_back()
+            .is_some_and(|w| w.eq_ignore_ascii_case("in"))
+}
+
+/// Words that are built into a shell, beyond those that matter for how far a
+/// script has got.
+fn built_in(word: &str, dialect: Dialect) -> bool {
+    let word = word.to_ascii_lowercase();
+    if builtin(&word, dialect) {
+        return true;
+    }
+    match dialect {
+        // `cd/d x` and `echo/` are the built-ins themselves.
+        Dialect::Cmd => word
+            .split_once(['/', '.', ':', '+', '\\'])
+            .is_some_and(|(start, _)| ["cd", "chdir", "echo", "dir"].contains(&start)),
+        Dialect::PowerShell => {
+            const OWN_WORDS: &[&str] = &[
+                "%",
+                "?",
+                "ac",
+                "asnp",
+                "begin",
+                "cat",
+                "chdir",
+                "class",
+                "clc",
+                "clear",
+                "clhy",
+                "cli",
+                "clp",
+                "cls",
+                "clv",
+                "compare",
+                "copy",
+                "cp",
+                "cpi",
+                "cvpa",
+                "data",
+                "del",
+                "diff",
+                "dir",
+                "do",
+                "dynamicparam",
+                "end",
+                "enum",
+                "epal",
+                "erase",
+                "filter",
+                "fl",
+                "ft",
+                "fw",
+                "gal",
+                "gc",
+                "gci",
+                "gcm",
+                "gl",
+                "gm",
+                "gp",
+                "gps",
+                "gsv",
+                "gv",
+                "h",
+                "history",
+                "icm",
+                "iex",
+                "ihy",
+                "ii",
+                "ipmo",
+                "irm",
+                "iwr",
+                "kill",
+                "ls",
+                "man",
+                "md",
+                "measure",
+                "mi",
+                "mkdir",
+                "mount",
+                "move",
+                "mv",
+                "ni",
+                "process",
+                "ps",
+                "pwd",
+                "r",
+                "rd",
+                "ren",
+                "ri",
+                "rm",
+                "rmdir",
+                "rni",
+                "sal",
+                "saps",
+                "sc",
+                "select",
+                "set",
+                "sl",
+                "sleep",
+                "sls",
+                "sort",
+                "static",
+                "sv",
+                "tee",
+                "trap",
+                "type",
+                "until",
+                "using",
+                "where",
+                "write",
+            ];
+            const VERBS: &[&str] = &[
+                "approve",
+                "assert",
+                "backup",
+                "checkpoint",
+                "close",
+                "compress",
+                "confirm",
+                "connect",
+                "convert",
+                "debug",
+                "disable",
+                "disconnect",
+                "dismount",
+                "enable",
+                "enter",
+                "exit",
+                "expand",
+                "find",
+                "format",
+                "grant",
+                "group",
+                "hide",
+                "initialize",
+                "install",
+                "limit",
+                "lock",
+                "merge",
+                "mount",
+                "open",
+                "optimize",
+                "ping",
+                "protect",
+                "publish",
+                "receive",
+                "register",
+                "repair",
+                "request",
+                "reset",
+                "restart",
+                "restore",
+                "resume",
+                "revoke",
+                "save",
+                "search",
+                "send",
+                "show",
+                "skip",
+                "step",
+                "submit",
+                "suspend",
+                "switch",
+                "sync",
+                "tee",
+                "trace",
+                "unblock",
+                "uninstall",
+                "unlock",
+                "unprotect",
+                "unpublish",
+                "unregister",
+                "update",
+                "use",
+                "watch",
+            ];
+            // A command of PowerShell has a noun that starts with a capital,
+            // where a program such as `git-lfs` seldom has one.
+            OWN_WORDS.contains(&word.as_str())
+                || word
+                    .split_once('-')
+                    .is_some_and(|(verb, _)| VERBS.contains(&verb) && !word.contains('.'))
+        }
+        _ => [
+            "((", "alias", "bg", "break", "builtin", "command", "continue", "declare", "disown",
+            "enum", "fg", "getopts", "hash", "jobs", "kill", "let", "mapfile", "readonly", "shopt",
+            "suspend", "times", "type", "typeset", "ulimit", "umask", "unalias",
+        ]
+        .contains(&word.as_str()),
+    }
+}
+
+/// An argument of a line, as far as the line says what it is.
+fn word(word: &str, dialect: Dialect, folder: &str) -> Word {
+    if word == "\"\"" {
+        return Word::Is(String::new());
+    }
+    let word = word.replace(OWN, folder).replace(RUN, "$");
+    let holds = match dialect {
+        Dialect::Cmd => word.contains('%') || word.matches('!').count() > 1,
+        Dialect::PowerShell => {
+            // `@name` gives the values of a list as arguments of their own.
+            let splat = word.strip_prefix('@').is_some_and(|name| {
+                !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+            });
+            if splat {
+                return Word::Any;
+            }
+            word.contains('$')
+        }
+        // Names that the shell puts in the place of a pattern.
+        _ if word.contains(['*', '?']) => return Word::Any,
+        _ => word.contains('$'),
+    };
+    let whole = match dialect {
+        Dialect::Cmd => {
+            word.starts_with(['%', '!']) && (word.ends_with(['%', '!', '*']) || word.len() <= 3)
+        }
+        _ => word.starts_with('$') && word != TEXT,
+    };
+    match (holds, whole) {
+        (false, _) => Word::Is(word),
+        (true, true) => Word::Any,
+        (true, false) => Word::One,
+    }
+}
+
+/// A command line as it can be read, with quotes where a word needs them.
+fn written(words: &[String], folder: &str) -> String {
+    let words: Vec<String> = words
+        .iter()
+        .map(|w| {
+            let w = w.replace(OWN, folder).replace(RUN, "$").replace(TEXT, "…");
+            if w.contains(char::is_whitespace) {
+                format!("\"{w}\"")
+            } else {
+                w
+            }
+        })
+        .collect();
+    words.join(" ")
+}
+
+/// The lines of one script that run a program.
+fn read(source: &Source, ctx: &Ctx, functions: &HashSet<String>) -> Vec<Line> {
+    let mut found = Vec::new();
+    let path = Path::new(source.path);
+    let Some(text) = source.text else {
+        return found;
+    };
+    let Some(dialect) = calls::language(path, text) else {
+        return found;
+    };
+    let folder = path.parent().unwrap_or(Path::new("")).display().to_string();
+    let mut ctx = ctx.clone();
+    ctx.own = path.parent().map(Path::to_path_buf);
+    let mut cleaner = Cleaner::new(dialect);
+    // What the parameters of a PowerShell script hold is no command.
+    let mut parameters = 0i32;
+    for (number, line) in calls::numbered_lines(text, dialect) {
+        let line = cleaner.line(&line);
+        let opens = line.trim_start().to_ascii_lowercase().starts_with("param");
+        if dialect == Dialect::PowerShell && (parameters > 0 || opens) {
+            parameters += line.matches('(').count() as i32;
+            parameters -= line.matches(')').count() as i32;
+            continue;
+        }
+        for mut words in calls::statements(&line, dialect) {
+            if words[0]
+                .trim_start_matches('@')
+                .eq_ignore_ascii_case("call")
+            {
+                words.remove(0);
+            }
+            if dialect == Dialect::Sh {
+                let before = words
+                    .iter()
+                    .take_while(|w| *w == "exec" || graph::assignment(w))
+                    .count();
+                words.drain(..before);
+            }
+            // A script has a box of its own.
+            if words.is_empty() || script::in_words(&words, dialect, &ctx).is_some() {
+                continue;
+            }
+            let inner = wrappers::inner(&words, dialect);
+            let mut words = inner.words;
+            if inner.more {
+                words.push("$@".into());
+            }
+            let Some(first) = words.first() else {
+                continue;
+            };
+            let first = first.trim_start_matches('@').to_string();
+            let variable = match dialect {
+                Dialect::Cmd => first.matches('%').count() > 1 || first.matches('!').count() > 1,
+                Dialect::PowerShell => first.starts_with(RUN),
+                _ => first.starts_with('$') && first.len() > 1,
+            };
+            // The folder of a program may be a variable while its name is not.
+            let name = graph::program(&first.replace(OWN, &folder).replace(RUN, "$"));
+            let unknown = variable && name.contains(['$', '%', '!']);
+            if !unknown {
+                // A name before `=` is a key of a table in PowerShell.
+                let key = words.get(1).is_some_and(|w| w == "=" || w == "+=");
+                let label = dialect == Dialect::Cmd && first.starts_with(':');
+                let marks: &[char] = match dialect {
+                    Dialect::PowerShell => &['$', '-', '+', '=', '[', '@', '.', ',', RUN],
+                    _ => &['$', '-', '+', '=', '[', '%', '{', '}'],
+                };
+                let named = name.chars().any(char::is_alphabetic)
+                    && !name.ends_with([',', '=', ':'])
+                    && (variable || !first.starts_with(marks) || first.starts_with(".\\"))
+                    && !first.starts_with(['-', '+', '=', '[']);
+                if key
+                    || label
+                    || !named
+                    || first.contains('=')
+                    || built_in(&first, dialect)
+                    || functions.contains(&first.to_ascii_lowercase())
+                {
+                    continue;
+                }
+            }
+            words[0] = first;
+            found.push(Line {
+                number,
+                written: written(&words, &folder),
+                name: (!unknown).then_some(name),
+                args: words[1..]
+                    .iter()
+                    .map(|w| word(w, dialect, &folder))
+                    .collect(),
+                elsewhere: inner.elsewhere,
+            });
+        }
+    }
+    found
+}
+
+/// Whether some arguments can be what a line says.
+fn matches(pattern: &[Word], args: &[String]) -> bool {
+    let same = |a: &str, b: &str| a == b || a.replace('\\', "/") == b.replace('\\', "/");
+    // For each number of arguments: whether the words so far can be those.
+    let mut can = vec![false; args.len() + 1];
+    can[0] = true;
+    for word in pattern {
+        let mut next = vec![false; args.len() + 1];
+        match word {
+            Word::Any => {
+                let mut any = false;
+                for (next, &can) in next.iter_mut().zip(&can) {
+                    any |= can;
+                    *next = any;
+                }
+            }
+            Word::One => next[1..].copy_from_slice(&can[..args.len()]),
+            Word::Is(text) => {
+                for (at, arg) in args.iter().enumerate() {
+                    next[at + 1] = can[at] && same(text, arg);
+                }
+            }
+        }
+        can = next;
+    }
+    can[args.len()]
+}
+
+/// The batch file that a `cmd` was started to run, with its arguments.
+pub(crate) fn batch_file(line: &str) -> Option<Vec<String>> {
+    let first = graph::arguments(line).into_iter().next()?;
+    if graph::program(&first) != "cmd" {
+        return None;
+    }
+    let at = line.to_ascii_lowercase().find("/c ")?;
+    let mut rest = line[at + 3..].trim();
+    // Quotes around the whole, as Windows puts them.
+    if rest.starts_with("\"\"") && rest.ends_with('"') {
+        rest = &rest[1..rest.len() - 1];
+    }
+    let words = graph::arguments(rest);
+    let file = words.first()?.to_ascii_lowercase();
+    (file.ends_with(".cmd") || file.ends_with(".bat")).then_some(words)
+}
+
+/// A command line as the program's name and arguments. A program that is a batch
+/// file, such as `npm`, is run by a `cmd` of its own, and counts as itself.
+fn command(line: &str) -> Vec<String> {
+    let batch = batch_file(line);
+    let is_batch = batch.is_some();
+    let mut words = batch.unwrap_or_else(|| graph::arguments(line));
+    if let Some(first) = words.first_mut() {
+        *first = graph::program(first);
+        if is_batch {
+            first.truncate(first.len() - ".cmd".len());
+        }
+    }
+    words
+}
+
+#[derive(Default)]
+struct Found {
+    spans: Vec<Span>,
+    seen: Option<String>,
+    guessed: bool,
+    /// Something was seen that may or may not have been this line.
+    maybe: bool,
+}
+
+/// Gives each process to the line that it is taken to be.
+fn assign(lines: &[(usize, Line)], processes: &[Ran]) -> Vec<Found> {
+    let mut found: Vec<Found> = lines.iter().map(|_| Found::default()).collect();
+    // The line of each script that was last seen to run.
+    let mut last = std::collections::HashMap::new();
+    for process in processes {
+        let words = command(process.command);
+        let name = match words.first() {
+            Some(first) => first.clone(),
+            None => graph::program(process.name),
+        };
+        let mut candidates: Vec<usize> = (0..lines.len())
+            .filter(|&i| lines[i].1.name.as_deref() == Some(&name) && !lines[i].1.elsewhere)
+            .collect();
+        // What runs under another script's process is that script's.
+        if let Some(under) = process.under
+            && candidates.iter().any(|&i| lines[i].0 == under)
+        {
+            candidates.retain(|&i| lines[i].0 == under);
+        }
+        let fitting: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|&i| !words.is_empty() && matches(&lines[i].1.args, &words[1..]))
+            .collect();
+        // The line that says the most about its arguments.
+        let said = |i: usize| {
+            let args = &lines[i].1.args;
+            args.iter().filter(|w| matches!(w, Word::Is(_))).count()
+        };
+        let most = fitting.iter().map(|&i| said(i)).max();
+        let best: Vec<usize> = fitting
+            .into_iter()
+            .filter(|&i| Some(said(i)) == most)
+            .collect();
+        let scripts: HashSet<usize> = best.iter().map(|&i| lines[i].0).collect();
+        if scripts.len() != 1 {
+            for i in candidates {
+                found[i].maybe = true;
+            }
+            continue;
+        }
+        // Lines that read the same are taken to run in the order they stand.
+        let script = lines[best[0]].0;
+        let line = best
+            .iter()
+            .copied()
+            .find(|&i| found[i].spans.is_empty())
+            .or_else(|| {
+                let after = last.get(&script).copied().unwrap_or(0);
+                best.iter().copied().find(|&i| i >= after)
+            })
+            .unwrap_or(best[0]);
+        last.insert(script, line);
+        let open = lines[line].1.args.iter().any(|w| !matches!(w, Word::Is(_)));
+        let here = &mut found[line];
+        here.guessed |= best.len() > 1 || (open && most == Some(0));
+        here.spans.push(process.span);
+        here.seen = Some(process.command.to_string());
+    }
+    found
+}
+
+/// Where the task has got to, as far as it matters to a box.
+pub(crate) struct Progressed {
+    pub queued: bool,
+    pub running: bool,
+    pub started: bool,
+    /// Processes may be missing from the record.
+    pub gaps: bool,
+    pub now: u64,
+}
+
+/// A box for each line of the scripts that runs a program.
+pub(crate) fn boxes(
+    sources: &[Source],
+    ctx: &Ctx,
+    processes: &[Ran],
+    task: &Progressed,
+) -> Vec<Program> {
+    let names = functions(sources);
+    let lines: Vec<(usize, Line)> = sources
+        .iter()
+        .enumerate()
+        .flat_map(|(script, source)| {
+            read(source, ctx, &names)
+                .into_iter()
+                .map(move |line| (script, line))
+        })
+        .collect();
+    let found = assign(&lines, processes);
+    let programs: Vec<(Program, Vec<Span>)> = lines
+        .iter()
+        .zip(found)
+        .enumerate()
+        .map(|(i, ((script, line), here))| {
+            let passed = || {
+                // In the same script, a later line has run.
+                lines
+                    .iter()
+                    .enumerate()
+                    .skip(i + 1)
+                    .any(|(_, (other, _))| other == script)
+            };
+            let state = if task.queued {
+                Progress::NotStarted
+            } else if !here.spans.is_empty() {
+                if task.running && here.spans.iter().any(|s| s.1.is_none()) {
+                    Progress::Running
+                } else {
+                    Progress::Done
+                }
+            } else if !task.started || sources[*script].state == Progress::Skipped {
+                Progress::Skipped
+            } else if line.name.is_none() || line.elsewhere || here.maybe {
+                Progress::Unknown
+            } else if task.running {
+                if sources[*script].state == Progress::Done && passed() {
+                    Progress::Unknown
+                } else {
+                    Progress::NotStarted
+                }
+            } else if task.gaps {
+                Progress::Unknown
+            } else {
+                Progress::Skipped
+            };
+            let ran_ms =
+                (!here.spans.is_empty()).then(|| graph::covered(here.spans.clone(), task.now));
+            let program = Program {
+                script: *script,
+                line: line.number,
+                written: line.written.clone(),
+                seen: here.seen,
+                state,
+                runs: here.spans.len() as u32,
+                ran_ms,
+                guessed: here.guessed,
+                more: 0,
+            };
+            (program, here.spans)
+        })
+        .collect();
+    fold(programs, task.now)
+}
+
+/// Leaves at most `SHOWN` boxes to each script: what runs, then what took the
+/// longest, then what comes first. The others share the last box.
+fn fold(programs: Vec<(Program, Vec<Span>)>, now: u64) -> Vec<Program> {
+    let mut shown = Vec::new();
+    let mut rest = programs;
+    while let Some(script) = rest.first().map(|p| p.0.script) {
+        let (mut here, others): (Vec<_>, Vec<_>) =
+            rest.into_iter().partition(|p| p.0.script == script);
+        rest = others;
+        if here.len() <= SHOWN {
+            shown.extend(here.into_iter().map(|p| p.0));
+            continue;
+        }
+        let mut order: Vec<usize> = (0..here.len()).collect();
+        order.sort_by_key(|&i| {
+            let p = &here[i].0;
+            let running = p.state != Progress::Running;
+            (running, std::cmp::Reverse(p.ran_ms), i)
+        });
+        let kept: HashSet<usize> = order.into_iter().take(SHOWN - 1).collect();
+        let mut at = 0;
+        let mut folded = Vec::new();
+        here.retain(|p| {
+            let keep = kept.contains(&at);
+            at += 1;
+            if !keep {
+                folded.push(p.clone());
+            }
+            keep
+        });
+        shown.extend(here.into_iter().map(|p| p.0));
+        let state = folded[0].0.state;
+        let state = if folded.iter().any(|p| p.0.state == Progress::Running) {
+            Progress::Running
+        } else if folded.iter().all(|p| p.0.state == state) {
+            state
+        } else {
+            Progress::Unknown
+        };
+        let spans: Vec<Span> = folded.iter().flat_map(|p| p.1.clone()).collect();
+        shown.push(Program {
+            script,
+            line: folded[0].0.line,
+            written: format!("{} more programs", folded.len()),
+            seen: None,
+            state,
+            runs: folded.iter().map(|p| p.0.runs).sum(),
+            ran_ms: (!spans.is_empty()).then(|| graph::covered(spans, now)),
+            guessed: folded.iter().any(|p| p.0.guessed),
+            more: folded.len() as u32,
+        });
+    }
+    shown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Spec;
+
+    fn source<'a>(path: &'a str, text: &'a str) -> Source<'a> {
+        Source {
+            path,
+            text: Some(text),
+            state: Progress::Done,
+        }
+    }
+
+    /// What each program box of one script says it runs.
+    fn read_from(path: &str, text: &str) -> Vec<String> {
+        let source = source(path, text);
+        let names = functions(std::slice::from_ref(&source));
+        read(&source, &script::context(&Spec::default()), &names)
+            .into_iter()
+            .map(|line| line.written)
+            .collect()
+    }
+
+    fn ran(command: &str, start: u64, end: u64) -> Ran<'_> {
+        Ran {
+            name: command.split(' ').next().unwrap(),
+            command,
+            span: (start, Some(end)),
+            under: None,
+        }
+    }
+
+    const ENDED: Progressed = Progressed {
+        queued: false,
+        running: false,
+        started: true,
+        gaps: false,
+        now: 100,
+    };
+
+    fn found(sources: &[Source], processes: &[Ran], task: &Progressed) -> Vec<Program> {
+        boxes(sources, &script::context(&Spec::default()), processes, task)
+    }
+
+    fn states(programs: &[Program]) -> Vec<(Progress, u32)> {
+        programs.iter().map(|p| (p.state, p.runs)).collect()
+    }
+
+    #[test]
+    fn a_batch_file_runs_programs() {
+        let text = "@echo off\n\
+                    setlocal\n\
+                    set X=(1)\n\
+                    echo building (release)\n\
+                    cd/d sub\n\
+                    cmake -B build\n\
+                    if exist x (ninja -C build) else (ctest)\n\
+                    for %%f in (a.txt b.txt) do tool %%f\n\
+                    echo x && never-heard-of /q 2>nul\n\
+                    %PYTHON% x.py\n\
+                    \"%TOOLS%\\nasm.exe\" a.asm >&2\n\
+                    :end\n\
+                    goto :eof\n\
+                    call other.cmd\n";
+        assert_eq!(
+            read_from("job.cmd", text),
+            [
+                "cmake -B build",
+                "ninja -C build",
+                "ctest",
+                "tool %%f",
+                "never-heard-of /q",
+                "%PYTHON% x.py",
+                if cfg!(windows) {
+                    "%TOOLS%\\nasm.exe a.asm"
+                } else {
+                    "%TOOLS%/nasm.exe a.asm"
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_powershell_script_runs_programs() {
+        let text = "param(\n  [string]$Name = (hostname),\n  $x\n)\n\
+                    $ErrorActionPreference = 'Stop'\n\
+                    $box = Join-Path ([IO.Path]::GetTempPath()) \"box-$PID\"\n\
+                    $status = 1\n\
+                    $env:HOME = \"$box\\home\"\n\
+                    $list = @('a', 'b')\n\
+                    'text'\n\
+                    function Build { cargo build }\n\
+                    Build\n\
+                    if (-not ($args -match '^--(list|baseline)($|=)')) {\n\
+                    \x20 git add --all\n\
+                    \x20 $state = git write-tree\n\
+                    \x20 $extra += '--timeout', '60'\n\
+                    }\n\
+                    cargo mutants --workspace @extra @args\n\
+                    & $tool go\n\
+                    & \"C:\\x y\\my-tool.exe\" go\n\
+                    mkdir out\n\
+                    Get-ChildItem | Where-Object { $_.Length -gt 0 }\n\
+                    Format-Table\n\
+                    git-lfs pull\n";
+        assert_eq!(
+            read_from("job.ps1", text),
+            [
+                "cargo build",
+                "git add --all",
+                "git write-tree",
+                "cargo mutants --workspace @extra @args",
+                "$tool go",
+                if cfg!(windows) {
+                    "\"C:\\x y\\my-tool.exe\" go"
+                } else {
+                    "\"C:/x y/my-tool.exe\" go"
+                },
+                "git-lfs pull",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_shell_script_runs_programs() {
+        let text = "#!/bin/sh\n\
+                    set -e\n\
+                    extra=(--baseline skip)\n\
+                    n=$((n + 1))\n\
+                    ((n++))\n\
+                    [[ -n $x && -n $y ]] || exit 1\n\
+                    build() {\n  make -j4\n}\n\
+                    build\n\
+                    case \" $* \" in\n\
+                    \x20 *\" -t \"* | *\" --timeout\"[\\ =]*) ;;\n\
+                    \x20 b) cmake . ;;\n\
+                    \x20 *) ctest ;;\n\
+                    esac\n\
+                    case $x in a) ninja ;; esac\n\
+                    case $(uname) in\n\
+                    \x20 Darwin) x=1 ;;\n\
+                    esac\n\
+                    echo \"one\n two\"\n\
+                    state=`git write-tree`\n\
+                    \"$CARGO\" build\n\
+                    cargo mutants ${extra[@]+\"${extra[@]}\"} \"$@\" 2>&1 | tee log\n\
+                    mkdir -p target\n\
+                    readonly x\n";
+        assert_eq!(
+            read_from("job.sh", text),
+            [
+                "make -j4",
+                "cmake .",
+                "ctest",
+                "ninja",
+                "uname",
+                "git write-tree",
+                "$CARGO build",
+                "cargo mutants ${extra[@]+${extra[@]}} $@",
+                "tee log",
+                "mkdir -p target",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_variable_stands_for_what_was_there() {
+        let sources = [source(
+            "job.ps1",
+            "cargo mutants --in=$dir @extra @args\ncargo test $name\n",
+        )];
+        let processes = [
+            ran("cargo mutants --in=x -j 4", 10, 20),
+            ran("cargo test one", 20, 50),
+            ran("cargo test one two", 50, 60),
+        ];
+        let programs = found(&sources, &processes, &ENDED);
+        // A variable may hold several words, or none.
+        assert_eq!(
+            states(&programs),
+            [(Progress::Done, 1), (Progress::Done, 2)]
+        );
+        assert_eq!(programs[0].ran_ms, Some(10));
+        assert_eq!(
+            programs[0].seen.as_deref(),
+            Some("cargo mutants --in=x -j 4")
+        );
+        assert!(!programs[0].guessed);
+        // With other arguments than the line can give, it cannot be told.
+        let other = [ran("cargo build", 10, 20)];
+        let programs = found(&sources, &other, &ENDED);
+        assert_eq!(
+            states(&programs),
+            [(Progress::Unknown, 0), (Progress::Unknown, 0)]
+        );
+    }
+
+    #[test]
+    fn a_line_that_says_little_is_guessed() {
+        let sources = [source("job.sh", "tool \"$@\"\n")];
+        let programs = found(&sources, &[ran("tool a b", 0, 1)], &ENDED);
+        assert_eq!(states(&programs), [(Progress::Done, 1)]);
+        assert!(programs[0].guessed);
+    }
+
+    #[test]
+    fn equal_lines_take_their_turns() {
+        let sources = [source("job.sh", "make\nmake\n")];
+        let programs = found(&sources, &[ran("make", 0, 1)], &ENDED);
+        assert_eq!(
+            states(&programs),
+            [(Progress::Done, 1), (Progress::Skipped, 0)]
+        );
+        assert!(programs[0].guessed);
+        let processes = [ran("make", 0, 1), ran("make", 1, 3), ran("make", 3, 6)];
+        let programs = found(&sources, &processes, &ENDED);
+        assert_eq!(
+            states(&programs),
+            [(Progress::Done, 1), (Progress::Done, 2)]
+        );
+        assert_eq!(programs[1].ran_ms, Some(5));
+    }
+
+    #[test]
+    fn scripts_with_the_same_line_need_to_be_told_apart() {
+        let sources = [source("a.sh", "make\n"), source("b.sh", "make\n")];
+        let programs = found(&sources, &[ran("make", 0, 1)], &ENDED);
+        assert_eq!(
+            states(&programs),
+            [(Progress::Unknown, 0), (Progress::Unknown, 0)]
+        );
+        let under = Ran {
+            under: Some(1),
+            ..ran("make", 0, 1)
+        };
+        let programs = found(&sources, &[under], &ENDED);
+        assert_eq!(
+            states(&programs),
+            [(Progress::Skipped, 0), (Progress::Done, 1)]
+        );
+    }
+
+    #[test]
+    fn what_has_not_run_depends_on_the_task() {
+        let text = "one\ntwo\nthree\n";
+        let task = |queued, running, started, gaps| Progressed {
+            queued,
+            running,
+            started,
+            gaps,
+            now: 30,
+        };
+        let state = |source_state, processes: &[Ran], task: &Progressed| {
+            let sources = [Source {
+                state: source_state,
+                ..source("job.sh", text)
+            }];
+            let programs = found(&sources, processes, task);
+            programs.iter().map(|p| p.state).collect::<Vec<_>>()
+        };
+        use Progress::{Done, NotStarted, Running, Skipped, Unknown};
+        let two = [Ran {
+            span: (10, None),
+            ..ran("two", 0, 0)
+        }];
+        assert_eq!(
+            state(Done, &[], &task(true, false, false, true)),
+            [NotStarted; 3]
+        );
+        assert_eq!(
+            state(Done, &[], &task(false, false, false, true)),
+            [Skipped; 3]
+        );
+        assert_eq!(
+            state(Skipped, &[], &task(false, true, true, false)),
+            [Skipped; 3]
+        );
+        assert_eq!(
+            state(Done, &two, &task(false, true, true, false)),
+            [Unknown, Running, NotStarted]
+        );
+        assert_eq!(
+            state(Running, &two, &task(false, true, true, false)),
+            [NotStarted, Running, NotStarted]
+        );
+        assert_eq!(
+            state(Done, &[], &task(false, false, true, true)),
+            [Unknown; 3]
+        );
+        let ended = [ran("two", 10, 20)];
+        assert_eq!(
+            state(Done, &ended, &task(false, true, true, false)),
+            [Unknown, Done, NotStarted]
+        );
+    }
+
+    #[test]
+    fn a_batch_file_of_a_program_counts_as_the_program() {
+        let sources = [source("job.ps1", "npm install\n")];
+        let shim = Ran {
+            name: "cmd.exe",
+            ..ran(
+                r#"C:\Windows\cmd.exe /d /s /c ""C:\Program Files\nodejs\npm.cmd" install""#,
+                0,
+                1,
+            )
+        };
+        let programs = found(&sources, &[shim], &ENDED);
+        assert_eq!(states(&programs), [(Progress::Done, 1)]);
+        assert_eq!(command("cmd /c echo x"), ["cmd", "/c", "echo", "x"]);
+    }
+
+    #[test]
+    fn a_process_that_could_not_be_read_leaves_it_unknown() {
+        let sources = [source("job.sh", "make all\nninja\n")];
+        let unread = Ran {
+            name: "make",
+            ..ran("", 0, 1)
+        };
+        let programs = found(&sources, &[unread], &ENDED);
+        assert_eq!(
+            states(&programs),
+            [(Progress::Unknown, 0), (Progress::Skipped, 0)]
+        );
+    }
+
+    #[test]
+    fn many_programs_share_the_last_box() {
+        let text: String = (0..30).map(|i| format!("tool{i}\n")).collect();
+        let sources = [source("job.sh", &text), source("b.sh", "make\n")];
+        let processes = [ran("tool29", 0, 5), ran("tool28", 5, 7)];
+        let programs = found(&sources, &processes, &ENDED);
+        assert_eq!(programs.len(), SHOWN + 1);
+        // Those that ran are kept, and all stay in the order of their lines.
+        assert!(programs[..SHOWN - 1].is_sorted_by_key(|p| p.line));
+        assert!(programs.iter().any(|p| p.written == "tool29"));
+        assert!(programs.iter().any(|p| p.written == "tool28"));
+        let rest = &programs[SHOWN - 1];
+        assert_eq!(rest.more, 30 - (SHOWN as u32 - 1));
+        assert_eq!(rest.written, "11 more programs");
+        assert_eq!(
+            (rest.state, rest.runs, rest.ran_ms),
+            (Progress::Skipped, 0, None)
+        );
+        assert_eq!(programs[SHOWN].written, "make");
+
+        let text: String = (0..SHOWN).map(|i| format!("tool{i}\n")).collect();
+        let programs = found(&[source("job.sh", &text)], &[], &ENDED);
+        assert_eq!(programs.len(), SHOWN);
+        assert!(programs.iter().all(|p| p.more == 0));
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::{Cleaner, Word, matches};
+    use crate::script::Dialect;
+
+    const PIECES: &[&str] = &[
+        "a", "echo ", "for ", "in ", "case ", "esac", "param", " ", "\n", "\"", "'", "`", "\\",
+        "#", "$", "(", ")", "((", "[[", "]]", "{", "}", "&", "|", ";", ";;", "<", ">", "1", "=",
+    ];
+
+    proptest! {
+        #[test]
+        fn any_script_is_cleaned(text in crate::testing::text(PIECES)) {
+            for dialect in [Dialect::Cmd, Dialect::PowerShell, Dialect::Sh] {
+                let mut cleaner = Cleaner::new(dialect);
+                for line in text.lines() {
+                    cleaner.line(line);
+                }
+            }
+        }
+
+        /// Whatever stood where a variable is, the line still fits.
+        #[test]
+        fn a_line_fits_what_it_can_have_run(
+            parts in proptest::collection::vec(
+                ("[a-c]{0,2}", proptest::collection::vec("[a-c]{0,2}", 0..3), 0..3u8),
+                0..6,
+            ),
+        ) {
+            let mut pattern = Vec::new();
+            let mut args = Vec::new();
+            for (text, given, kind) in parts {
+                match kind {
+                    0 => {
+                        args.push(text.clone());
+                        pattern.push(Word::Is(text));
+                    }
+                    1 => {
+                        args.push(text);
+                        pattern.push(Word::One);
+                    }
+                    _ => {
+                        args.extend(given);
+                        pattern.push(Word::Any);
+                    }
+                }
+            }
+            prop_assert!(matches(&pattern, &args));
+            // One argument more than a line without open ends can take.
+            if !pattern.contains(&Word::Any) {
+                args.push("d".into());
+                prop_assert!(!matches(&pattern, &args));
+            }
+        }
+    }
+}

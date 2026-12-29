@@ -77,7 +77,8 @@ Variables in a `.rtq.env` file in that folder or above are added to it, and a
 [env files](docs/guide.md#env-files). A
 script is read when its task starts, not when it is submitted, so do not reuse a
 temporary script's file name for another task. The web page shows that script and
-the scripts it calls, with a graph of how far the task has got through them, and
+the scripts it calls, with a graph of how far the task has got through them and
+the programs they run, and
 copies of them are kept with the task. It also shows
 [the tree of processes](docs/guide.md#the-processes-of-a-task) that the task
 started, and graphs of

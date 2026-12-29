@@ -273,7 +273,7 @@ pub(crate) fn lines(text: &str, dialect: Dialect) -> Vec<String> {
 }
 
 /// `lines`, each with the number of the line that ends it.
-fn numbered_lines(text: &str, dialect: Dialect) -> Vec<(usize, String)> {
+pub(crate) fn numbered_lines(text: &str, dialect: Dialect) -> Vec<(usize, String)> {
     let continuation = match dialect {
         Dialect::Cmd => '^',
         Dialect::PowerShell => '`',

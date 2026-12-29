@@ -776,9 +776,10 @@ page.
 
 ### How far the scripts have got
 
-When the script calls others, the view has a `Script graph` drop-down. Each
-script is a box, with a line to each script it calls; one that is called from
-several places is one box with several lines. Select a box to read the script.
+When the script calls others or runs programs, the view has a `Script graph`
+drop-down. Each script is a box, with a line to each script it calls; one that is
+called from several places is one box with several lines. Select a box to read the
+script. Below a script are [the programs it runs](#the-programs-of-a-script).
 
 | State | What it means |
 | --- | --- |
@@ -808,6 +809,28 @@ go by [the processes of the task](#the-processes-of-a-task):
 
 Where [it is known](#time-estimates), each box also shows what the script was
 expected to take, as `est. 2m 10s`.
+
+### The programs of a script
+
+Each line of a script that runs a program has a box of its own below the
+script's, whatever the program is, with its state and how long it ran. Select it
+to see the command line that was seen to run. Clear `Show programs` to see the
+scripts alone.
+
+- Commands built into the shell, such as `echo`, `cd` or `Remove-Item`, and the
+  functions of the scripts get no box. Neither do the processes that a program
+  starts itself, which [the process tree](#the-processes-of-a-task) shows.
+- A variable stands for whatever was there, so `cargo mutants @extra @args` is
+  found whatever it was given. Where the line says nothing but the program's name
+  apart from variables, or several lines fit, the box is a guess and its time is
+  marked `~`.
+- A box is `unknown` when `rtq` cannot tell: a variable says which program it is,
+  the program ran with other words than the line has, two scripts have the same
+  line, or processes of the task could not be read.
+- A script has at most 20 boxes of programs. The last one then stands for the
+  others, which are those that ran for the shortest time.
+- A program that runs very briefly can be missed, and is then shown as
+  `skipped`.
 
 ### The processes of a task
 

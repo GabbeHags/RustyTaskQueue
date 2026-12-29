@@ -24,6 +24,7 @@ pub mod lookup;
 pub mod model;
 mod platform;
 pub mod processes;
+pub mod programs;
 mod project;
 pub mod sched;
 pub mod script;
