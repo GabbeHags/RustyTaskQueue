@@ -70,8 +70,8 @@ pub fn ensure_daemon(store: &Store) -> Result<DaemonInfo> {
     }
     store.config()?;
     spawn_daemon(store, &[])?;
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(15) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while deadline.checked_duration_since(Instant::now()).is_some() {
         std::thread::sleep(Duration::from_millis(100));
         if let Some(info) = running_daemon(store) {
             return Ok(info);
@@ -572,7 +572,7 @@ pub fn events(store: &Store, mut each: impl FnMut(&str) -> bool) -> Result<()> {
         };
         refused = 0;
         let mut line = String::new();
-        while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line.ends_with('\n') {
+        while reader.read_line(&mut line).is_ok() && line.ends_with('\n') {
             let event = line.trim_end();
             if !event.is_empty() && !each(event) {
                 return Ok(());
@@ -850,8 +850,11 @@ pub fn stop(store: &Store) -> Result<bool> {
     ipc::call(&info, Request::Shutdown)?;
     // Return once it is gone, so the program file can be replaced right after.
     let lock = File::create(store.daemon_lock())?;
-    let started = Instant::now();
-    while lock.try_lock().is_err() && started.elapsed() < Duration::from_secs(10) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while deadline.checked_duration_since(Instant::now()).is_some() {
+        if lock.try_lock().is_ok() {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     Ok(true)
@@ -878,10 +881,15 @@ pub fn position(snapshot: &Snapshot, id: u64) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        BTreeMap, Env, FileCopy, HIDDEN, Priority, Resource, Spec, SubmitOptions, add_variable,
-        build_spec, inherit, old_env, prepend, project, set_variable, stop_warning,
-    };
+    use std::collections::VecDeque;
+    use std::io::Write;
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::sched::View;
+    use crate::store::History;
 
     fn nothing_given() -> SubmitOptions {
         SubmitOptions {
@@ -1051,5 +1059,548 @@ mod tests {
             "1 task is running and will be stopped.\n\
              1 task is waiting for a running one and will not run."
         );
+    }
+
+    /// A queue in a folder of its own, removed afterwards.
+    struct Queue(Store);
+
+    impl Queue {
+        fn new(name: &str) -> Queue {
+            let home =
+                std::env::temp_dir().join(format!("rtq-client-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            Queue(Store { home })
+        }
+    }
+
+    impl Drop for Queue {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0.home);
+        }
+    }
+
+    /// What the fake background process does with one request.
+    enum Act {
+        Answer(Response),
+        /// As an older one does with a request it does not know.
+        HangUp,
+        /// The bytes of an event stream, after which it hangs up.
+        Events(&'static str),
+    }
+
+    /// Stands in for the background process of `store`, on this computer only.
+    /// It answers pings itself and leaves every other request to `act`.
+    fn serve(
+        store: &Store,
+        config_version: u32,
+        mut act: impl FnMut(Request) -> Act + Send + 'static,
+    ) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let info = DaemonInfo {
+            pid: std::process::id(),
+            port: listener.local_addr().unwrap().port(),
+            web_port: 4321,
+            token: "token".into(),
+            in_use: BTreeMap::new(),
+            config_version,
+        };
+        std::fs::write(store.daemon_file(), serde_json::to_vec(&info).unwrap()).unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let Ok(request) = ipc::receive(&stream, "token") else {
+                    continue;
+                };
+                if matches!(request, Request::Ping) {
+                    let _ = ipc::reply(&stream, &Response::Ok);
+                    continue;
+                }
+                match act(request) {
+                    Act::Answer(response) => {
+                        let _ = ipc::reply(&stream, &response);
+                    }
+                    Act::HangUp => {}
+                    Act::Events(bytes) => {
+                        let _ = ipc::reply(&stream, &Response::Ok);
+                        let _ = stream.write_all(bytes.as_bytes());
+                    }
+                }
+            }
+        });
+    }
+
+    /// A fake that takes every task, and keeps what it was given.
+    fn accepting(store: &Store) -> Arc<Mutex<Vec<Spec>>> {
+        let added = Arc::new(Mutex::new(Vec::new()));
+        let kept = added.clone();
+        serve(store, CONFIG_VERSION, move |request| match request {
+            Request::Submit(spec) | Request::SubmitAfter(spec) => {
+                let mut kept = kept.lock().unwrap();
+                kept.push(*spec);
+                Act::Answer(Response::Submitted(100 + kept.len() as u64))
+            }
+            _ => Act::HangUp,
+        });
+        added
+    }
+
+    fn echo() -> SubmitOptions {
+        SubmitOptions {
+            shell: Some("echo forbidden".into()),
+            cwd: Some(std::env::temp_dir()),
+            ..nothing_given()
+        }
+    }
+
+    fn task(id: u64, state: State, after: Option<u64>) -> Task {
+        let spec = Spec {
+            command: vec!["echo".into()],
+            cwd: std::env::temp_dir().display().to_string(),
+            env: (!state.is_finished()).then(BTreeMap::new),
+            after,
+            ..Spec::default()
+        };
+        let mut task = Task::new(id, spec);
+        task.state = state;
+        task
+    }
+
+    fn snapshot_of(tasks: &[Task], asked: &[u64]) -> Snapshot {
+        sched::snapshot(
+            tasks,
+            &History::default(),
+            &Default::default(),
+            |_| String::new(),
+            0,
+            0,
+            asked,
+        )
+    }
+
+    #[test]
+    fn a_running_rtq_is_found_by_asking_it() {
+        let queue = Queue::new("running");
+        let store = &queue.0;
+        assert!(!is_running(store));
+        assert!(running_daemon(store).is_none());
+        assert!(restart_pending(store).unwrap().is_empty());
+        assert!(!stop(store).unwrap());
+
+        serve(store, CONFIG_VERSION, |_| Act::HangUp);
+        assert!(is_running(store));
+        assert_eq!(running_daemon(store).unwrap().web_port, 4321);
+        // It did not say which port it uses, so that one is not applied.
+        assert_eq!(restart_pending(store).unwrap(), ["web_port"]);
+        assert_eq!(web_url(store).unwrap(), "http://127.0.0.1:4321/");
+    }
+
+    #[test]
+    fn settings_are_kept_from_an_rtq_too_old_to_read_them() {
+        for (version, writable) in [
+            (CONFIG_VERSION - 1, false),
+            (CONFIG_VERSION, true),
+            (CONFIG_VERSION + 1, true),
+        ] {
+            let queue = Queue::new(&format!("version-{version}"));
+            let store = &queue.0;
+            serve(store, version, |_| Act::HangUp);
+            assert_eq!(check_config_writable(store).is_ok(), writable);
+            assert_eq!(set_config(store, "web_port", "8123").is_ok(), writable);
+            let saved = store.config().unwrap().web_port == 8123;
+            assert_eq!(saved, writable);
+        }
+    }
+
+    #[test]
+    fn a_background_process_is_started_and_waited_for() {
+        let queue = Queue::new("start");
+        let nowhere = Store {
+            home: queue.0.home.join("missing"),
+        };
+        // It starts in the queue's folder, so this cannot work.
+        assert!(spawn_daemon(&nowhere, &[]).is_err());
+
+        // What is started here is this test program, which does not know the
+        // arguments and ends. The fake comes up a little later in its place.
+        let home = queue.0.home.clone();
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            serve(&Store { home }, CONFIG_VERSION, |_| Act::HangUp);
+        });
+        assert_eq!(ensure_daemon(&queue.0).unwrap().web_port, 4321);
+        later.join().unwrap();
+    }
+
+    #[test]
+    fn the_environment_of_a_task_is_the_one_it_is_submitted_from() {
+        let env = current_env();
+        let ours: Vec<(String, String)> = std::env::vars()
+            .filter(|(name, _)| !name.starts_with('='))
+            .collect();
+        assert!(!ours.is_empty());
+        assert_eq!(env, ours.into_iter().collect());
+    }
+
+    #[test]
+    fn an_env_file_tells_which_names_it_gives_a_value() {
+        let mut env = Env::default();
+        assert!(add_file(&mut env, None).unwrap().is_empty());
+        let file = lookup::Found {
+            path: std::env::temp_dir().join("x.env"),
+            text: "A=1\nprepend P=bin\nB=2\n".into(),
+        };
+        assert_eq!(add_file(&mut env, Some(file)).unwrap(), ["A", "B"]);
+    }
+
+    #[test]
+    fn nothing_is_put_after_a_folder_when_the_list_is_empty() {
+        assert_eq!(in_front("a", Some(&String::new())), "a");
+    }
+
+    #[test]
+    fn only_hidden_values_that_differ_are_reported_as_changed() {
+        let spec = |variables: &[(&str, bool, &str)]| Spec {
+            env: Some(
+                variables
+                    .iter()
+                    .map(|(name, _, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+            ),
+            set_env: variables
+                .iter()
+                .map(|&(name, hidden, value)| {
+                    let shown = if hidden { HIDDEN } else { value };
+                    (name.to_string(), shown.to_string())
+                })
+                .collect(),
+            ..Spec::default()
+        };
+        let old = spec(&[
+            ("CHANGED", true, "1"),
+            ("SAME", true, "1"),
+            ("WAS_SHOWN", false, "1"),
+            ("NOW_SHOWN", true, "1"),
+        ]);
+        let new = spec(&[
+            ("CHANGED", true, "2"),
+            ("SAME", true, "1"),
+            ("WAS_SHOWN", true, "2"),
+            ("NOW_SHOWN", false, "2"),
+        ]);
+        assert_eq!(changed_secrets(&old, &new).unwrap(), ["CHANGED"]);
+        assert_eq!(changed_secrets(&Spec::default(), &new), None);
+    }
+
+    #[test]
+    fn a_refused_command_is_added_only_with_force() {
+        let queue = Queue::new("refused");
+        let deny = queue.0.home.join("deny");
+        std::fs::write(&deny, "forbidden\n").unwrap();
+        let build = |force| {
+            let options = SubmitOptions {
+                deny_file: Some(deny.clone()),
+                force,
+                ..echo()
+            };
+            build_spec(options, "", |_| Ok(Env::default()))
+        };
+        let refused = build(false).unwrap_err().to_string();
+        assert!(refused.starts_with("refused"), "{refused}");
+        assert_eq!(build(true).unwrap().refusal.unwrap().matched, Some(1));
+    }
+
+    #[test]
+    fn a_submitted_task_has_its_environment_and_its_estimate() {
+        let queue = Queue::new("submit");
+        let added = accepting(&queue.0);
+        let options = SubmitOptions {
+            estimator_shell: Some("echo 5".into()),
+            ..echo()
+        };
+        assert_eq!(submit(&queue.0, options).unwrap(), 101);
+        assert_eq!(submit(&queue.0, echo()).unwrap(), 102);
+        let added = added.lock().unwrap();
+        assert_eq!(added[0].estimator_secs, Some(5));
+        assert_eq!(added[0].env, Some(current_env()));
+    }
+
+    #[test]
+    fn an_rtq_that_hangs_up_on_a_waiting_task_is_too_old_for_it() {
+        for (act, too_old) in [
+            (Act::HangUp, true),
+            (Act::Answer(Response::Error("no room".into())), false),
+        ] {
+            let queue = Queue::new(&format!("waiting-{too_old}"));
+            let mut act = Some(act);
+            serve(&queue.0, CONFIG_VERSION, move |_| act.take().unwrap());
+            let spec = Spec {
+                after: Some(1),
+                ..Spec::default()
+            };
+            let error = format!("{:#}", add(&queue.0, spec).unwrap_err());
+            assert_eq!(
+                error.contains("cannot make a task wait"),
+                too_old,
+                "{error}"
+            );
+        }
+    }
+
+    /// Listens to a fake that goes through `acts` and then keeps refusing, so
+    /// that listening always ends. Returns the events up to "last".
+    fn listen_to(name: &str, acts: Vec<Act>) -> Result<Vec<String>> {
+        let queue = Queue::new(name);
+        let mut acts = VecDeque::from(acts);
+        serve(&queue.0, CONFIG_VERSION, move |_| {
+            acts.pop_front()
+                .unwrap_or_else(|| Act::Answer(Response::Error("done".into())))
+        });
+        // On a thread of its own, so that listening without an end fails the
+        // test instead of hanging it.
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let listened = events(&queue.0, |event| {
+                seen.push(event.to_string());
+                event != "last"
+            });
+            let _ = done.send(listened.map(|()| seen));
+        });
+        ended
+            .recv_timeout(Duration::from_secs(20))
+            .expect("listening did not end")
+    }
+
+    fn refusals(count: usize) -> Vec<Act> {
+        let mut acts: Vec<Act> = (0..count)
+            .map(|_| Act::Answer(Response::Error("not now".into())))
+            .collect();
+        acts.push(Act::Events("last\n"));
+        acts
+    }
+
+    #[test]
+    fn events_are_whole_lines_that_are_not_empty() {
+        let acts = vec![
+            Act::Events("\none\n\ntwo\nhalf"),
+            Act::Events("last\nafter\n"),
+        ];
+        assert_eq!(listen_to("lines", acts).unwrap(), ["one", "two", "last"]);
+    }
+
+    #[test]
+    fn an_rtq_that_refuses_to_send_events_is_asked_a_few_times() {
+        assert_eq!(listen_to("refusing", refusals(3)).unwrap(), ["last"]);
+        let error = listen_to("too-old", refusals(4)).unwrap_err();
+        assert!(
+            error.to_string().contains("does not send events"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_rest_of_a_chain_only_gets_back_what_it_has_lost() {
+        let old = Spec {
+            set_env: BTreeMap::from([
+                ("PLAIN".to_string(), "a".to_string()),
+                ("HUSH".to_string(), HIDDEN.to_string()),
+            ]),
+            ..Spec::default()
+        };
+        let given = SubmitOptions {
+            env: vec!["PLAIN=x".into()],
+            secret_env: vec!["HUSH=y".into()],
+            env_file: Some("x.env".into()),
+            ..nothing_given()
+        };
+        let rest = for_the_rest(&old, &given);
+        assert!(rest.env.is_empty());
+        assert_eq!(rest.secret_env, ["HUSH=y"]);
+        assert_eq!(rest.env_file, Some("x.env".into()));
+    }
+
+    #[test]
+    fn a_chain_is_added_again_as_a_whole() {
+        let queue = Queue::new("chain");
+        let store = &queue.0;
+        let added = accepting(store);
+        let first = task(1, State::Succeeded, None);
+        let second = task(2, State::Queued, Some(1));
+        store.save_task(&first).unwrap();
+        store.save_task(&second).unwrap();
+
+        let after = SubmitOptions {
+            after: Some(9),
+            ..nothing_given()
+        };
+        assert!(resubmit(store, &second, after).is_err());
+
+        let done = resubmit(store, &second, nothing_given()).unwrap();
+        // Only the one that had not ended was cancelled.
+        assert_eq!(done.cancelled.len(), 1, "{:?}", done.cancelled);
+        assert_eq!(done.chain, [(1, 101), (2, 102)]);
+        assert_eq!(done.id, 102);
+        assert_eq!(added.lock().unwrap()[1].after, Some(101));
+    }
+
+    #[test]
+    fn a_task_on_its_own_can_be_made_to_wait_when_added_again() {
+        let queue = Queue::new("alone");
+        accepting(&queue.0);
+        let old = task(1, State::Succeeded, None);
+        let after = SubmitOptions {
+            after: Some(9),
+            ..nothing_given()
+        };
+        let done = resubmit(&queue.0, &old, after).unwrap();
+        assert_eq!((done.id, done.chain), (101, Vec::new()));
+    }
+
+    #[test]
+    fn an_older_rtq_is_asked_for_each_further_task_by_itself() {
+        let queue = Queue::new("snapshot");
+        let tasks = [
+            task(1, State::Succeeded, None),
+            task(2, State::Succeeded, None),
+        ];
+        // It knows nothing of `more`.
+        serve(&queue.0, CONFIG_VERSION, move |request| {
+            let Request::Snapshot { id, .. } = request else {
+                return Act::HangUp;
+            };
+            let asked: Vec<u64> = id.into_iter().collect();
+            let answer = snapshot_of(&tasks, &asked);
+            Act::Answer(Response::Snapshot(Box::new(answer)))
+        });
+        let got = snapshot(&queue.0, &[1, 2], 0).unwrap();
+        let ids: Vec<u64> = got.finished.iter().map(|v: &View| v.id).collect();
+        assert_eq!(ids, [1, 2]);
+    }
+
+    #[test]
+    fn without_rtq_nothing_is_still_running() {
+        let queue = Queue::new("from-disk");
+        let store = &queue.0;
+        store.save_task(&task(1, State::Running, None)).unwrap();
+        store.save_task(&task(2, State::Queued, None)).unwrap();
+        let got = snapshot(store, &[], 5).unwrap();
+        assert!(got.running.is_empty());
+        let ids = |views: &[View]| -> Vec<u64> { views.iter().map(|v| v.id).collect() };
+        assert_eq!((ids(&got.waiting), ids(&got.finished)), (vec![2], vec![1]));
+    }
+
+    #[test]
+    fn cancelling_without_rtq_changes_the_file() {
+        let queue = Queue::new("cancel");
+        let store = &queue.0;
+        store.save_task(&task(1, State::Queued, None)).unwrap();
+        assert_ne!(
+            cancel(store, 1).unwrap(),
+            "task 1 is not waiting or running"
+        );
+        assert_eq!(store.load_task(1).unwrap().state, State::Cancelled);
+        assert_eq!(
+            cancel(store, 1).unwrap(),
+            "task 1 is not waiting or running"
+        );
+    }
+
+    #[test]
+    fn cancelling_while_rtq_runs_is_left_to_it() {
+        let queue = Queue::new("cancel-running");
+        let store = &queue.0;
+        serve(store, CONFIG_VERSION, |_| {
+            Act::Answer(Response::Cancelled("gone".into()))
+        });
+        let lock = File::create(store.daemon_lock()).unwrap();
+        lock.lock().unwrap();
+        assert_eq!(cancel(store, 1).unwrap(), "gone");
+    }
+
+    #[test]
+    fn stopping_returns_once_the_background_process_is_gone() {
+        let queue = Queue::new("stop");
+        let store = &queue.0;
+        serve(store, CONFIG_VERSION, |_| Act::Answer(Response::Ok));
+        let lock = File::create(store.daemon_lock()).unwrap();
+        lock.lock().unwrap();
+        let gone = Arc::new(AtomicBool::new(false));
+        let going = gone.clone();
+        let started = Instant::now();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            going.store(true, Ordering::SeqCst);
+            drop(lock);
+        });
+        assert!(stop(store).unwrap());
+        assert!(gone.load(Ordering::SeqCst));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn an_address_that_cannot_be_passed_on_is_an_error() {
+        // No program can be given a NUL, so nothing is opened here.
+        assert!(open_url("\0").is_err());
+    }
+
+    #[test]
+    fn restarting_is_questioned_like_stopping() {
+        assert_eq!(restart_warning(0, 0, 0), None);
+        assert_eq!(
+            restart_warning(0, 1, 0).unwrap(),
+            "1 task is waiting and will stay queued and run after the restart."
+        );
+    }
+
+    #[test]
+    fn a_position_counts_the_waiting_tasks_from_one() {
+        let tasks = [
+            task(1, State::Queued, None),
+            task(2, State::Queued, None),
+            task(3, State::Queued, None),
+        ];
+        let snapshot = snapshot_of(&tasks, &[]);
+        for (place, view) in snapshot.waiting.iter().enumerate() {
+            assert_eq!(position(&snapshot, view.id), Some(place + 1));
+        }
+        assert_eq!(snapshot.waiting.len(), 3);
+        assert_eq!(position(&snapshot, 4), None);
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn changed_secrets_are_those_hidden_both_times_with_another_value(
+            variables in proptest::collection::btree_map(
+                "[A-C]{3}",
+                (any::<bool>(), any::<bool>(), "[ab]", "[ab]"),
+                0..8,
+            ),
+        ) {
+            let mut old = Spec { env: Some(BTreeMap::new()), ..Spec::default() };
+            let mut new = old.clone();
+            let mut expected = Vec::new();
+            for (name, (hidden_before, hidden_after, before, after)) in variables {
+                for (spec, hidden, value) in [
+                    (&mut old, hidden_before, &before),
+                    (&mut new, hidden_after, &after),
+                ] {
+                    let shown = if hidden { HIDDEN } else { value };
+                    spec.set_env.insert(name.clone(), shown.to_string());
+                    spec.env.get_or_insert_default().insert(name.clone(), value.clone());
+                }
+                if hidden_before && hidden_after && before != after {
+                    expected.push(name);
+                }
+            }
+            prop_assert_eq!(changed_secrets(&old, &new), Some(expected));
+        }
     }
 }
