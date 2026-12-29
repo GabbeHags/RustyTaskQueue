@@ -989,6 +989,17 @@ mod tests {
         fs::read_to_string(store.home.join(name)).unwrap()
     }
 
+    /// Fails a backup that never returns, such as one that tries the same name
+    /// again and again, where the test would hang. The thread left behind ends
+    /// with the test run.
+    fn within<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(work()));
+        result
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("did not finish")
+    }
+
     #[test]
     fn a_file_without_a_version_gets_one_when_written_with_no_backup() {
         let store = scratch("unversioned");
@@ -1040,11 +1051,12 @@ mod tests {
     #[test]
     fn an_older_file_is_migrated_step_by_step_and_backed_up() {
         let store = scratch("migrate");
-        let steps: &[Step] = &[double_aging, rename_order];
+        let steps: &'static [Step] = &[double_aging, rename_order];
         let old = "# mine\naging = 3.0\nsorting = \"fifo\"\n";
         for backup in ["v1.bak", "v1.2.bak", "v1.3.bak"] {
             fs::write(store.config_file(), old).unwrap();
-            store.migrate_config_with(steps).unwrap();
+            let home = store.home.clone();
+            within(move || Store { home }.migrate_config_with(steps)).unwrap();
             assert_eq!(read(&store, &format!("config.toml.{backup}")), old);
         }
         let new = read(&store, "config.toml");
@@ -1069,7 +1081,7 @@ mod tests {
     fn a_backup_that_cannot_be_written_is_an_error() {
         let store = scratch("no-backup");
         let missing = store.home.join("missing").join("config.toml");
-        assert!(crate::config_version::back_up(&missing, 1, b"x").is_err());
+        assert!(within(move || crate::config_version::back_up(&missing, 1, b"x")).is_err());
         fs::remove_dir_all(store.home).unwrap();
     }
 
