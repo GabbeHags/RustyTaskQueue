@@ -16,7 +16,9 @@ use crate::envfile::{self, Change};
 use crate::estimator;
 use crate::ipc::{self, Request, Response};
 use crate::lookup::{self, FileCopy};
-use crate::model::{HIDDEN, Priority, Resource, Spec, State, Task, is_secret_name, now_ms};
+use crate::model::{
+    HIDDEN, Priority, Resource, Spec, State, Stopping, Task, is_secret_name, now_ms,
+};
 use crate::platform::{PATH_LIST_SEPARATOR, same_name, url_opener};
 use crate::project;
 use crate::sched::{self, Snapshot};
@@ -795,68 +797,128 @@ pub fn cancel(store: &Store, id: u64) -> Result<String> {
     }
 }
 
-/// What stopping now would do to the tasks, to ask before doing it. `None` when
-/// nothing runs or waits.
-/// `lost` of the waiting tasks wait for a running one, directly or through
-/// others, and so will not run.
-pub fn stop_warning(running: usize, waiting: usize, lost: usize) -> Option<String> {
-    warning(
-        running,
-        waiting,
-        lost,
-        "will stay queued until rtq starts again",
-    )
-}
-
-/// The same, for stopping and starting again at once.
-pub fn restart_warning(running: usize, waiting: usize, lost: usize) -> Option<String> {
-    warning(
-        running,
-        waiting,
-        lost,
-        "will stay queued and run after the restart",
-    )
-}
-
-fn warning(running: usize, waiting: usize, lost: usize, then: &str) -> Option<String> {
-    if running + waiting == 0 {
-        return None;
-    }
-    let plural = |n| if n == 1 { "task is" } else { "tasks are" };
-    let mut lines = Vec::new();
-    if running > 0 {
-        lines.push(format!(
-            "{running} {} running and will be stopped.",
-            plural(running)
-        ));
-    }
-    let stay = waiting.saturating_sub(lost);
-    if stay > 0 {
-        lines.push(format!("{stay} {} waiting and {then}.", plural(stay)));
-    }
-    if lost > 0 {
-        lines.push(format!(
-            "{lost} {} waiting for a running one and will not run.",
-            plural(lost)
-        ));
-    }
-    Some(lines.join("\n"))
-}
-
-pub fn stop(store: &Store) -> Result<bool> {
-    let Some(info) = running_daemon(store) else {
-        return Ok(false);
+/// What clearing the queue would remove, to ask before doing it. `None` when
+/// nothing waits.
+pub fn clear_warning(waiting: usize) -> Option<String> {
+    let tasks = match waiting {
+        0 => return None,
+        1 => "task is",
+        _ => "tasks are",
     };
-    ipc::call(&info, Request::Shutdown)?;
-    // Return once it is gone, so the program file can be replaced right after.
+    Some(format!(
+        "{waiting} {tasks} waiting and will be removed. This cannot be undone."
+    ))
+}
+
+/// How long a stopping rtq gets to be gone once it no longer answers.
+const GONE_WAIT: Duration = Duration::from_secs(10);
+/// How often a waiting stop asks whether the running task is still there.
+const ASK_EVERY: Duration = Duration::from_millis(500);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Stopped {
+    /// It was not running. With `clear`, its queue is cleared all the same.
+    NotRunning,
+    Stopped,
+    /// The stop was taken back while it waited for the running task.
+    TakenBack,
+}
+
+/// Stops rtq: once the running task has ended, or at once with `force`, which
+/// puts that task back at the top of the queue. `clear` removes the waiting
+/// tasks. Returns when the background process is gone, so the program file can
+/// be replaced right after. `waiting` is told the tasks that are waited for.
+pub fn stop(
+    store: &Store,
+    force: bool,
+    clear: bool,
+    mut waiting: impl FnMut(&[u64]),
+) -> Result<Stopped> {
+    let Some(info) = running_daemon(store) else {
+        if clear {
+            clear_stopped(store)?;
+        }
+        return Ok(Stopped::NotRunning);
+    };
+    if let Err(e) = ipc::call(&info, Request::Stop { force, clear }) {
+        // An older one drops the request without a word.
+        if e.to_string() != ipc::CLOSED {
+            return Err(e);
+        }
+        if !force || clear {
+            return Err(e.context(
+                "the running rtq is an older version that can only stop at once, ending the \
+                 running task: `rtq stop --force` does that",
+            ));
+        }
+        ipc::call(&info, Request::Shutdown)?;
+    }
     let lock = File::create(store.daemon_lock())?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while deadline.checked_duration_since(Instant::now()).is_some() {
+    let mut told = false;
+    let mut ask_at = Instant::now();
+    let mut gone_by = None;
+    loop {
         if lock.try_lock().is_ok() {
-            break;
+            return Ok(Stopped::Stopped);
+        }
+        if ask_at.checked_duration_since(Instant::now()).is_none() {
+            ask_at = Instant::now() + ASK_EVERY;
+            match running_daemon(store) {
+                // Another one has taken over, so the one asked is gone.
+                Some(now) if now.token != info.token => return Ok(Stopped::Stopped),
+                Some(now) => {
+                    gone_by = None;
+                    // It may end between the two questions.
+                    if let Ok(queue) = ask_snapshot(&now, None, Vec::new(), 0) {
+                        if queue.stopping != Some(Stopping::Stop) {
+                            return Ok(Stopped::TakenBack);
+                        }
+                        if !told && !force && !queue.running.is_empty() {
+                            told = true;
+                            let ids: Vec<u64> = queue.running.iter().map(|v| v.id).collect();
+                            waiting(&ids);
+                        }
+                    }
+                }
+                None => {
+                    let by = *gone_by.get_or_insert_with(|| Instant::now() + GONE_WAIT);
+                    if by.checked_duration_since(Instant::now()).is_none() {
+                        return Ok(Stopped::Stopped);
+                    }
+                }
+            }
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Removes the waiting tasks while rtq is not running.
+fn clear_stopped(store: &Store) -> Result<()> {
+    // Keeps rtq from starting while the files change.
+    let lock = File::create(store.daemon_lock())?;
+    lock.try_lock()
+        .context("rtq started just now; run the command again")?;
+    for mut task in store.load_tasks() {
+        if task.state == State::Queued {
+            daemon::remove_by_clear(&mut task);
+            store.save_task(&task)?;
+        }
+    }
+    Ok(())
+}
+
+/// Takes back a stop or restart that waits for the running task. `false` when
+/// none does.
+pub fn resume(store: &Store) -> Result<bool> {
+    let Some(info) = running_daemon(store) else {
+        return Ok(false);
+    };
+    // An older one has no stop that waits.
+    let queue = ask_snapshot(&info, None, Vec::new(), 0)?;
+    if queue.stopping.is_none() {
+        return Ok(false);
+    }
+    ipc::call(&info, Request::Resume)?;
     Ok(true)
 }
 
@@ -1042,25 +1104,6 @@ mod tests {
         assert_eq!(env.all["NEW"], "d");
     }
 
-    #[test]
-    fn stopping_is_only_questioned_when_there_are_tasks() {
-        assert_eq!(stop_warning(0, 0, 0), None);
-        assert_eq!(
-            stop_warning(1, 0, 0).unwrap(),
-            "1 task is running and will be stopped."
-        );
-        assert_eq!(
-            stop_warning(0, 2, 0).unwrap(),
-            "2 tasks are waiting and will stay queued until rtq starts again."
-        );
-        assert_eq!(stop_warning(1, 1, 0).unwrap().lines().count(), 2);
-        assert_eq!(
-            stop_warning(1, 1, 1).unwrap(),
-            "1 task is running and will be stopped.\n\
-             1 task is waiting for a running one and will not run."
-        );
-    }
-
     /// A queue in a folder of its own, removed afterwards.
     struct Queue(Store);
 
@@ -1091,8 +1134,14 @@ mod tests {
 
     /// Stands in for the background process of `store`, on this computer only.
     /// It answers pings itself and leaves every other request to `act`.
-    fn serve(
+    fn serve(store: &Store, config_version: u32, act: impl FnMut(Request) -> Act + Send + 'static) {
+        serve_as(store, "token", config_version, act);
+    }
+
+    /// The same, as one that knows its callers by `token`.
+    fn serve_as(
         store: &Store,
+        token: &'static str,
         config_version: u32,
         mut act: impl FnMut(Request) -> Act + Send + 'static,
     ) {
@@ -1101,14 +1150,14 @@ mod tests {
             pid: std::process::id(),
             port: listener.local_addr().unwrap().port(),
             web_port: 4321,
-            token: "token".into(),
+            token: token.into(),
             in_use: BTreeMap::new(),
             config_version,
         };
         std::fs::write(store.daemon_file(), serde_json::to_vec(&info).unwrap()).unwrap();
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
-                let Ok(request) = ipc::receive(&stream, "token") else {
+                let Ok(request) = ipc::receive(&stream, token) else {
                     continue;
                 };
                 if matches!(request, Request::Ping) {
@@ -1184,7 +1233,10 @@ mod tests {
         assert!(!is_running(store));
         assert!(running_daemon(store).is_none());
         assert!(restart_pending(store).unwrap().is_empty());
-        assert!(!stop(store).unwrap());
+        assert_eq!(
+            stop(store, false, false, |_| {}).unwrap(),
+            Stopped::NotRunning
+        );
 
         serve(store, CONFIG_VERSION, |_| Act::HangUp);
         assert!(is_running(store));
@@ -1533,7 +1585,7 @@ mod tests {
             going.store(true, Ordering::SeqCst);
             drop(lock);
         });
-        assert!(stop(store).unwrap());
+        assert_eq!(stop(store, true, false, |_| {}).unwrap(), Stopped::Stopped);
         assert!(gone.load(Ordering::SeqCst));
         assert!(started.elapsed() < Duration::from_secs(5));
         holder.join().unwrap();
@@ -1546,12 +1598,189 @@ mod tests {
     }
 
     #[test]
-    fn restarting_is_questioned_like_stopping() {
-        assert_eq!(restart_warning(0, 0, 0), None);
+    fn clearing_is_questioned_only_when_something_waits() {
+        assert_eq!(clear_warning(0), None);
         assert_eq!(
-            restart_warning(0, 1, 0).unwrap(),
-            "1 task is waiting and will stay queued and run after the restart."
+            clear_warning(1).unwrap(),
+            "1 task is waiting and will be removed. This cannot be undone."
         );
+        assert!(clear_warning(2).unwrap().starts_with("2 tasks are waiting"));
+    }
+
+    /// What a background process answers with while `stopping` waits for task 7.
+    fn waiting_queue(stopping: Option<Stopping>) -> Response {
+        let tasks = [task(7, State::Running, None)];
+        let mut snapshot = snapshot_of(&tasks, &[]);
+        snapshot.stopping = stopping;
+        Response::Snapshot(Box::new(snapshot))
+    }
+
+    /// Holds the lock of the background process, and lets go after a while, so
+    /// that a stop which waits for it for ever fails instead of hanging.
+    fn hold_lock(store: &Store) {
+        let lock = File::create(store.daemon_lock()).unwrap();
+        lock.lock().unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(8));
+            drop(lock);
+        });
+    }
+
+    #[test]
+    fn a_stop_that_is_taken_back_is_said_to_be() {
+        for now in [None, Some(Stopping::Restart)] {
+            let queue = Queue::new("stop-back");
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let kept = asked.clone();
+            serve(&queue.0, CONFIG_VERSION, move |request| match request {
+                Request::Stop { .. } => Act::Answer(Response::Ok),
+                Request::Snapshot { .. } => {
+                    let mut asked = kept.lock().unwrap();
+                    asked.push(Instant::now());
+                    let then = if asked.len() < 3 {
+                        Some(Stopping::Stop)
+                    } else {
+                        now
+                    };
+                    Act::Answer(waiting_queue(then))
+                }
+                _ => Act::HangUp,
+            });
+            hold_lock(&queue.0);
+            let mut told = Vec::new();
+            let stopped = stop(&queue.0, false, false, |ids| told.push(ids.to_vec()));
+            assert_eq!(stopped.unwrap(), Stopped::TakenBack);
+            assert_eq!(told, [[7]], "said once");
+            // It does not ask all the time.
+            let asked = asked.lock().unwrap();
+            assert!(asked[2] - asked[0] >= ASK_EVERY, "{asked:?}");
+        }
+    }
+
+    #[test]
+    fn a_forced_stop_does_not_say_that_it_waits() {
+        let queue = Queue::new("stop-forced");
+        let mut asked = 0;
+        serve(&queue.0, CONFIG_VERSION, move |request| match request {
+            Request::Stop { .. } => Act::Answer(Response::Ok),
+            _ => {
+                asked += 1;
+                Act::Answer(waiting_queue((asked == 1).then_some(Stopping::Stop)))
+            }
+        });
+        hold_lock(&queue.0);
+        let mut told = 0;
+        let stopped = stop(&queue.0, true, false, |_| told += 1);
+        assert_eq!(stopped.unwrap(), Stopped::TakenBack);
+        assert_eq!(told, 0);
+    }
+
+    #[test]
+    fn a_stop_is_done_once_another_rtq_has_taken_over() {
+        let queue = Queue::new("stop-taken-over");
+        let store = &queue.0;
+        serve_as(store, "new", CONFIG_VERSION, |_| {
+            Act::Answer(waiting_queue(None))
+        });
+        let new = std::fs::read(store.daemon_file()).unwrap();
+        let file = store.daemon_file();
+        serve(store, CONFIG_VERSION, move |request| match request {
+            Request::Stop { .. } => {
+                std::fs::write(&file, &new).unwrap();
+                Act::Answer(Response::Ok)
+            }
+            _ => Act::HangUp,
+        });
+        hold_lock(store);
+        let started = Instant::now();
+        assert_eq!(stop(store, false, false, |_| {}).unwrap(), Stopped::Stopped);
+        assert!(started.elapsed() < Duration::from_secs(6));
+    }
+
+    #[test]
+    fn a_stop_waits_for_an_rtq_that_no_longer_answers_to_be_gone() {
+        let queue = Queue::new("stop-going");
+        let store = &queue.0;
+        let file = store.daemon_file();
+        serve(store, CONFIG_VERSION, move |_| {
+            std::fs::remove_file(&file).unwrap();
+            Act::Answer(Response::Ok)
+        });
+        let lock = File::create(store.daemon_lock()).unwrap();
+        lock.lock().unwrap();
+        let gone = Arc::new(AtomicBool::new(false));
+        let going = gone.clone();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            going.store(true, Ordering::SeqCst);
+            drop(lock);
+        });
+        assert_eq!(stop(store, true, false, |_| {}).unwrap(), Stopped::Stopped);
+        assert!(gone.load(Ordering::SeqCst));
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn an_older_rtq_is_only_stopped_when_told_to_stop_at_once() {
+        for (force, clear) in [(false, false), (false, true), (true, true), (true, false)] {
+            let queue = Queue::new("stop-old");
+            let asked = Arc::new(AtomicBool::new(false));
+            let kept = asked.clone();
+            serve(&queue.0, CONFIG_VERSION, move |request| match request {
+                Request::Shutdown => {
+                    kept.store(true, Ordering::SeqCst);
+                    Act::Answer(Response::Ok)
+                }
+                _ => Act::HangUp,
+            });
+            let stopped = stop(&queue.0, force, clear, |_| {});
+            let at_once = force && !clear;
+            assert_eq!(asked.load(Ordering::SeqCst), at_once);
+            match stopped {
+                Ok(stopped) => assert!(at_once && stopped == Stopped::Stopped),
+                Err(e) => assert!(format!("{e:#}").contains("rtq stop --force"), "{e:#}"),
+            }
+        }
+    }
+
+    #[test]
+    fn clearing_without_a_background_process_removes_what_waits() {
+        let queue = Queue::new("stop-offline");
+        let store = &queue.0;
+        store.save_task(&task(1, State::Queued, None)).unwrap();
+        store.save_task(&task(2, State::Succeeded, None)).unwrap();
+        for (clear, left) in [(false, State::Queued), (true, State::Cancelled)] {
+            assert_eq!(
+                stop(store, false, clear, |_| {}).unwrap(),
+                Stopped::NotRunning
+            );
+            assert_eq!(store.load_task(1).unwrap().state, left);
+        }
+        assert_eq!(store.load_task(2).unwrap().state, State::Succeeded);
+
+        // Not while another is starting.
+        let lock = File::create(store.daemon_lock()).unwrap();
+        lock.lock().unwrap();
+        assert!(stop(store, false, true, |_| {}).is_err());
+    }
+
+    #[test]
+    fn only_a_stop_that_waits_is_taken_back() {
+        for (stopping, expected) in [(None, false), (Some(Stopping::Stop), true)] {
+            let queue = Queue::new("resume");
+            assert!(!resume(&queue.0).unwrap());
+            let asked = Arc::new(AtomicBool::new(false));
+            let kept = asked.clone();
+            serve(&queue.0, CONFIG_VERSION, move |request| match request {
+                Request::Resume => {
+                    kept.store(true, Ordering::SeqCst);
+                    Act::Answer(Response::Ok)
+                }
+                _ => Act::Answer(waiting_queue(stopping)),
+            });
+            assert_eq!(resume(&queue.0).unwrap(), expected);
+            assert_eq!(asked.load(Ordering::SeqCst), expected);
+        }
     }
 
     #[test]

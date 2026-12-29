@@ -12,10 +12,10 @@ use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, ResponseBox, Server, StatusCode};
 
-use rtq_core::client;
 use rtq_core::daemon::Daemon;
 use rtq_core::events::Next;
 use rtq_core::journal::Cursor as LogCursor;
+use rtq_core::model::Stopping;
 use rtq_core::processes::Ask;
 use rtq_core::sched::View;
 use rtq_core::store::Setting;
@@ -58,14 +58,19 @@ pub fn start(daemon: Arc<Daemon>, wanted: u16) -> Result<u16> {
                     response.add_header(header);
                 }
             }
+            // Before the answer, so that the page finds it done when it asks.
+            let answering = then.map(|action| {
+                let then = match action {
+                    Action::Stop => Stopping::Stop,
+                    Action::Restart => Stopping::Restart,
+                };
+                daemon.stop(then, false, false)
+            });
             let _ = request.respond(response);
-            if let Some(action) = then {
+            if let Some(answering) = answering {
                 // Lets the answer reach the page before this process ends.
                 std::thread::sleep(Duration::from_millis(200));
-                match action {
-                    Action::Stop => daemon.shutdown(),
-                    Action::Restart => daemon.restart(),
-                }
+                drop(answering);
             }
         }
     });
@@ -120,9 +125,6 @@ enum Action {
 #[derive(Deserialize)]
 struct Control {
     action: Action,
-    /// Set once the person has agreed to what happens to the tasks.
-    #[serde(default)]
-    confirmed: bool,
 }
 
 #[derive(Deserialize)]
@@ -544,17 +546,6 @@ fn control(
     // The rtq that would take over could not start.
     if let (Action::Restart, Some(error)) = (&control.action, error) {
         return (text(400, error), None);
-    }
-    if !control.confirmed {
-        let queue = daemon.snapshot(&[], 0);
-        let warn = match control.action {
-            Action::Stop => client::stop_warning,
-            Action::Restart => client::restart_warning,
-        };
-        let lost = queue.lost_by_stopping();
-        if let Some(warning) = warn(queue.running.len(), queue.waiting.len(), lost) {
-            return (text(409, warning), None);
-        }
     }
     // Where the page will be after a restart; 0 when any free port is taken.
     let port = config.web_port;

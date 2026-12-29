@@ -32,7 +32,19 @@ pub enum Request {
         more: Vec<u64>,
         finished: usize,
     },
+    /// Stops at once, ending the running task. All that an older command
+    /// can ask for.
     Shutdown,
+    /// Stops once the running task has ended. `force` kills it and puts it
+    /// back at the top of the queue; `clear` removes the waiting tasks. A
+    /// request of its own, so that an older background process turns it down
+    /// instead of killing the task.
+    Stop {
+        force: bool,
+        clear: bool,
+    },
+    /// Takes back a stop that waits.
+    Resume,
     /// Answered with `Ok`, and then one line for each event. See
     /// `Events::subscribe` for `since_ms`.
     Events {

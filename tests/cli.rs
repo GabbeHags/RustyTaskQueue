@@ -5,7 +5,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -81,7 +81,7 @@ impl Rtq {
 
 impl Drop for Rtq {
     fn drop(&mut self) {
-        self.run(&["stop", "--yes"]);
+        self.run(&["stop", "--force", "--clear"]);
         let _ = std::fs::remove_dir_all(&self.home);
     }
 }
@@ -1353,8 +1353,8 @@ fn cancelling_while_stopped_does_not_start_the_queue() {
     let first = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
     let second = rtq.ok(&["submit", "--shell", "echo second"]);
     rtq.until(&first, "running");
-    rtq.ok(&["stop", "--yes"]);
-    assert_eq!(rtq.state(&first), "interrupted");
+    rtq.ok(&["stop", "--force"]);
+    assert_eq!(rtq.state(&first), "queued");
     rtq.ok(&["cancel", &second]);
     assert_eq!(rtq.state(&second), "cancelled");
     assert!(rtq.ok(&["list"]).contains("rtq is not running"));
@@ -1379,25 +1379,181 @@ fn only_one_instance_runs_and_starting_again_says_where_it_is() {
     assert_eq!(rtq.ok(&["daemon", "--background"]), "");
 }
 
+/// A command that runs until the file `go` is in the folder of the queue.
+fn until_go() -> String {
+    if cfg!(windows) {
+        "for /l %i in (1,1,60) do @if not exist go ping -n 2 127.0.0.1 >nul".into()
+    } else {
+        "for i in $(seq 600); do [ -e go ] && break; sleep 0.1; done".into()
+    }
+}
+
+/// Starts `rtq stop` and returns once the background process has taken it.
+fn stopping(rtq: &Rtq, args: &[&str]) -> Child {
+    let child = rtq
+        .command(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !rtq
+        .ok(&["list"])
+        .contains("once the running task has ended")
+    {
+        assert!(started.elapsed() < Duration::from_secs(20), "no stop");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    child
+}
+
+fn said(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
 #[test]
-fn stopping_with_tasks_is_refused_when_nobody_can_answer() {
-    let rtq = Rtq::new("stop-asks");
+fn stop_lets_the_running_task_finish_and_keeps_the_queue() {
+    let rtq = Rtq::new("stop-waits");
+    let running = rtq.ok(&["submit", "--shell", &until_go()]);
+    rtq.until(&running, "running");
+    let after = rtq.ok(&["submit", "--after", &running, "--shell", "echo after"]);
+    let other = rtq.ok(&["submit", "--shell", "echo other"]);
+
+    let stop = stopping(&rtq, &["stop"]);
+    assert_eq!(rtq.state(&running), "running");
+    std::fs::write(rtq.home.join("go"), "").unwrap();
+    let stopped = stop.wait_with_output().unwrap();
+    assert!(stopped.status.success(), "{}", said(&stopped));
+    assert!(
+        said(&stopped).contains("rtq stop --force"),
+        "{}",
+        said(&stopped)
+    );
+
+    assert!(rtq.ok(&["list"]).contains("rtq is not running"));
+    assert_eq!(rtq.state(&running), "succeeded");
+    assert_eq!([rtq.state(&after), rtq.state(&other)], ["queued"; 2]);
+    rtq.ok(&["start"]);
+    rtq.ok(&["wait", &after, &other]);
+}
+
+#[test]
+fn a_stop_that_waits_can_be_taken_back() {
+    let rtq = Rtq::new("stop-back");
+    let running = rtq.ok(&["submit", "--shell", &until_go()]);
+    rtq.until(&running, "running");
+    let later = rtq.ok(&["submit", "--shell", "echo later"]);
+
+    let stop = stopping(&rtq, &["stop"]);
+    assert!(rtq.ok(&["start"]).contains("taken back"));
+    let ended = stop.wait_with_output().unwrap();
+    assert_eq!(ended.status.code(), Some(121), "{}", said(&ended));
+    std::fs::write(rtq.home.join("go"), "").unwrap();
+    rtq.ok(&["wait", &later]);
+}
+
+#[test]
+fn a_forced_stop_runs_the_killed_task_first_with_the_same_variables() {
+    let rtq = Rtq::new("stop-force");
+    let print = if cfg!(windows) {
+        "echo %WORD%"
+    } else {
+        "echo $WORD"
+    };
+    let line = format!("{print} && {}", until_go());
+    let running = rtq.ok(&[
+        "submit",
+        "--priority",
+        "low",
+        "--env",
+        "WORD=kept",
+        "--shell",
+        &line,
+    ]);
+    rtq.until(&running, "running");
+    let after = rtq.ok(&["submit", "--after", &running, "--shell", "echo after"]);
+    let other = rtq.ok(&["submit", "--shell", "echo other"]);
+
+    // It also ends a stop that is waiting.
+    let waiting = stopping(&rtq, &["stop"]);
+    rtq.ok(&["stop", "--force"]);
+    assert!(waiting.wait_with_output().unwrap().status.success());
+    for id in [&running, &after, &other] {
+        assert_eq!(rtq.state(id), "queued");
+    }
+    let listed = rtq.ok(&["list"]);
+    let first = listed.lines().find(|line| line.starts_with('#')).unwrap();
+    assert!(first.starts_with(&format!("#{running} ")), "{listed}");
+
+    std::fs::write(rtq.home.join("go"), "").unwrap();
+    rtq.ok(&["start"]);
+    rtq.ok(&["wait", &after, &other]);
+    assert!(rtq.ok(&["logs", &running]).contains("kept"));
+    let started = |id: &str| {
+        let json = rtq.ok(&["status", id, "--json"]);
+        let task: serde_json::Value = serde_json::from_str(&json).unwrap();
+        task["started_ms"].as_u64().unwrap()
+    };
+    assert!(started(&running) <= started(&other));
+}
+
+#[test]
+fn clear_removes_what_waits_only_after_a_yes() {
+    let rtq = Rtq::new("stop-clear");
+    let running = rtq.ok(&["submit", "--shell", &until_go()]);
+    rtq.until(&running, "running");
+    let later = rtq.ok(&["submit", "--shell", "echo later"]);
+
+    let refused = rtq.run(&["stop", "--clear"]);
+    assert_eq!(refused.status.code(), Some(121), "{}", said(&refused));
+    assert!(
+        said(&refused).contains("1 task is waiting"),
+        "{}",
+        said(&refused)
+    );
+    assert!(
+        said(&refused).contains("rtq stop --clear --yes"),
+        "{}",
+        said(&refused)
+    );
+    assert_eq!(rtq.state(&later), "queued");
+    assert!(
+        !rtq.ok(&["list"])
+            .contains("once the running task has ended")
+    );
+
+    let stop = stopping(&rtq, &["stop", "--clear", "--yes"]);
+    assert_eq!(rtq.state(&later), "cancelled");
+    assert_eq!(rtq.state(&running), "running");
+    std::fs::write(rtq.home.join("go"), "").unwrap();
+    assert!(stop.wait_with_output().unwrap().status.success());
+    assert_eq!(rtq.state(&running), "succeeded");
+    rtq.ok(&["start"]);
+    assert!(rtq.ok(&["list"]).contains("Nothing is running or waiting."));
+}
+
+#[test]
+fn force_and_clear_leave_nothing_and_do_not_ask() {
+    let rtq = Rtq::new("stop-all");
     let running = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
     rtq.until(&running, "running");
-    rtq.ok(&["submit", "--shell", "echo later"]);
+    let later = rtq.ok(&["submit", "--shell", "echo later"]);
 
-    let refused = rtq.run(&["stop"]);
-    let said = String::from_utf8_lossy(&refused.stderr);
-    assert_eq!(refused.status.code(), Some(121), "{said}");
+    rtq.ok(&["stop", "--force", "--clear"]);
+    assert_eq!([rtq.state(&running), rtq.state(&later)], ["cancelled"; 2]);
+
+    // Also while rtq is not running, after a yes.
+    rtq.ok(&["start"]);
+    let running = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
+    rtq.until(&running, "running");
+    rtq.ok(&["stop", "--force"]);
+    assert_eq!(rtq.run(&["stop", "--clear"]).status.code(), Some(121));
+    assert_eq!(rtq.state(&running), "queued");
     assert!(
-        said.contains("1 task is running") && said.contains("1 task is waiting"),
-        "{said}"
+        rtq.ok(&["stop", "--clear", "--yes"])
+            .contains("not running")
     );
-    assert!(said.contains("rtq stop --yes"), "{said}");
-    assert_eq!(rtq.state(&running), "running");
-
-    rtq.ok(&["stop", "--yes"]);
-    assert_eq!(rtq.state(&running), "interrupted");
+    assert_eq!(rtq.state(&running), "cancelled");
 }
 
 #[test]
@@ -1477,11 +1633,8 @@ fn the_page_can_restart_and_stop_rtq() {
     };
     let own = format!("http://{address}");
 
-    let stop = r#"{"action":"stop","confirmed":true}"#;
+    let stop = r#"{"action":"stop"}"#;
     assert!(post("http://attacker.example", stop).starts_with("HTTP/1.1 403"));
-    let asked = post(&own, r#"{"action":"restart"}"#);
-    assert!(asked.starts_with("HTTP/1.1 409"), "{asked}");
-    assert!(asked.contains("run after the restart"), "{asked}");
     assert_eq!(rtq.state(&running), "running");
 
     // A browser keeps a connection open between requests. It has to end with
@@ -1494,14 +1647,18 @@ fn the_page_can_restart_and_stop_rtq() {
     assert!(kept.read(&mut [0; 1024]).unwrap() > 0);
 
     let first = pid().unwrap();
-    let restarted = post(&own, r#"{"action":"restart","confirmed":true}"#);
+    let restarted = post(&own, r#"{"action":"restart"}"#);
     assert!(restarted.starts_with("HTTP/1.1 200"), "{restarted}");
+    // It waits for the running task.
+    assert!(rtq.ok(&["list"]).contains("rtq restarts once"));
+    assert_eq!(pid().unwrap(), first);
+    rtq.ok(&["cancel", &running]);
     let started = Instant::now();
     while pid().is_none_or(|now| now == first) {
         assert!(started.elapsed() < Duration::from_secs(20), "no restart");
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert_eq!(rtq.state(&running), "interrupted");
+    assert_eq!(rtq.state(&running), "cancelled");
     let mut rest = Vec::new();
     if let Err(e) = kept.read_to_end(&mut rest) {
         use std::io::ErrorKind::{TimedOut, WouldBlock};
@@ -1510,7 +1667,7 @@ fn the_page_can_restart_and_stop_rtq() {
     // What waited runs in the new process.
     rtq.ok(&["wait", &later]);
 
-    // With nothing queued, stopping needs no confirmation.
+    // With nothing running, it stops at once.
     let stopped = post(&own, r#"{"action":"stop"}"#);
     assert!(stopped.starts_with("HTTP/1.1 200"), "{stopped}");
     let started = Instant::now();
@@ -1850,12 +2007,12 @@ fn a_step_that_does_not_succeed_keeps_the_later_ones_from_running() {
     rtq.ok(&["cancel", &blocker]);
     rtq.until(&next, "cancelled");
 
-    // And so does stopping rtq, which interrupts the running one.
+    // Stopping rtq does not, even at once: the running one is run again.
     let blocker = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
     let next = rtq.ok(&["submit", "--after", &blocker, "--shell", "echo no"]);
     rtq.until(&blocker, "running");
-    rtq.ok(&["stop", "--yes"]);
-    assert_eq!(rtq.state(&next), "cancelled");
+    rtq.ok(&["stop", "--force"]);
+    assert_eq!(rtq.state(&next), "queued");
 }
 
 fn write_env(path: &std::path::Path, text: &str) {
@@ -2259,12 +2416,12 @@ fn events_tell_what_happens_to_tasks() {
     let cut_off = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
     rtq.until(&cut_off, "running");
     listening.expect(&["added 5 queued", "started 5 running"]);
-    rtq.ok(&["stop", "--yes"]);
-    listening.expect(&["rtq_stopping", "interrupted 5 interrupted", "queue_empty"]);
+    rtq.ok(&["stop", "--force"]);
+    listening.expect(&["interrupted 5 queued", "rtq_stopping"]);
 
     // It goes on listening to the next one.
     rtq.ok(&["start"]);
-    listening.expect(&["rtq_started"]);
+    listening.expect(&["rtq_started", "started 5 running"]);
 }
 
 #[test]

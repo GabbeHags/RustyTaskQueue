@@ -1,18 +1,10 @@
 use std::fs;
 use std::process::{Child, ExitStatus};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use windows_sys::Win32::Foundation::{GENERIC_ALL, HWND};
 use windows_sys::Win32::System::Console::GetStdHandle;
-use windows_sys::Win32::System::StationsAndDesktops::{
-    CloseDesktop, CreateDesktopW, SetThreadDesktop,
-};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DM_GETDEFID, FindWindowW, GWL_EXSTYLE, GetDlgItem, GetWindowLongW, IDNO, IsWindowVisible,
-    PostMessageW, PostQuitMessage, SendMessageW, WM_COMMAND, WS_EX_TOPMOST,
-};
+use windows_sys::Win32::UI::WindowsAndMessaging::PostQuitMessage;
 
 use super::*;
 
@@ -242,85 +234,6 @@ fn lets_go_of_the_standard_handles() {
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(7));
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
-}
-
-/// Asks on a desktop that nobody sees, checks the window that appears and
-/// presses one of its buttons.
-fn answered(button: i32) -> bool {
-    let name = format!("rtq-sys-test-{}-{button}", std::process::id());
-    let title = wide(&name);
-    let desktop_name = wide(&name);
-    // SAFETY: the name ends with a zero, and nothing else is passed.
-    let desktop = unsafe {
-        CreateDesktopW(
-            desktop_name.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-            GENERIC_ALL,
-            std::ptr::null(),
-        )
-    };
-    assert!(!desktop.is_null());
-    let desktop_address = desktop as usize;
-    let enter = move || {
-        // SAFETY: the desktop stays open until both threads are done.
-        let ok = unsafe { SetThreadDesktop(desktop_address as _) };
-        assert_ne!(ok, 0);
-    };
-
-    // Set when `confirm` has returned, so that no window is waited for.
-    let answered = AtomicBool::new(false);
-    let answer = thread::scope(|scope| {
-        let asker = scope.spawn(|| {
-            enter();
-            let answer = confirm(&name, "A question from a test.");
-            answered.store(true, Ordering::Relaxed);
-            answer
-        });
-        let presser = scope.spawn(|| {
-            enter();
-            let mut window: HWND = std::ptr::null_mut();
-            until(|| {
-                // SAFETY: the title ends with a zero.
-                window = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
-                // SAFETY: a null or stale window is only reported as not visible.
-                let shown = unsafe { IsWindowVisible(window) } != 0;
-                shown || answered.load(Ordering::Relaxed)
-            });
-            // SAFETY: asks the window for its default button.
-            let default = unsafe { SendMessageW(window, DM_GETDEFID, 0, 0) };
-            // SAFETY: only reads the style of the window.
-            let style = unsafe { GetWindowLongW(window, GWL_EXSTYLE) };
-            // SAFETY: only looks for the icon of a message box.
-            let icon = unsafe { GetDlgItem(window, 0x14) };
-            // SAFETY: presses a button of the window.
-            unsafe { PostMessageW(window, WM_COMMAND, button as usize, 0) };
-            // A question that stays open would be waited for for ever.
-            if !until(|| answered.load(Ordering::Relaxed)) {
-                std::process::exit(101);
-            }
-            assert!(!window.is_null(), "no question appeared");
-            assert_eq!(default as u32 & 0xFFFF, IDNO as u32);
-            assert_ne!(style as u32 & WS_EX_TOPMOST, 0);
-            assert!(icon.is_null(), "an icon makes a sound");
-        });
-        presser.join().unwrap();
-        asker.join().unwrap()
-    });
-    // SAFETY: no thread is on it any more.
-    unsafe { CloseDesktop(desktop) };
-    answer
-}
-
-#[test]
-fn asks_a_question_and_returns_the_answer() {
-    assert!(answered(IDYES));
-    assert!(!answered(IDNO));
 }
 
 #[test]

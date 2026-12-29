@@ -3,6 +3,7 @@ use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
 
 use rtq_core::daemon::Daemon;
 use rtq_core::journal::Level;
+use rtq_core::model::Stopping;
 
 /// A ring of three arcs' worth of colour, drawn here so there is no image file.
 fn icon(busy: bool) -> Option<Icon> {
@@ -30,18 +31,6 @@ fn icon(busy: bool) -> Option<Icon> {
         }
     }
     Icon::from_rgba(pixels, SIZE as u32, SIZE as u32).ok()
-}
-
-/// Whether to exit: asks first when tasks are running or waiting.
-fn may_exit(daemon: &Daemon) -> bool {
-    let queue = daemon.snapshot(&[], 0);
-    let lost = queue.lost_by_stopping();
-    rtq_core::client::stop_warning(queue.running.len(), queue.waiting.len(), lost).is_none_or(
-        |warning| {
-            let text = format!("{warning}\n\nExit anyway?");
-            rtq_sys::confirm("Rusty Task Queue", &text)
-        },
-    )
 }
 
 /// Shows the icon and handles its messages. Returns only if it cannot.
@@ -83,14 +72,12 @@ pub fn run(daemon: &Daemon, web_port: u16) {
             if event.id == *open.id() {
                 let _ = rtq_core::client::open_url(&url);
             } else if event.id == *exit.id() {
-                if may_exit(daemon) {
-                    // Takes the icon away before the process ends.
+                // With nothing to wait for, the icon goes before the process
+                // does. Otherwise it stays to show what is still running.
+                if daemon.snapshot(&[], 0).running.is_empty() {
                     tray = None;
-                    daemon.shutdown();
                 }
-                // Exit chosen again while the question was open is not a
-                // reason to ask again.
-                while MenuEvent::receiver().try_recv().is_ok() {}
+                drop(daemon.stop(Stopping::Stop, false, false));
             }
         }
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
@@ -107,8 +94,12 @@ pub fn run(daemon: &Daemon, web_port: u16) {
         };
         let queue = daemon.snapshot(&[], 0);
         let busy = !queue.running.is_empty();
+        let stopping = match queue.stopping {
+            Some(_) => ", stopping",
+            None => "",
+        };
         let text = format!(
-            "{} running, {} waiting",
+            "{} running, {} waiting{stopping}",
             queue.running.len(),
             queue.waiting.len()
         );

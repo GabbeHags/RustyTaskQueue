@@ -473,9 +473,12 @@ async function refresh() {
     showPending(q.restart_pending);
     showConfigError(q.config_error);
     latest = { q, at: performance.now() };
+    // Taken back, or started again.
+    stopped = false;
     drawQueue();
     await fillFinished(q);
-    $('status').textContent = 'Order: ' + (q.order === 'fifo' ? 'first in, first out' : 'shortest first') +
+    $('status').textContent = (q.stopping ? pendingText(q.stopping) + ' ' : '') +
+      'Order: ' + (q.order === 'fifo' ? 'first in, first out' : 'shortest first') +
       '. Updated ' + new Date(q.generated_ms).toLocaleTimeString() + '.';
     document.title = (q.running.length ? '▶ ' : '') + (q.waiting.length ? '(' + q.waiting.length + ') ' : '') + 'Rusty Task Queue';
   } catch {
@@ -525,6 +528,10 @@ function greyOutAging() {
   row.querySelector('.why').hidden = !off;
 }
 
+// Said while rtq waits for the running task.
+const pendingText = then => 'rtq ' + (then === 'restart' ? 'restarts' : 'stops') +
+  ' once the running task has ended; `rtq start` takes that back.';
+
 const STOPPED = 'rtq is stopped. Start it again with `rtq start`; adding a task also starts it.';
 let stopped = false;
 const pause = ms => new Promise(done => setTimeout(done, ms));
@@ -556,26 +563,39 @@ async function reconnect(old) {
   $('status').textContent = 'rtq did not come back here. `rtq web` opens its page.';
 }
 
-async function control(action) {
-  const send = confirmed => fetch('/api/control', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action, confirmed }),
-  });
-  try {
-    let answer = await send(false);
-    // Tasks are running or waiting, so it needs a yes.
-    if (answer.status === 409) {
-      const question = action === 'stop' ? 'Stop rtq anyway?' : 'Restart rtq anyway?';
-      if (!confirm(await answer.text() + '\n\n' + question)) return;
-      answer = await send(true);
+// Follows the old background process until it is about to end. False when the
+// restart was taken back.
+async function untilRestarting(old) {
+  for (;;) {
+    try {
+      const q = await (await fetch('/api/queue', { cache: 'no-store' })).json();
+      const now = await (await fetch('/api/instance', { cache: 'no-store' })).json();
+      if (now.pid !== old.pid || !q.running.length) return true;
+      if (!q.stopping) return false;
+    } catch {
+      return true;
     }
+    await refresh();
+    await pause(1000);
+  }
+}
+
+async function control(action) {
+  try {
+    const answer = await fetch('/api/control', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action }),
+    });
     if (!answer.ok) throw new Error(await answer.text());
     const old = await answer.json();
     if (action === 'stop') {
       stopped = true;
       $('status').textContent = STOPPED;
-    } else {
+      // Says so instead when it still waits for a task.
+      await pause(500);
+      await refresh();
+    } else if (await untilRestarting(old)) {
       restarting = true;
       $('status').textContent = 'Restarting…';
       await reconnect(old);

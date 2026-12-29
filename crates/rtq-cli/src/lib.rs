@@ -12,9 +12,11 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::parser::ValueSource;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
-use rtq_core::client::{self, SubmitOptions};
+use rtq_core::client::{self, Stopped, SubmitOptions};
 use rtq_core::daemon;
-use rtq_core::model::{HIDDEN, Priority, Resource, State, is_secret_name, parse_duration};
+use rtq_core::model::{
+    HIDDEN, Priority, Resource, State, Stopping, is_secret_name, parse_duration,
+};
 use rtq_core::store::{CONFIG_VERSION, Store};
 
 use out::{say, tell};
@@ -205,9 +207,15 @@ enum Commands {
     },
     /// Start the background process (submitting a task also does)
     Start,
-    /// Stop the background process and the running task
+    /// Stop the background process once the running task has ended
     Stop {
-        /// Do not ask, even when tasks are running or waiting
+        /// Stop at once: the running task is killed, and runs again first
+        #[arg(long)]
+        force: bool,
+        /// Remove the waiting tasks, which cannot be undone
+        #[arg(long)]
+        clear: bool,
+        /// Do not ask before --clear removes tasks
         #[arg(short, long)]
         yes: bool,
     },
@@ -377,23 +385,26 @@ fn ask(warning: &str, question: &str, refused: &str) -> Result<bool> {
     Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
-/// Asks before stopping when there are tasks. Returns the exit code when rtq
-/// must not be stopped.
-fn confirm_stop(store: &Store) -> Result<Option<i32>> {
-    // Without a background process there is nothing to stop. Asked first, as
-    // the queue on disk needs settings that may not be readable.
-    if !client::is_running(store) {
-        return Ok(None);
-    }
+/// Asks before `rtq stop --clear` removes waiting tasks. Returns the exit code
+/// when nothing must change.
+fn confirm_clear(store: &Store) -> Result<Option<i32>> {
     let snapshot = client::snapshot(store, &[], 0)?;
-    let lost = snapshot.lost_by_stopping();
-    let warning = client::stop_warning(snapshot.running.len(), snapshot.waiting.len(), lost);
-    let Some(warning) = warning else {
+    let Some(warning) = client::clear_warning(snapshot.waiting.len()) else {
         return Ok(None);
     };
-    let refused = "rtq: not stopped; `rtq stop --yes` stops anyway";
-    let yes = ask(&warning, "Stop rtq anyway?", refused)?;
+    let refused = "rtq: not stopped; `rtq stop --clear --yes` removes them and stops";
+    let yes = ask(&warning, "Remove them and stop rtq?", refused)?;
     Ok((!yes).then_some(exit::RTQ))
+}
+
+/// What `rtq stop` says while it waits for the running task.
+fn waiting_to_stop(ids: &[u64]) {
+    let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
+    tell!(
+        "rtq: stopping once task {} has ended; Ctrl+C leaves it so, `rtq stop --force` stops \
+         at once and `rtq start` takes the stop back",
+        ids.join(", ")
+    );
 }
 
 fn execute(command: Commands) -> Result<i32> {
@@ -475,6 +486,13 @@ fn execute(command: Commands) -> Result<i32> {
             if !snapshot.daemon_running {
                 say!("rtq is not running.");
             }
+            if let Some(stopping) = snapshot.stopping {
+                let then = match stopping {
+                    Stopping::Stop => "stops",
+                    Stopping::Restart => "restarts",
+                };
+                say!("rtq {then} once the running task has ended; `rtq start` takes that back.");
+            }
             if snapshot.running.is_empty() && snapshot.waiting.is_empty() {
                 say!("Nothing is running or waiting.");
             }
@@ -529,6 +547,10 @@ fn execute(command: Commands) -> Result<i32> {
         }
         Commands::Start => {
             if client::is_running(&store) {
+                if client::resume(&store)? {
+                    say!("rtq goes on; the stop was taken back");
+                    return Ok(0);
+                }
                 return say_running(&store);
             }
             client::ensure_daemon(&store)?;
@@ -537,14 +559,21 @@ fn execute(command: Commands) -> Result<i32> {
                 client::web_url(&store)?
             );
         }
-        Commands::Stop { yes } => {
-            if !yes && let Some(code) = confirm_stop(&store)? {
+        Commands::Stop { force, clear, yes } => {
+            if clear
+                && !force
+                && !yes
+                && let Some(code) = confirm_clear(&store)?
+            {
                 return Ok(code);
             }
-            if client::stop(&store)? {
-                say!("rtq stopped");
-            } else {
-                say!("rtq was not running");
+            match client::stop(&store, force, clear, waiting_to_stop)? {
+                Stopped::Stopped => say!("rtq stopped"),
+                Stopped::NotRunning => say!("rtq was not running"),
+                Stopped::TakenBack => {
+                    tell!("rtq: not stopped; the stop was taken back");
+                    return Ok(exit::RTQ);
+                }
             }
         }
         Commands::Config { action } => {

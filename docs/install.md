@@ -39,7 +39,11 @@ rtq --version
 ## Update from source
 
 A running `rtq` keeps its program file locked, so it has to be stopped first.
-Stopping also stops the running task, so wait until `rtq list` shows none.
+`rtq stop` waits for the running task to finish, and no other task starts
+meanwhile.
+
+An `rtq` from before this still kills the running task when it stops. For that
+one update, wait until `rtq list` shows none.
 
 In your copy of the repository:
 

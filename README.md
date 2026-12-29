@@ -49,7 +49,7 @@ rtq list
 | `rtq cancel <id>...` | Remove a waiting task or stop a running one |
 | `rtq web` | Open the queue page |
 | `rtq start` | Start the background process |
-| `rtq stop [--yes]` | Stop the background process and the running task |
+| `rtq stop [--force] [--clear] [--yes]` | Stop the background process once the running task has ended |
 | `rtq config [set <key> <value>]` | Show or change settings |
 
 Options for `submit` and `run`:
@@ -151,18 +151,19 @@ A task that runs longer than expected is marked late. Nothing is stopped for you
 The background process starts with the first task. Only one runs at a time:
 starting `rtq` again says that it is running, gives the page's address and ends.
 The page is opened only when you ask, with `rtq web` or from the tray icon. On Windows it puts an icon in
-the tray: double-click it to open the queue page, or use the menu to exit. Exiting
-stops the running task; waiting tasks run the next time `rtq` starts.
+the tray: double-click it to open the queue page, or use the menu to exit.
 
-When tasks are running or waiting, both `Exit` and `rtq stop` ask first. Where
-nobody can answer, as when an agent runs it, `rtq stop` leaves `rtq` running and
-says so; `rtq stop --yes` stops without asking.
+`Exit` and `rtq stop` let the running task finish, start no other, and keep the
+waiting ones for the next time `rtq` starts. `rtq stop --force` stops at once and
+runs the killed task again first; `rtq stop --clear` removes the waiting tasks,
+after a yes. See
+[Stopping](docs/guide.md#stopping-restarting-and-crashes).
 
 The page is at <http://127.0.0.1:7878/>. It shows the queue, every finished task
 with its full output, and lets you change every setting below (on its own tab). Click a
 task to see its details, the `rtq` command that added it and its log; it cannot add, cancel
-or reorder tasks. Its `Stop` and `Restart` buttons act on `rtq` itself, and ask first when
-tasks are running or waiting. It is not reachable from other computers, and other websites
+or reorder tasks. Its `Stop` and `Restart` buttons act on `rtq` itself, once the running
+task has ended. It is not reachable from other computers, and other websites
 cannot send it changes.
 
 The page updates as soon as something happens to a task. Other programs can follow
