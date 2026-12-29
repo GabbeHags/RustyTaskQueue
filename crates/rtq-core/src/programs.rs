@@ -46,6 +46,10 @@ pub struct Program {
     /// nodes of the graph.
     #[serde(default)]
     pub calls: Option<usize>,
+    /// No text says that the script runs it: only the processes show it, and
+    /// `line` is 0.
+    #[serde(default)]
+    pub seen_only: bool,
 }
 
 /// One argument as a script has it.
@@ -213,6 +217,21 @@ impl Cleaner {
                 continue;
             }
             match c {
+                // The quote that starts a block of text ends with its own
+                // line, as the block is left out. A variable stands for it.
+                '@' if ps
+                    && matches!(chars.get(at), Some(&('"' | '\'')))
+                    && chars[at + 1..].iter().all(|c| c.is_whitespace()) =>
+                {
+                    out.push_str(TEXT);
+                    resume = chars.len();
+                }
+                // An escaped quote of PowerShell starts no text.
+                '`' if ps => {
+                    out.push(c);
+                    out.extend(chars.get(at));
+                    resume = at + 1;
+                }
                 '"' | '\'' if !(cmd && c == '\'') => {
                     self.quote = Some(c);
                     // A text that starts a command is only printed or handed
@@ -772,9 +791,18 @@ fn assign(lines: &[(usize, Line)], processes: &[Ran]) -> Vec<Found> {
             Some(first) => first.clone(),
             None => graph::program(process.name),
         };
-        let mut candidates: Vec<usize> = (0..lines.len())
-            .filter(|&i| lines[i].1.name.as_deref() == Some(&name) && !lines[i].1.elsewhere)
-            .collect();
+        let named = |name: &str| {
+            (0..lines.len())
+                .filter(|&i| lines[i].1.name.as_deref() == Some(name) && !lines[i].1.elsewhere)
+                .collect::<Vec<usize>>()
+        };
+        let (mut words, mut candidates) = (words, named(&name));
+        // A batch file is known by its own name, while a line may start the
+        // `cmd` that runs it, with the file in a variable.
+        if candidates.is_empty() && batch_file(process.command).is_some() {
+            words = graph::arguments(process.command);
+            candidates = named("cmd");
+        }
         // What runs under another script's process is that script's.
         if let Some(under) = process.under
             && candidates.iter().any(|&i| lines[i].0 == under)
@@ -901,6 +929,7 @@ pub(crate) fn boxes(
                 guessed: here.guessed,
                 more: 0,
                 calls: None,
+                seen_only: false,
             };
             (program, here.spans)
         })
@@ -958,9 +987,57 @@ fn fold(programs: Vec<(Program, Vec<Span>)>, now: u64) -> Vec<Program> {
             guessed: folded.iter().any(|p| p.0.guessed),
             more: folded.len() as u32,
             calls: None,
+            seen_only: folded.iter().all(|p| p.0.seen_only),
         });
     }
     shown
+}
+
+/// A box for each program that was seen to run under a script whose text is not
+/// there, with all its runs.
+pub(crate) fn seen_boxes(processes: &[(usize, Ran)], task: &Progressed) -> Vec<Program> {
+    let mut programs: Vec<(Program, Vec<Span>)> = Vec::new();
+    for (script, process) in processes {
+        let mut words = command(process.command);
+        if words.is_empty() {
+            words.push(graph::program(process.name));
+        }
+        // The console of Windows is no program that a script runs.
+        if words[0] == "conhost" {
+            continue;
+        }
+        let written = written(&words, "");
+        let found = programs
+            .iter()
+            .position(|(p, _)| p.script == *script && p.written == written);
+        let found = found.unwrap_or_else(|| {
+            let program = Program {
+                script: *script,
+                line: 0,
+                written,
+                seen: None,
+                state: Progress::Done,
+                runs: 0,
+                ran_ms: None,
+                guessed: false,
+                more: 0,
+                calls: None,
+                seen_only: true,
+            };
+            programs.push((program, Vec::new()));
+            programs.len() - 1
+        });
+        let (program, spans) = &mut programs[found];
+        spans.push(process.span);
+        program.runs += 1;
+        program.seen = Some(process.command.to_string()).filter(|c| !c.is_empty());
+        program.ran_ms = Some(graph::covered(spans.clone(), task.now));
+        if task.running && process.span.1.is_none() {
+            program.state = Progress::Running;
+        }
+    }
+    programs.sort_by_key(|p| p.0.script);
+    fold(programs, task.now)
 }
 
 #[cfg(test)]

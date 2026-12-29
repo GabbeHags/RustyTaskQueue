@@ -815,6 +815,11 @@ go by [the processes of the task](#the-processes-of-a-task):
 - A script that is called from several scripts does not count towards any of
   them, as `rtq` cannot tell which one called it.
 
+What no script names is drawn from the processes alone, in italics: a batch file
+that a script writes while the task runs and then starts, say, with the programs
+it runs and the scripts it calls in turn. Only what has run is there, and no
+text of it can be shown.
+
 Where [it is known](#time-estimates), each box also shows what the script was
 expected to take, as `est. 2m 10s`.
 

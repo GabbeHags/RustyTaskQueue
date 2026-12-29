@@ -67,6 +67,7 @@
   #task-graph .node.running { --state: light-dark(#0b62c4, #6cb6ff); }
   #task-graph .node.done { --state: light-dark(#1a7f37, #4ac26b); }
   /* The border says it too, so that it does not depend on color alone. */
+  #task-graph .node.seen-only text { font-style: italic; }
   #task-graph .node.not_started rect { stroke-dasharray: 6 4; }
   #task-graph .node.skipped rect, #task-graph .node.unknown rect { stroke-dasharray: 2 3; }
   pre { border: 1px solid var(--line); border-radius: 6px; padding: .6rem .8rem; max-height: 65vh; overflow: auto; font-size: .82rem; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -970,19 +971,25 @@ function findScript(script, path) {
 // A program box is known by where its line is, not by what it says.
 const programKey = p => '\n' + p.script + ':' + p.line + ':' + p.written;
 
+// Said of what no script names, and shown in italics.
+const SEEN_ONLY = 'Seen in the processes, not in the text of a script.';
+
 // The script or program of the selected box, below the graph.
 function showSelected(view) {
   const panel = $('task-graph').querySelector('section');
   const program = view.programs?.find(p => programKey(p) === view.selected);
   if (program) {
     const seen = program.seen === null ? 'Not seen to run.' : 'Seen to run:';
-    const parts = [el('p', 'meta', 'Line ' + program.line + ': ' + program.written), el('p', 'meta', seen)];
+    const where = program.seen_only ? program.written + '. ' + SEEN_ONLY : 'Line ' + program.line + ': ' + program.written;
+    const parts = [el('p', 'meta', where), el('p', 'meta', seen)];
     if (program.seen !== null) parts.push(el('pre', '', program.seen));
     update({}, panel, parts);
     return;
   }
   const script = view.selected === null ? null : findScript(view.scripts, view.selected);
   const parts = script === null ? [] : scriptContents({ ...script, calls: [] });
+  const node = view.nodes?.find(n => n.path === view.selected);
+  if (node?.seen_only) parts.push(el('p', 'meta', node.path), el('p', 'meta', SEEN_ONLY));
   update({}, panel, parts);
 }
 
@@ -1025,6 +1032,7 @@ function fillGraph(view, graph) {
   view.graph = text;
   view.programs = programs;
   const { nodes, edges } = graph;
+  view.nodes = nodes;
   const note = $('task-graph-note');
   note.textContent = graph.note ?? '';
   note.hidden = !graph.note;
@@ -1093,13 +1101,14 @@ function fillGraph(view, graph) {
   };
   nodes.forEach((n, i) => {
     const [x, y] = places[i];
-    draw(n.path, n.state, x, y, WIDTH, chain && i === 0 ? 'Command line' : fileName(n.path), howFar(n), (chain && i === 0 ? 'Command line' : n.path) + ': ' + howFar(n), '');
+    const only = n.seen_only ? '\n' + SEEN_ONLY : '';
+    draw(n.path, n.state, x, y, WIDTH, chain && i === 0 ? 'Command line' : fileName(n.path), howFar(n), (chain && i === 0 ? 'Command line' : n.path) + ': ' + howFar(n) + only, n.seen_only ? ' seen-only' : '');
     shown[i].forEach((p, row) => {
       const top = y + (row + 1) * DOWN;
       picture.append(svg('path', { class: 'edge', d: `M${x + 8} ${top - DOWN + HEIGHT} V${top + HEIGHT / 2} H${x + INDENT}` }));
       const how = howFar(p);
-      const title = p.written + ': ' + how + (p.seen === null ? '' : '\nSeen to run: ' + p.seen);
-      draw(programKey(p), p.state, x + INDENT, top, WIDTH - INDENT, p.written, how, title, ' program');
+      const title = p.written + ': ' + how + (p.seen === null ? '' : '\nSeen to run: ' + p.seen) + (p.seen_only ? '\n' + SEEN_ONLY : '');
+      draw(programKey(p), p.state, x + INDENT, top, WIDTH - INDENT, p.written, how, title, p.seen_only ? ' program seen-only' : ' program');
     });
   });
   box.querySelector('div').replaceChildren(picture);
