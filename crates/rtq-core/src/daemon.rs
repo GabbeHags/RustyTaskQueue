@@ -1416,6 +1416,7 @@ mod tests {
 
     #[test]
     fn a_look_records_what_runs_and_so_does_watching() {
+        let _limit = crate::testing::time_limit();
         let home = Home::new();
         let log = home.0.join("log");
         let (mut child, tree) = start(&home.spec(&sleep(30)), &log).unwrap();
@@ -1538,6 +1539,7 @@ mod tests {
 
     #[test]
     fn a_task_that_runs_past_its_estimate_is_told_late_once() {
+        let _limit = crate::testing::time_limit();
         let home = Home::new();
         let daemon = home.daemon();
         add(&daemon, 2, State::Running, home.spec("a"));
@@ -1705,6 +1707,7 @@ mod tests {
 
     #[test]
     fn what_a_task_did_teaches_how_long_its_script_takes() {
+        let _limit = crate::testing::time_limit();
         let home = Home::new();
         let daemon = home.daemon();
         let line = home.script(&sleep(1));
@@ -1756,6 +1759,7 @@ mod tests {
 
     #[test]
     fn what_is_known_of_a_running_task_is_shown_and_kept() {
+        let _limit = crate::testing::time_limit();
         let home = Home::new();
         let daemon = home.daemon();
         add(&daemon, 1, State::Running, home.spec("a"));
@@ -2243,6 +2247,7 @@ mod tests {
 
     #[test]
     fn the_script_of_an_estimator_is_copied_before_it_runs() {
+        let _limit = crate::testing::time_limit();
         let home = std::env::temp_dir().join(format!("rtq-estimator-copy-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         // It removes what it calls, so only an earlier copy can have it. The
@@ -2295,6 +2300,7 @@ mod tests {
 
     #[test]
     fn a_cancel_while_the_task_starts_is_not_lost() {
+        let _limit = crate::testing::time_limit();
         let home = std::env::temp_dir().join(format!("rtq-early-cancel-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         let daemon = daemon_in(&home);

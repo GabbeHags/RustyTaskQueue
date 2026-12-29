@@ -1,4 +1,9 @@
-//! Input for the property tests.
+//! What tests of several modules need.
+
+use std::io::Write;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
 
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -12,4 +17,24 @@ pub(crate) fn text(pieces: &'static [&'static str]) -> impl Strategy<Value = Str
         1 => any::<char>().prop_map(String::from),
     ];
     proptest::collection::vec(piece, 0..40).prop_map(|pieces| pieces.concat())
+}
+
+/// Keep it until the test is over.
+pub(crate) struct TimeLimit(#[allow(dead_code)] mpsc::Sender<()>);
+
+/// For a test that waits for a process or a thread: if something it uses is
+/// broken, it would wait for ever. This ends the run of the tests instead,
+/// which fails it.
+pub(crate) fn time_limit() -> TimeLimit {
+    let test = thread::current().name().unwrap_or("a test").to_string();
+    let (sender, receiver) = mpsc::channel::<()>();
+    thread::spawn(move || {
+        let waited = receiver.recv_timeout(Duration::from_secs(30));
+        if waited == Err(RecvTimeoutError::Timeout) {
+            // Not `eprintln`, whose output is lost with the process.
+            let _ = writeln!(std::io::stderr(), "{test} did not end in time");
+            std::process::exit(101);
+        }
+    });
+    TimeLimit(sender)
 }

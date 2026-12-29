@@ -1049,6 +1049,7 @@ name = "rtq-sys"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "proptest",
  "windows-sys 0.101.0",
 ]
 

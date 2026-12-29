@@ -10,7 +10,7 @@ use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
 };
 use windows_sys::Win32::Foundation::{
-    FILETIME, HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING, WAIT_TIMEOUT,
+    ERROR_MORE_DATA, FILETIME, HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Console::{
     STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
@@ -46,6 +46,23 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 /// A message of our own, unlike any that a job sends.
 const WAKE: u32 = u32::MAX;
 
+/// Flags put together. A function, so that a test can tell it from a `^`, which
+/// gives the same for flags that share no bit.
+fn union(flags: &[u32]) -> u32 {
+    flags.iter().fold(0, |all, flag| all | flag)
+}
+
+/// The longest a wait can be told to last without never ending.
+fn millis(wait: Duration) -> u32 {
+    u32::try_from(wait.as_millis()).map_or(0xFFFF_FFFE, |millis| millis.min(0xFFFF_FFFE))
+}
+
+/// CPU time from the two counts of a job, in steps of 100 ns.
+fn cpu_from_steps(user: i64, kernel: i64) -> Option<Duration> {
+    let steps = u64::try_from(user + kernel).ok()?;
+    Some(Duration::from_nanos(steps.saturating_mul(100)))
+}
+
 fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
@@ -75,7 +92,7 @@ impl ProcessTree {
         tree.report_to_port()?;
         tree.set_limits(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
         // Suspended, so it cannot start children before it is in the job.
-        command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+        command.creation_flags(union(&[CREATE_SUSPENDED, CREATE_NO_WINDOW]));
         let mut child = command.spawn()?;
         // SAFETY: both handles are open.
         let assigned =
@@ -135,7 +152,6 @@ impl ProcessTree {
     /// Waits for a process of the tree to start or end. `None` when nothing
     /// happened in that time. Windows does not promise to report every one.
     pub fn next_change(&self, wait: Duration) -> Option<Change> {
-        let millis = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX - 1);
         let (mut message, mut key, mut value) = (0, 0, std::ptr::null_mut());
         // SAFETY: the port is open, and all three are valid for writes.
         let ok = unsafe {
@@ -144,7 +160,7 @@ impl ProcessTree {
                 &mut message,
                 &mut key,
                 &mut value,
-                millis,
+                millis(wait),
             )
         };
         if ok == 0 {
@@ -198,9 +214,10 @@ impl ProcessTree {
                 std::ptr::null_mut(),
             )
         };
-        // Counted in steps of 100 ns.
-        let steps = u64::try_from(info.TotalUserTime + info.TotalKernelTime).ok()?;
-        (ok != 0).then(|| Duration::from_nanos(steps.saturating_mul(100)))
+        if ok == 0 {
+            return None;
+        }
+        cpu_from_steps(info.TotalUserTime, info.TotalKernelTime)
     }
 
     /// The id and stamp of each process that has not ended. No stamp is
@@ -212,7 +229,7 @@ impl ProcessTree {
     /// One process of the tree, which may have just ended. `None` if it can
     /// no longer be opened.
     pub fn process(&self, pid: u32) -> Option<Process> {
-        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+        let access = union(&[PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE]);
         let process = open(pid, access).ok()?;
         let mut inside = 0;
         // SAFETY: both handles are open, and `inside` is valid for writes.
@@ -242,11 +259,17 @@ impl ProcessTree {
 
     /// The ids of the processes in the job.
     fn ids(&self) -> Vec<u32> {
-        let mut room = 256;
+        self.ids_from(256)
+    }
+
+    /// As `ids`, first with room for this many.
+    fn ids_from(&self, mut room: usize) -> Vec<u32> {
+        // Where the ids start in the struct, counted in `usize`, which also
+        // keeps it aligned.
+        let first = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList)
+            / size_of::<usize>();
         loop {
-            // One id is part of the struct. `usize` keeps it aligned.
-            let header = size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() / size_of::<usize>();
-            let mut buffer = vec![0usize; header + room];
+            let mut buffer = vec![0usize; first + room];
             let bytes = size_of_val(buffer.as_slice()) as u32;
             // SAFETY: the pointer and size describe `buffer`.
             let ok = unsafe {
@@ -258,20 +281,19 @@ impl ProcessTree {
                     std::ptr::null_mut(),
                 )
             };
+            // Read at once, before anything else can replace it.
+            let error = io::Error::last_os_error();
             let list = buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
             // SAFETY: the buffer is aligned, and large enough for the struct.
             let list_header = unsafe { list.read() };
-            let assigned = list_header.NumberOfAssignedProcesses as usize;
-            // It fails when not all of them fit.
-            if assigned > room {
-                room = assigned * 2;
-                continue;
-            }
             if ok == 0 {
+                // Not all of them fit.
+                if error.raw_os_error() == Some(ERROR_MORE_DATA as i32) {
+                    room = list_header.NumberOfAssignedProcesses as usize;
+                    continue;
+                }
                 return Vec::new();
             }
-            let first = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList)
-                / size_of::<usize>();
             return buffer[first..]
                 .iter()
                 .take(list_header.NumberOfProcessIdsInList as usize)
@@ -299,8 +321,12 @@ fn times(process: &OwnedHandle) -> Option<(u64, u64)> {
     let [created, exited, kernel, user] = &mut times;
     // SAFETY: the handle is open and all four are valid for writes.
     let ok = unsafe { GetProcessTimes(process.as_raw_handle(), created, exited, kernel, user) };
-    let whole = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
     (ok != 0).then(|| (whole(times[0]), whole(times[1])))
+}
+
+/// The two halves of a `FILETIME` as one number.
+fn whole(time: FILETIME) -> u64 {
+    (u64::from(time.dwHighDateTime) << 32) + u64::from(time.dwLowDateTime)
 }
 
 /// The id of the process that started this one.
@@ -358,7 +384,7 @@ pub fn command_line(pid: u32) -> Option<String> {
             std::ptr::null_mut(),
         )
     };
-    if status < 0 {
+    if status != 0 {
         return None;
     }
     // SAFETY: the buffer now starts with this struct, and is aligned for it.
@@ -414,8 +440,8 @@ pub fn spawn_detached(mut command: Command) -> io::Result<()> {
         .stderr(Stdio::null());
     // Breaking away keeps it alive when the caller's job object is closed.
     // Some jobs forbid that, and then it starts inside the job.
-    let flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
-    command.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB);
+    let flags = union(&[CREATE_NO_WINDOW, CREATE_NEW_PROCESS_GROUP]);
+    command.creation_flags(union(&[flags, CREATE_BREAKAWAY_FROM_JOB]));
     if command.spawn().is_err() {
         command.creation_flags(flags);
         command.spawn()?;
@@ -439,7 +465,13 @@ pub fn close_std_handles() {
 pub fn confirm(title: &str, text: &str) -> bool {
     let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
     let (title, text) = (wide(title), wide(text));
-    let style = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST;
+    let style = union(&[
+        MB_YESNO,
+        MB_ICONWARNING,
+        MB_DEFBUTTON2,
+        MB_SETFOREGROUND,
+        MB_TOPMOST,
+    ]);
     // SAFETY: no owner window, and both strings end with a zero and outlive
     // the call.
     let answer = unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), style) };
@@ -465,3 +497,9 @@ pub fn run_message_loop(every_millis: u32, mut after: impl FnMut()) {
     // SAFETY: stops the timer started above.
     unsafe { KillTimer(std::ptr::null_mut(), timer) };
 }
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod properties;
