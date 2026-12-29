@@ -465,13 +465,10 @@ pub fn close_std_handles() {
 pub fn confirm(title: &str, text: &str) -> bool {
     let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
     let (title, text) = (wide(title), wide(text));
-    let style = union(&[
-        MB_YESNO,
-        MB_ICONWARNING,
-        MB_DEFBUTTON2,
-        MB_SETFOREGROUND,
-        MB_TOPMOST,
-    ]);
+    // Windows plays a sound for the icon, also when the window is on a desktop
+    // that nobody sees, so the tests ask without one.
+    let icon = if cfg!(test) { 0 } else { MB_ICONWARNING };
+    let style = union(&[MB_YESNO, icon, MB_DEFBUTTON2, MB_SETFOREGROUND, MB_TOPMOST]);
     // SAFETY: no owner window, and both strings end with a zero and outlive
     // the call.
     let answer = unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), style) };

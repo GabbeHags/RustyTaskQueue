@@ -307,7 +307,7 @@ fn answered(button: i32) -> bool {
             assert!(!window.is_null(), "no question appeared");
             assert_eq!(default as u32 & 0xFFFF, IDNO as u32);
             assert_ne!(style as u32 & WS_EX_TOPMOST, 0);
-            assert!(!icon.is_null());
+            assert!(icon.is_null(), "an icon makes a sound");
         });
         presser.join().unwrap();
         asker.join().unwrap()
