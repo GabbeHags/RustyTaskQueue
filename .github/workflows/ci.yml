@@ -5,8 +5,9 @@
 # until it is marked ready. When only code for one system changed,
 # both are still built, and only that system runs the tests. When the files of CI
 # or of cargo change on main, the open pull requests have to run it again.
-# Also the text of the badge in the README.
-name: checks
+# Each check has a job of its own, so that the name of a failed one says what
+# failed. The name of the workflow is also the text of the badge in the README.
+name: CI
 on:
   pull_request:
     # The usual three, and the two that make a pull request a draft or ready.
@@ -32,7 +33,7 @@ jobs:
   # file in `unix.rs`, `unix/`, `windows.rs` or `windows/` is compiled for that
   # system alone.
   tested:
-    name: needs testing?
+    name: plan what to test
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     permissions:
@@ -44,10 +45,12 @@ jobs:
       # The one system whose tests are needed, or nothing when both are.
       only: ${{ steps.code.outputs.only }}
     steps:
-      - uses: actions/checkout@v7
+      - name: check out
+        uses: actions/checkout@v7
         with:
           fetch-depth: 2
-      - id: code
+      - name: which files changed?
+        id: code
         env:
           BEFORE: ${{ github.event.before }}
         run: |
@@ -80,7 +83,8 @@ jobs:
             *) echo "Only documentation changed."; echo "skip=true" >> "$GITHUB_OUTPUT" ;;
           esac
 
-      - id: find
+      - name: did the pull request already test this?
+        id: find
         if: github.event_name == 'push' && steps.code.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -116,11 +120,13 @@ jobs:
           echo "#$number already tested these files."
           echo "skip=true" >> "$GITHUB_OUTPUT"
 
-  # Saves the built dependencies that the test and mutation jobs start from. A
-  # pull request can read a cache saved on main, but not one saved by another
-  # pull request. The test jobs cannot save it, as most pushes to main skip them.
+  # Saves the built dependencies that the jobs below start from. A pull request
+  # can read a cache saved on main, but not one saved by another pull request.
+  # The other jobs cannot save it, as most pushes to main skip them.
   cache:
-    name: cache (${{ matrix.os }})
+    # GitHub adds the system to the name. An expression here would show as it is
+    # written when the job is skipped.
+    name: save dependency cache
     if: github.event_name == 'push'
     strategy:
       fail-fast: false
@@ -128,65 +134,134 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install stable --profile minimal --component clippy
-      - run: rustup default stable
+      - &checkout
+        name: check out
+        uses: actions/checkout@v7
+      - name: install Rust
+        run: rustup toolchain install stable --profile minimal --component clippy
+      - &use-stable
+        name: use stable Rust
+        run: rustup default stable
       # Only asks whether there is a cache for this Cargo.lock and Rust version,
       # and saves one after the builds below when there is not.
-      - id: cache
+      - name: is there a cache already?
+        id: cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: deps
           lookup-only: true
-      # One build for each kind that the test jobs make.
-      - if: steps.cache.outputs.cache-hit != 'true'
+      # One build for each kind that the jobs below make.
+      - name: build for clippy
+        if: steps.cache.outputs.cache-hit != 'true'
         run: cargo clippy --locked --profile ci --all-targets
-      - if: steps.cache.outputs.cache-hit != 'true'
+      - name: build for the tests
+        if: steps.cache.outputs.cache-hit != 'true'
         run: cargo test --locked --profile ci --no-run
-      - if: steps.cache.outputs.cache-hit != 'true'
+      - name: build for release
+        if: steps.cache.outputs.cache-hit != 'true'
         run: cargo build --locked --profile ci-release
 
-  # One job for each system rather than a matrix, so that the mutation tests of a
-  # system wait for its own tests only.
-  test-linux:
-    name: test (linux)
+  # The formatting is the same on every system, so it is checked once.
+  format:
+    name: format
     needs: tested
     # Runs unless the job above said to skip, so also when it fails. Not on a
     # draft, where that job does not run.
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' }}
+    if: &if-needed ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
-    steps: &test-steps
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
-      - run: rustup default stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+    steps:
+      - *checkout
+      - name: install Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt
+      - *use-stable
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+  clippy-linux:
+    name: clippy (linux)
+    needs: tested
+    if: *if-needed
+    runs-on: ubuntu-latest
+    steps: &clippy-steps
+      - *checkout
+      - name: install Rust
+        run: rustup toolchain install stable --profile minimal --component clippy
+      - *use-stable
+      - &restore-cache
+        name: restore dependency cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: deps
           save-if: false
-      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+      - name: cargo clippy
+        run: cargo clippy --locked --profile ci --all-targets -- -D warnings
+
+  clippy-windows:
+    name: clippy (windows)
+    needs: tested
+    if: *if-needed
+    runs-on: windows-latest
+    steps: *clippy-steps
+
+  release-build-linux:
+    name: release build (linux)
+    needs: tested
+    if: *if-needed
+    runs-on: ubuntu-latest
+    steps: &release-steps
+      - *checkout
+      - &install-rust
+        name: install Rust
+        run: rustup toolchain install stable --profile minimal
+      - *use-stable
+      - *restore-cache
+      - name: cargo build
+        run: cargo build --locked --profile ci-release
+
+  release-build-windows:
+    name: release build (windows)
+    needs: tested
+    if: *if-needed
+    runs-on: windows-latest
+    steps: *release-steps
+
+  # One job for each system rather than a matrix, so that the mutation tests of a
+  # system wait for its own tests only. Skipped when only code for the other
+  # system changed.
+  test-linux:
+    name: test (linux)
+    needs: tested
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' && needs.tested.outputs.only != 'Windows' }}
+    runs-on: ubuntu-latest
+    steps: &test-steps
+      - *checkout
+      - *install-rust
+      - *use-stable
+      - *restore-cache
+      - &nextest
+        name: install nextest
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: nextest@0.9.154
-      - run: cargo fmt --all --check
-      - run: cargo clippy --locked --profile ci --all-targets -- -D warnings
-      - if: needs.tested.outputs.only == '' || needs.tested.outputs.only == runner.os
+      - name: tests
         run: cargo nextest run --locked --cargo-profile ci --no-fail-fast
       # nextest does not run the examples in the documentation.
-      - if: needs.tested.outputs.only == '' || needs.tested.outputs.only == runner.os
+      - name: documentation examples
+        if: ${{ !cancelled() }}
         run: cargo test --locked --profile ci --doc
-      - run: cargo build --locked --profile ci-release
 
   test-windows:
     name: test (windows)
     needs: tested
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' && needs.tested.outputs.only != 'Linux' }}
     runs-on: windows-latest
     steps: *test-steps
 
-  # The one check the ruleset on main requires, so that the systems above can
+  # The one check the ruleset on main requires, so that the jobs above can
   # change without changing the ruleset.
   checks:
     name: checks
-    needs: [tested, test-linux, test-windows]
+    needs: [tested, format, clippy-linux, clippy-windows, release-build-linux, release-build-windows, test-linux, test-windows]
     # A skipped job would count as passed, so this one runs even after a failure.
     if: always()
     runs-on: ubuntu-latest
@@ -203,7 +278,8 @@ jobs:
       # HEAD is the pull request merged into its base as it was when the run
       # started, and a re-run keeps it. The history of main is fetched as it is
       # now.
-      - if: github.event_name == 'pull_request'
+      - name: check out with history
+        if: github.event_name == 'pull_request'
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -215,11 +291,29 @@ jobs:
             echo "::error::The CI or Cargo files on main changed after this run. Rebase on main."
             exit 1
           }
-      - run: test "$LINUX $WINDOWS" = "success success" || test "$SKIP $LINUX $WINDOWS" = "true skipped skipped"
+      # A job passes by succeeding, or by being skipped when it was not needed.
+      # Every one that did not is named.
+      - name: did every job pass?
         env:
-          LINUX: ${{ needs.test-linux.result }}
-          WINDOWS: ${{ needs.test-windows.result }}
+          RESULTS: ${{ toJSON(needs) }}
           SKIP: ${{ needs.tested.outputs.skip }}
+          ONLY: ${{ needs.tested.outputs.only }}
+        run: |
+          failed=0
+          while read -r job result; do
+            case "$job $result" in
+              "tested "*) continue ;;
+              *" success") continue ;;
+              *" skipped")
+                [ "$SKIP" = true ] && continue
+                [ "$job $ONLY" = "test-linux Windows" ] && continue
+                [ "$job $ONLY" = "test-windows Linux" ] && continue
+                ;;
+            esac
+            echo "::error::$job: $result"
+            failed=1
+          done < <(jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<< "$RESULTS")
+          exit "$failed"
 
   # A check that passed stays passed when main moves on, so after a change to the
   # files of CI or cargo the runs going on are cancelled and it is asked for again, and
@@ -233,11 +327,13 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      - uses: actions/checkout@v7
+      - name: check out with history
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           filter: blob:none
-      - env:
+      - name: did this push change the CI or Cargo files?
+        env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           BEFORE: ${{ github.event.before }}
@@ -254,7 +350,7 @@ jobs:
   # `mutants` job at the end is their result, apart from `checks` above, so that
   # a maintainer can merge without it.
   mutants-plan:
-    name: mutants (plan)
+    name: plan mutation tests
     if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     outputs:
@@ -265,15 +361,19 @@ jobs:
     steps:
       # HEAD is the pull request merged into its base, so with its first parent
       # it holds exactly what the pull request changes.
-      - uses: actions/checkout@v7
+      - &checkout-merge
+        name: check out
+        uses: actions/checkout@v7
         with:
           fetch-depth: 2
-      - run: rustup toolchain install stable --profile minimal
-      - run: rustup default stable
-      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+      - *install-rust
+      - *use-stable
+      - name: install cargo-mutants
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-mutants@27.1.0
-      - id: plan
+      - name: count the mutants and shards
+        id: plan
         run: |
           git diff HEAD^1 HEAD --output=mutants.diff
           # How many runners a system gets: about 20 mutants each, at most 8.
@@ -293,7 +393,8 @@ jobs:
 
   # Code that both systems share, and the code for Unix.
   mutants-linux:
-    name: mutants (linux ${{ matrix.shard }})
+    # GitHub adds the shard to the name.
+    name: mutation tests, linux shard
     # `test-linux` has passed the whole test suite, so it is not run again here.
     # It needs a job that pull requests skip, so the results are asked for by name.
     needs: [test-linux, mutants-plan]
@@ -304,25 +405,24 @@ jobs:
         shard: ${{ fromJSON(needs.mutants-plan.outputs.shards) }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 2
-      - run: rustup toolchain install stable --profile minimal
-      - run: rustup default stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: deps
-          save-if: false
-      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+      - *checkout-merge
+      - *install-rust
+      - *use-stable
+      - *restore-cache
+      - name: install cargo-mutants and nextest
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-mutants@27.1.0,nextest@0.9.154
-      - run: git diff HEAD^1 HEAD --output=mutants.diff
+      - name: write the diff of the pull request
+        run: git diff HEAD^1 HEAD --output=mutants.diff
       # In place, as this checkout is thrown away.
-      - run: >-
+      - name: cargo mutants
+        run: >-
           scripts/mutants.sh --in-place --in-diff mutants.diff
           --shard ${{ matrix.shard }}/${{ needs.mutants-plan.outputs.count }}
           --baseline skip --timeout 60 --test-tool nextest --profile ci
-      - uses: actions/upload-artifact@v7
+      - name: upload the results
+        uses: actions/upload-artifact@v7
         if: always()
         with:
           name: mutants-linux-${{ matrix.shard }}
@@ -330,7 +430,7 @@ jobs:
 
   # Only the code that is compiled on Windows alone: the rest is tried above.
   mutants-windows:
-    name: mutants (windows ${{ matrix.shard }})
+    name: mutation tests, windows shard
     needs: [test-windows, mutants-plan]
     if: ${{ !cancelled() && needs.test-windows.result == 'success' && needs.mutants-plan.result == 'success' && needs.mutants-plan.outputs.windows-count != '0' }}
     strategy:
@@ -339,25 +439,24 @@ jobs:
         shard: ${{ fromJSON(needs.mutants-plan.outputs.windows-shards) }}
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 2
-      - run: rustup toolchain install stable --profile minimal
-      - run: rustup default stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: deps
-          save-if: false
-      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+      - *checkout-merge
+      - *install-rust
+      - *use-stable
+      - *restore-cache
+      - name: install cargo-mutants and nextest
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-mutants@27.1.0,nextest@0.9.154
-      - run: git diff HEAD^1 HEAD --output=mutants.diff
-      - run: >-
+      - name: write the diff of the pull request
+        run: git diff HEAD^1 HEAD --output=mutants.diff
+      - name: cargo mutants
+        run: >-
           scripts/mutants.ps1 --in-place --in-diff mutants.diff
           --file '**/windows.rs' --file '**/windows/**'
           --shard ${{ matrix.shard }}/${{ needs.mutants-plan.outputs.windows-count }}
           --baseline skip --timeout 60 --test-tool nextest --profile ci
-      - uses: actions/upload-artifact@v7
+      - name: upload the results
+        uses: actions/upload-artifact@v7
         if: always()
         with:
           name: mutants-windows-${{ matrix.shard }}
@@ -373,7 +472,8 @@ jobs:
     steps:
       - *not-a-draft
       # Skipped shards pass only when there was nothing for them to try.
-      - run: |
+      - name: did every shard pass?
+        run: |
           test "$PLAN" = success
           test "$LINUX" = success || test "$LINUX_COUNT $LINUX" = "0 skipped"
           test "$WINDOWS" = success || test "$WINDOWS_COUNT $WINDOWS" = "0 skipped"
