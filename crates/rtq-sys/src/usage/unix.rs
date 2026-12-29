@@ -50,7 +50,9 @@ impl Meter {
         let now = Instant::now();
         let passed = now.duration_since(self.looked).as_nanos().max(1) as f64;
         self.looked = now;
-        let found = pids.iter().flat_map(|&pid| clients(pid));
+        let found = pids
+            .iter()
+            .flat_map(|pid| clients(Path::new(&format!("/proc/{pid}"))));
         reading.gpus = gpu_use(&mut self.engines, passed, found);
         reading
     }
@@ -136,8 +138,9 @@ fn bytes(text: &str) -> Option<u64> {
     number.checked_mul(unit)
 }
 
-fn clients(pid: u32) -> Vec<Client> {
-    let open = fs::read_dir(format!("/proc/{pid}/fd"));
+/// The GPU files that a process has open, from its folder in `/proc`.
+fn clients(process: &Path) -> Vec<Client> {
+    let open = fs::read_dir(process.join("fd"));
     open.into_iter()
         .flatten()
         .filter_map(|entry| {
@@ -147,7 +150,7 @@ fn clients(pid: u32) -> Vec<Client> {
                 return None;
             }
             let name = entry.file_name();
-            let info = format!("/proc/{pid}/fdinfo/{}", name.to_str()?);
+            let info = process.join("fdinfo").join(name);
             client(&fs::read_to_string(info).ok()?)
         })
         .collect()

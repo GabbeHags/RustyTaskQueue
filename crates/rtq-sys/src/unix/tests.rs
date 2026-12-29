@@ -70,6 +70,18 @@ fn signal(target: &str) {
         .unwrap();
 }
 
+/// The command line of a process that was just started, which for a moment can
+/// be missing or not whole: this waits for `expected` and gives what was last
+/// read.
+fn settled_line(pid: u32, expected: &str) -> Option<String> {
+    let mut line = None;
+    until(|| {
+        line = command_line(pid);
+        line.as_deref() == Some(expected)
+    });
+    line
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -220,7 +232,8 @@ fn waits_for_a_change_until_woken() {
     assert!(started.elapsed() >= Duration::from_millis(100));
 
     thread::scope(|scope| {
-        let waiter = scope.spawn(|| tree.next_change(PATIENCE * 6));
+        // Not so long that a run of cargo-mutants gives up first.
+        let waiter = scope.spawn(|| tree.next_change(PATIENCE * 2));
         thread::sleep(Duration::from_millis(50));
         let woken = Instant::now();
         tree.wake();
@@ -239,10 +252,11 @@ fn a_command_line_quotes_the_arguments_that_hold_a_space() {
     let mut command = shell("read x");
     command.args(["name", "two words", "one"]);
     let mut child = command.spawn().unwrap();
-    // It can be empty for a moment after the program is started.
-    until(|| command_line(child.id()).is_some());
-    let line = command_line(child.id()).unwrap();
-    assert_eq!(line, "sh -c \"read x\" name \"two words\" one");
+    let expected = "sh -c \"read x\" name \"two words\" one";
+    assert_eq!(
+        settled_line(child.id(), expected).as_deref(),
+        Some(expected)
+    );
     drop(child.stdin.take());
     exit_of(&mut child);
 }
@@ -349,12 +363,6 @@ mod properties {
                 let mut command = shell("read x");
                 command.args(["name"]).args(&arguments);
                 let mut child = command.spawn().unwrap();
-                // It can be empty for a moment after the program is started.
-                until(|| command_line(child.id()).is_some());
-                let line = command_line(child.id());
-                drop(child.stdin.take());
-                exit_of(&mut child);
-
                 let mut expected = "sh -c \"read x\" name".to_string();
                 for argument in &arguments {
                     expected.push(' ');
@@ -364,6 +372,10 @@ mod properties {
                         expected += argument;
                     }
                 }
+                let line = settled_line(child.id(), &expected);
+                drop(child.stdin.take());
+                exit_of(&mut child);
+
                 prop_assert_eq!(line, Some(expected));
                 Ok(())
             })

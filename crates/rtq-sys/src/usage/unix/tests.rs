@@ -44,6 +44,45 @@ fn a_gpu_file_tells_engine_time_and_its_own_memory() {
 }
 
 #[test]
+fn the_memory_of_each_region_of_a_gpu_is_added_up() {
+    let asked = "drm-client-id:\t1\ndrm-memory-vram0:\t2 KiB\ndrm-memory-vram1:\t3 KiB\n";
+    assert_eq!(client(asked).unwrap().memory, Some(5 << 10));
+    let resident = "drm-resident-vram0:\t4 KiB\ndrm-resident-vram1:\t5 KiB\n";
+    let both = format!("{asked}{resident}");
+    assert_eq!(client(&both).unwrap().memory, Some(9 << 10));
+}
+
+#[test]
+fn only_the_gpu_files_of_a_process_are_read() {
+    let folder = std::env::temp_dir().join(format!("rtq-sys-fds-{}", process::id()));
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(folder.join("fd")).unwrap();
+    fs::create_dir_all(folder.join("fdinfo")).unwrap();
+    // The links need not lead anywhere, so no GPU is needed.
+    for (number, opened, id) in [("3", "/dev/dri/renderD128", 7), ("4", "/dev/null", 8)] {
+        symlink(opened, folder.join("fd").join(number)).unwrap();
+        let info = format!("drm-pdev:\ta\ndrm-client-id:\t{id}\n");
+        fs::write(folder.join("fdinfo").join(number), info).unwrap();
+    }
+    assert_eq!(clients(&folder), [client_of("a", 7, &[], None)]);
+    fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(clients(&folder), []);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gpus_are_looked_at_where_their_use_is_reported() {
+    // As on a machine with such a GPU, which the one that tests need not have.
+    let mut meter = Meter::new();
+    meter.reports = true;
+    let before = meter.looked;
+    let reading = meter.read(&[process::id()]);
+    assert!(reading.busy_measured);
+    assert!(reading.gpu_memory_measured);
+    assert!(meter.looked > before);
+}
+
+#[test]
 fn sizes_are_read_with_their_units() {
     assert_eq!(bytes("3"), Some(3));
     assert_eq!(bytes("3 kB"), Some(3 << 10));
