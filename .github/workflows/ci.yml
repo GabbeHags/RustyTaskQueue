@@ -83,10 +83,10 @@ jobs:
         name: check out
         uses: actions/checkout@v7
       - name: install Rust
-        run: rustup toolchain install stable --profile minimal --component clippy
-      - &use-stable
-        name: use stable Rust
-        run: rustup default stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: clippy
       # Only asks whether there is a cache for this Cargo.lock and Rust version,
       # and saves one after the builds below when there is not.
       - name: is there a cache already?
@@ -117,8 +117,10 @@ jobs:
     steps:
       - *checkout
       - name: install Rust
-        run: rustup toolchain install stable --profile minimal --component rustfmt
-      - *use-stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: rustfmt
       - name: cargo fmt
         run: cargo fmt --all --check
 
@@ -130,8 +132,10 @@ jobs:
     steps: &clippy-steps
       - *checkout
       - name: install Rust
-        run: rustup toolchain install stable --profile minimal --component clippy
-      - *use-stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: clippy
       - &restore-cache
         name: restore dependency cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -157,8 +161,9 @@ jobs:
       - *checkout
       - &install-rust
         name: install Rust
-        run: rustup toolchain install stable --profile minimal
-      - *use-stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
       - *restore-cache
       - name: cargo build
         run: cargo build --locked --profile ci-release
@@ -181,7 +186,6 @@ jobs:
     steps: &test-steps
       - *checkout
       - *install-rust
-      - *use-stable
       - *restore-cache
       - &nextest
         name: install nextest
@@ -294,7 +298,6 @@ jobs:
         with:
           fetch-depth: 2
       - *install-rust
-      - *use-stable
       - name: install cargo-mutants
         uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
@@ -319,7 +322,6 @@ jobs:
     steps:
       - *checkout-merge
       - *install-rust
-      - *use-stable
       - *restore-cache
       - name: install cargo-mutants and nextest
         uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
@@ -353,7 +355,6 @@ jobs:
     steps:
       - *checkout-merge
       - *install-rust
-      - *use-stable
       - *restore-cache
       - name: install cargo-mutants and nextest
         uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
