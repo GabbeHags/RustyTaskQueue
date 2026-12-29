@@ -233,6 +233,8 @@ pub fn spawn_detached(mut command: Command) -> io::Result<()> {
     Ok(())
 }
 
-// These read `/proc`, which other Unix systems do not have.
-#[cfg(all(test, target_os = "linux"))]
+// These read `/proc`, which other Unix systems do not have. `test` stands alone
+// so that cargo-mutants sees that this is test code and leaves it as it is.
+#[cfg(test)]
+#[cfg(target_os = "linux")]
 mod tests;
