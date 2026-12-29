@@ -2872,4 +2872,86 @@ mod properties {
             prop_assert_eq!(next, expected);
         }
     }
+
+    /// Every script of a tree.
+    fn all(script: &Script) -> Vec<&Script> {
+        let mut scripts = vec![script];
+        scripts.extend(script.calls.iter().flat_map(all));
+        scripts
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        /// The graph is where the scripts of a task are read, so it has a box
+        /// for each, also for one that stands alone, and each box leads to the
+        /// text of its script or to why there is none.
+        #[test]
+        fn every_script_of_a_task_is_read_from_its_graph(
+            lines in proptest::collection::vec(
+                select(&["echo text", "rem note", "# note", "tool --flag", ""][..]),
+                0..4,
+            ),
+            // What the script calls, if anything, and what is in that file.
+            called in prop_oneof![
+                Just(None),
+                Just(Some(None)),
+                Just(Some(Some("echo called"))),
+                Just(Some(Some("\0"))),
+            ],
+            there in any::<bool>(),
+            state in select(&[State::Queued, State::Succeeded][..]),
+        ) {
+            let folder = std::env::temp_dir()
+                .join(format!("rtq-test-boxes-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            let home = folder.join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let (name, line, call) = if cfg!(windows) {
+                ("job.cmd", r".\job.cmd", r"call .\other.cmd")
+            } else {
+                ("job.sh", "sh job.sh", "sh other.sh")
+            };
+            let other = if cfg!(windows) { "other.cmd" } else { "other.sh" };
+            let mut text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+            if let Some(content) = called {
+                text.push_str(call);
+                if let Some(content) = content {
+                    std::fs::write(folder.join(other), content).unwrap();
+                }
+            }
+            if there {
+                std::fs::write(folder.join(name), text).unwrap();
+            }
+            let spec = |line: &str| Spec {
+                command: vec![line.into()],
+                shell: true,
+                cwd: folder.display().to_string(),
+                ..Spec::default()
+            };
+            let daemon = tests::daemon_in(&home);
+            for (id, line) in [(1, line), (2, "echo no script")] {
+                let mut task = Task::new(id, spec(line));
+                task.state = state;
+                daemon.core().tasks.insert(id, task);
+            }
+            let graph = daemon.graph(1);
+            let script = daemon.script_run(1);
+            let none = daemon.graph(2);
+            let _ = std::fs::remove_dir_all(&folder);
+
+            prop_assert!(none.is_none());
+            // A script that is gone when the task has ended still has its box.
+            prop_assert!(graph.is_some() && script.is_some());
+            let (graph, script) = (graph.unwrap(), script.unwrap());
+            let scripts = all(&script);
+            for one in &scripts {
+                prop_assert!(one.text.is_some() || one.note.is_some(), "{}", one.path);
+                prop_assert!(graph.nodes.iter().any(|n| n.path == one.path), "no box for {}", one.path);
+            }
+            for node in &graph.nodes {
+                prop_assert!(scripts.iter().any(|s| s.path == node.path), "no script of {}", node.path);
+            }
+        }
+    }
 }

@@ -734,7 +734,9 @@ can differ from what you typed. Tasks added with an older version say
 
 ### The script of a task
 
-When a task runs a script file, its view has a `Script` drop-down that shows it.
+When a task runs a script file, its view has a `Script graph` drop-down. The
+script is a box in it: select the box to read the script. The box of a graph
+with no other is selected from the start.
 The file is one of `.cmd`, `.bat`, `.ps1`, `.sh`, `.bash`, `.py` or `.js`, and
 is either run directly or given to `cmd /c`, PowerShell, `sh`, `bash`, `python`,
 `py` or `node`, with or without `--shell`.
@@ -751,9 +753,8 @@ is either run directly or given to `cmd /c`, PowerShell, `sh`, `bash`, `python`,
 
 #### Scripts that it calls
 
-The scripts that a `.cmd`, `.bat`, `.ps1`, `.sh` or `.bash` script calls are
-shown inside it, and the ones those call, as a tree. Each can be opened on its
-own. The copies are taken when the task starts, like the first one.
+The scripts that a `.cmd`, `.bat`, `.ps1`, `.sh` or `.bash` script calls, and
+the ones those call, have boxes of their own in the graph. The copies are taken when the task starts, like the first one.
 
 - A call is found in the forms above, such as `call x.cmd`,
   `powershell -File x.ps1`, `sh x.sh` or `. ./x.sh`. `rtq` reads the scripts and
@@ -779,7 +780,7 @@ own. The copies are taken when the task starts, like the first one.
 - A script that another one writes while the task runs does not exist at the
   start, so it has a note and no text.
 - Calls inside Python and JavaScript are not looked for.
-- A script is shown once. A tree shows at most 32 scripts, 5 levels deep and
+- A script is shown once. A graph shows at most 32 scripts, 5 levels deep and
   1024 KB of text in all, with a note where it stops.
 
 Scripts can hold passwords. The copies are kept on disk and shown on the web
@@ -787,10 +788,9 @@ page.
 
 ### How far the scripts have got
 
-When the script calls others or runs programs, the view has a `Script graph`
-drop-down. Each script is a box, with a line to each script it calls; one that is
-called from several places is one box with several lines. Select a box to read the
-script. Below a script are [the programs it runs](#the-programs-of-a-script).
+In the `Script graph`, each script is a box, with a line to each script it
+calls; one that is called from several places is one box with several lines.
+Below a script are [the programs it runs](#the-programs-of-a-script).
 
 | State | What it means |
 | --- | --- |
