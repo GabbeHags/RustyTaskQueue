@@ -41,6 +41,8 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 const STILL_HERE: Duration = Duration::from_secs(10);
 /// How long stopping waits for the last events to reach their listeners.
 const LAST_EVENTS: Duration = Duration::from_millis(500);
+/// How long a new rtq waits for the one it takes over from to be gone.
+const TAKE_OVER_WAIT: Duration = Duration::from_secs(15);
 
 struct Running {
     tree: Arc<ProcessTree>,
@@ -56,20 +58,47 @@ fn look(tree: &ProcessTree, processes: &Mutex<Tracker>) {
     tracker.update(now_ms(), found, rtq_sys::command_line);
 }
 
+/// When to look at the processes of a task: apart from `watch`, so that the
+/// times can be checked without waiting for them.
+struct Pace {
+    pause: Duration,
+    due: Instant,
+}
+
+impl Pace {
+    fn new(now: Instant) -> Pace {
+        Pace {
+            pause: FIRST_LOOK,
+            due: now,
+        }
+    }
+
+    /// Whether to look now; if so, also sets the time of the look after.
+    fn is_due(&mut self, now: Instant) -> bool {
+        if now < self.due {
+            return false;
+        }
+        self.due = now + self.pause;
+        self.pause = (self.pause * 2).min(LOOK_EVERY);
+        true
+    }
+
+    fn wait(&self, now: Instant) -> Duration {
+        self.due.saturating_duration_since(now)
+    }
+}
+
 /// Records the processes of a task until the tree is woken: each as it is
 /// reported to start, and by a look now and then, which also catches what was
 /// not reported.
 fn watch(tree: &ProcessTree, processes: &Mutex<Tracker>) {
     let tracker = || processes.lock().unwrap_or_else(|e| e.into_inner());
-    let mut pause = FIRST_LOOK;
-    let mut due = Instant::now();
+    let mut pace = Pace::new(Instant::now());
     loop {
-        if Instant::now() >= due {
+        if pace.is_due(Instant::now()) {
             look(tree, processes);
-            due = Instant::now() + pause;
-            pause = (pause * 2).min(LOOK_EVERY);
         }
-        match tree.next_change(due.saturating_duration_since(Instant::now())) {
+        match tree.next_change(pace.wait(Instant::now())) {
             Some(Change::Started(pid)) => match tree.process(pid) {
                 Some(process) => tracker().add(process, rtq_sys::command_line),
                 None => tracker().missed(),
@@ -972,10 +1001,10 @@ fn stream_events(daemon: &Daemon, stream: &TcpStream, since_ms: Option<u64>) {
     let events = daemon.subscribe(since_ms);
     // A listener that stops reading must not keep this thread for good. Each
     // line goes at once: rtq may be about to end.
-    if stream.set_write_timeout(Some(STILL_HERE)).is_err()
-        || stream.set_nodelay(true).is_err()
-        || ipc::reply(stream, &Response::Ok).is_err()
-    {
+    let set = stream
+        .set_write_timeout(Some(STILL_HERE))
+        .and_then(|()| stream.set_nodelay(true));
+    if set.is_err() || ipc::reply(stream, &Response::Ok).is_err() {
         return;
     }
     loop {
@@ -1001,6 +1030,11 @@ pub fn detached() {
     rtq_sys::close_std_handles();
 }
 
+/// Whether to stop waiting for the rtq that holds the lock.
+fn gives_up(take_over: bool, waited: Duration) -> bool {
+    !take_over || waited > TAKE_OVER_WAIT
+}
+
 /// Runs until stopped. Only one instance per queue runs at a time: returns
 /// `false` if another holds the lock, at once, or with `take_over` after giving
 /// it some seconds to end.
@@ -1017,7 +1051,7 @@ pub fn run(
     let lock = File::create(store.daemon_lock())?;
     let asked = Instant::now();
     while lock.try_lock().is_err() {
-        if !take_over || asked.elapsed() > Duration::from_secs(15) {
+        if gives_up(take_over, asked.elapsed()) {
             return Ok(false);
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -1164,7 +1198,975 @@ fn start_daemon(
 
 #[cfg(test)]
 mod tests {
+    use std::io::BufRead;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use super::*;
+    use crate::model::Priority;
+
+    /// A queue in a folder of its own, removed afterwards.
+    struct Home(std::path::PathBuf);
+
+    impl Home {
+        fn new() -> Home {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let number = NEXT.fetch_add(1, Ordering::SeqCst);
+            let name = format!("rtq-daemon-{}-{number}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Home(path)
+        }
+
+        fn store(&self) -> Store {
+            Store {
+                home: self.0.clone(),
+            }
+        }
+
+        fn daemon(&self) -> Arc<Daemon> {
+            Arc::new(Daemon {
+                journal: Journal::new(self.0.join("logs")),
+                store: self.store(),
+                in_use: Config::default().read_at_start(),
+                last_config: Mutex::default(),
+                core: Mutex::new(Core {
+                    tasks: BTreeMap::new(),
+                    history: History::default(),
+                    parts: History::default(),
+                    sizes: BTreeMap::new(),
+                    next_id: 1,
+                    running: BTreeMap::new(),
+                    cancel_early: BTreeSet::new(),
+                    starting: None,
+                    stopping: false,
+                    seen: Seen::default(),
+                }),
+                changed: Condvar::new(),
+                events: Events::default(),
+            })
+        }
+
+        /// A task that runs `line` here.
+        fn spec(&self, line: &str) -> Spec {
+            Spec {
+                command: vec![line.into()],
+                shell: true,
+                cwd: self.0.display().to_string(),
+                key: line.into(),
+                ..Spec::default()
+            }
+        }
+
+        /// Writes a script, and returns the command line that runs it.
+        fn script(&self, body: &str) -> String {
+            let (name, line) = if cfg!(windows) {
+                ("job.cmd", r".\job.cmd")
+            } else {
+                ("job.sh", "sh job.sh")
+            };
+            std::fs::write(self.0.join(name), body).unwrap();
+            line.into()
+        }
+
+        fn config(&self, text: &str) {
+            std::fs::write(self.store().config_file(), text).unwrap();
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sleep(secs: u32) -> String {
+        if cfg!(windows) {
+            format!("ping -n {} 127.0.0.1 >nul", secs + 1)
+        } else {
+            format!("sleep {secs}")
+        }
+    }
+
+    /// Puts a task straight into the queue.
+    fn add(daemon: &Daemon, id: u64, state: State, spec: Spec) {
+        let mut task = Task::new(id, spec);
+        task.state = state;
+        daemon.save(&task);
+        let mut core = daemon.core();
+        core.next_id = core.next_id.max(id + 1);
+        core.tasks.insert(id, task);
+    }
+
+    fn change(daemon: &Daemon, id: u64, change: impl FnOnce(&mut Task)) {
+        change(daemon.core().tasks.get_mut(&id).unwrap());
+    }
+
+    fn state(daemon: &Daemon, id: u64) -> State {
+        daemon.core().tasks[&id].state
+    }
+
+    fn after(mut spec: Spec, id: u64) -> Spec {
+        spec.after = Some(id);
+        spec
+    }
+
+    /// Gives a task a process, as if the scheduler had started it.
+    fn occupy(home: &Home, daemon: &Daemon, id: u64) -> std::process::Child {
+        let log = home.0.join(format!("occupy-{id}.log"));
+        let (child, tree) = start(&home.spec(&sleep(30)), &log).unwrap();
+        let running = Running {
+            tree: Arc::new(tree),
+            cancelled: false,
+            processes: Arc::new(Mutex::new(Tracker::new(&Spec::default()))),
+            usage: Arc::new(Mutex::new(Usage::new())),
+        };
+        daemon.core().running.insert(id, running);
+        child
+    }
+
+    fn end(daemon: &Daemon, id: u64, mut child: std::process::Child) {
+        daemon.core().running[&id].tree.kill();
+        child.wait().unwrap();
+    }
+
+    fn heard(events: &Subscription) -> Vec<(Kind, Option<u64>)> {
+        let mut heard = Vec::new();
+        while let Next::Event(event) = events.next(Duration::ZERO) {
+            heard.push((event.event, event.id));
+        }
+        heard
+    }
+
+    fn log_of(daemon: &Daemon) -> String {
+        daemon.read_log(None, 1 << 20).unwrap().text
+    }
+
+    fn until(mut done: impl FnMut() -> bool) -> bool {
+        let started = Instant::now();
+        while !done() {
+            if started.elapsed() > Duration::from_secs(20) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    #[test]
+    fn looks_are_spaced_further_apart_up_to_the_longest() {
+        let start = Instant::now();
+        let mut pace = Pace::new(start);
+        let mut now = start;
+        for ms in [100, 200, 400, 800, 1000, 1000] {
+            let pause = Duration::from_millis(ms);
+            assert!(pace.is_due(now));
+            assert_eq!(pace.wait(now), pause);
+            assert!(!pace.is_due(now + pause - Duration::from_millis(1)));
+            now += pause;
+        }
+    }
+
+    #[test]
+    fn a_look_records_what_runs_and_so_does_watching() {
+        let home = Home::new();
+        let log = home.0.join("log");
+        let (mut child, tree) = start(&home.spec(&sleep(30)), &log).unwrap();
+        let looked = Mutex::new(Tracker::new(&Spec::default()));
+        look(&tree, &looked);
+        assert!(!looked.lock().unwrap().tree.processes.is_empty());
+
+        // What was reported is taken away, so that only a look can find it.
+        while tree.next_change(Duration::from_millis(200)).is_some() {}
+        let watched = Mutex::new(Tracker::new(&Spec::default()));
+        std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| watch(&tree, &watched));
+            std::thread::sleep(Duration::from_millis(300));
+            tree.wake();
+            watcher.join().unwrap();
+        });
+        assert!(!watched.lock().unwrap().tree.processes.is_empty());
+        tree.kill();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn what_waits_is_listed_in_order_and_the_queue_is_empty_when_all_ended() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        assert!(daemon.core().is_empty());
+        assert_eq!(daemon.core().waiting(&Config::default()), Vec::<u64>::new());
+        add(&daemon, 4, State::Succeeded, home.spec("a"));
+        add(&daemon, 5, State::Running, home.spec("b"));
+        assert!(!daemon.core().is_empty());
+        add(&daemon, 6, State::Queued, home.spec("c"));
+        add(&daemon, 7, State::Queued, home.spec("d"));
+        assert_eq!(daemon.core().waiting(&Config::default()), [6, 7]);
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_stay_as_they_were() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        home.config("web_port = 1234");
+        let (config, error) = daemon.settings();
+        assert_eq!((config.web_port, error), (1234, None));
+        assert_eq!(daemon.restart_pending(&config), ["web_port"]);
+        assert!(daemon.restart_pending(&Config::default()).is_empty());
+        assert!(settings_text(&config).contains("web_port = 1234"));
+
+        home.config("web_port = nonsense");
+        let (config, error) = daemon.settings();
+        assert_eq!(config.web_port, 1234);
+        assert!(error.unwrap().contains("nonsense"));
+    }
+
+    #[test]
+    fn a_task_is_saved_and_a_failure_to_is_logged() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        daemon.save(&Task::new(3, home.spec("a")));
+        assert_eq!(daemon.store.load_task(3).unwrap().id, 3);
+        assert!(!log_of(&daemon).contains("cannot save"));
+        // A file where the folder of the task would be.
+        std::fs::write(daemon.store.task_dir(4), "").unwrap();
+        daemon.save(&Task::new(4, home.spec("a")));
+        assert!(log_of(&daemon).contains("cannot save task 4"));
+    }
+
+    #[test]
+    fn what_rtq_did_to_a_task_is_logged() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        for (kind, said) in [
+            (Kind::Added, "task 1 added"),
+            (Kind::Started, "task 1 started"),
+            (Kind::Finished, "task 1 finished: failed"),
+            (Kind::Cancelled, "task 1 cancelled"),
+            (Kind::Interrupted, "task 1 interrupted"),
+            (Kind::Late, "task 1 is late"),
+        ] {
+            daemon.tell(Event::task(kind, 1, State::Failed));
+            assert!(log_of(&daemon).contains(said), "{said}");
+        }
+        let lines = log_of(&daemon).lines().count();
+        daemon.tell(Event::new(Kind::Reordered));
+        assert_eq!(log_of(&daemon).lines().count(), lines);
+    }
+
+    #[test]
+    fn a_change_of_the_settings_is_told_and_logged_once() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        home.config("keep_history = 5");
+        daemon.notice();
+        let events = daemon.subscribe(None);
+        daemon.notice();
+        assert_eq!(heard(&events), []);
+        assert!(!log_of(&daemon).contains("changed from"));
+
+        home.config("keep_history = 6");
+        daemon.notice();
+        assert_eq!(heard(&events), [(Kind::SettingsChanged, None)]);
+        let log = log_of(&daemon);
+        assert!(log.contains("setting keep_history changed from '5' to '6'"));
+        assert_eq!(log.matches("changed from").count(), 1);
+
+        home.config("keep_history = nonsense");
+        daemon.notice();
+        daemon.notice();
+        assert_eq!(heard(&events), [(Kind::SettingsChanged, None)]);
+        assert_eq!(
+            log_of(&daemon).matches("cannot read the settings").count(),
+            1
+        );
+        assert!(!log_of(&daemon).contains("can be read again"));
+
+        home.config("keep_history = 6");
+        daemon.notice();
+        daemon.notice();
+        assert_eq!(heard(&events), [(Kind::SettingsChanged, None)]);
+        assert_eq!(log_of(&daemon).matches("can be read again").count(), 1);
+    }
+
+    #[test]
+    fn a_task_that_runs_past_its_estimate_is_told_late_once() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        add(&daemon, 2, State::Running, home.spec("a"));
+        let child = occupy(&home, &daemon, 2);
+        daemon.notice();
+        let events = daemon.subscribe(None);
+        // It has run 10 seconds.
+        for (estimate, late) in [(None, false), (Some(11), false), (Some(10), false)] {
+            change(&daemon, 2, |task| {
+                task.started_ms = Some(now_ms() - 10_500);
+                task.spec.estimate_secs = estimate;
+            });
+            daemon.notice();
+            assert_eq!(heard(&events) == [(Kind::Late, Some(2))], late);
+        }
+        change(&daemon, 2, |task| task.spec.estimate_secs = Some(5));
+        daemon.notice();
+        daemon.notice();
+        assert_eq!(heard(&events), [(Kind::Late, Some(2))]);
+        assert!(log_of(&daemon).contains("task 2 is late"));
+        end(&daemon, 2, child);
+    }
+
+    #[test]
+    fn waiting_tasks_that_change_places_are_told() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        add(&daemon, 1, State::Queued, home.spec("a"));
+        add(&daemon, 2, State::Queued, home.spec("b"));
+        daemon.notice();
+        let events = daemon.subscribe(None);
+        daemon.notice();
+        assert_eq!(heard(&events), []);
+        change(&daemon, 1, |task| task.spec.priority = Priority::Low);
+        daemon.notice();
+        assert_eq!(heard(&events), [(Kind::Reordered, None)]);
+        daemon.notice();
+        assert_eq!(heard(&events), []);
+    }
+
+    /// A finished task with a log that is over a tiny limit.
+    fn finished(home: &Home, daemon: &Daemon, id: u64, finished_ms: u64) {
+        add(daemon, id, State::Succeeded, home.spec("a"));
+        change(daemon, id, |task| task.finished_ms = Some(finished_ms));
+        daemon.save(&daemon.core().tasks[&id].clone());
+        std::fs::write(daemon.store.log_path(id), [b'x'; 5000]).unwrap();
+    }
+
+    #[test]
+    fn only_old_finished_tasks_that_nothing_waits_for_are_deleted() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        finished(&home, &daemon, 2, 1);
+        finished(&home, &daemon, 3, now_ms());
+        finished(&home, &daemon, 4, 2);
+        add(&daemon, 5, State::Queued, after(home.spec("a"), 4));
+        let events = daemon.subscribe(None);
+
+        daemon.tidy();
+        assert_eq!(heard(&events), [], "without a limit nothing goes");
+
+        home.config("keep_logs_gb = nonsense");
+        daemon.tidy();
+        assert_eq!(heard(&events), []);
+
+        home.config("keep_logs_gb = 0.000001");
+        daemon.tidy();
+        assert_eq!(heard(&events), [(Kind::Deleted, Some(2))]);
+        let kept: Vec<u64> = daemon.core().tasks.keys().copied().collect();
+        assert_eq!(kept, [3, 4, 5]);
+        assert!(!daemon.store.task_dir(2).exists());
+        assert!(log_of(&daemon).contains("task 2 deleted"));
+    }
+
+    #[test]
+    fn run_times_are_trimmed_only_when_over_the_limit() {
+        for parts in [false, true] {
+            let home = Home::new();
+            let daemon = home.daemon();
+            for (at, key) in ["a", "b", "c"].into_iter().enumerate() {
+                if parts {
+                    let part = [(key.to_string(), 1)];
+                    daemon.store.record_parts(&part, at as u64).unwrap();
+                } else {
+                    daemon.store.record_run(key, 1, at as u64).unwrap();
+                }
+            }
+            daemon.core().history = daemon.store.history();
+            daemon.core().parts = daemon.store.parts();
+            let kinds = || {
+                let core = daemon.core();
+                core.history.len() + core.parts.kinds()
+            };
+            for keep in [0, 3] {
+                home.config(&format!("keep_history = {keep}"));
+                daemon.tidy();
+                assert_eq!(kinds(), 3);
+                assert!(!log_of(&daemon).contains("run times deleted"));
+            }
+            home.config("keep_history = 2");
+            daemon.tidy();
+            assert_eq!(kinds(), 2);
+            assert!(log_of(&daemon).contains("run times deleted"));
+        }
+    }
+
+    #[test]
+    fn older_logs_of_rtq_over_the_number_to_keep_are_deleted() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        std::fs::create_dir_all(daemon.log_dir()).unwrap();
+        for name in ["rtq.1.log", "rtq.2.log"] {
+            std::fs::write(daemon.log_dir().join(name), "old\n").unwrap();
+        }
+        home.config("rtq_log_keep = 1");
+        daemon.tidy();
+        assert!(!daemon.log_dir().join("rtq.1.log").exists());
+        assert!(daemon.log_dir().join("rtq.2.log").exists());
+    }
+
+    #[test]
+    fn a_submitted_task_is_queued_and_its_files_are_kept() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        let events = daemon.subscribe(None);
+        let mut spec = home.spec("a");
+        spec.env = Some(BTreeMap::from([("NAME".into(), "value".into())]));
+        spec.env_file = Some(FileCopy {
+            path: "file.env".into(),
+            text: "NAME=value".into(),
+        });
+        spec.refusal = Some(Refusal {
+            path: "deny".into(),
+            text: None,
+            forced: true,
+            matched: Some(3),
+        });
+        assert_eq!(daemon.submit(spec).unwrap(), 1);
+        assert_eq!(daemon.submit(after(home.spec("b"), 1)).unwrap(), 2);
+        assert!(daemon.submit(after(home.spec("c"), 9)).is_err());
+        assert_eq!(
+            heard(&events),
+            [(Kind::Added, Some(1)), (Kind::Added, Some(2))]
+        );
+        assert_eq!(daemon.store.load_task(2).unwrap().state, State::Queued);
+        assert_eq!(daemon.env_file(1).unwrap().path, "file.env");
+        assert!(daemon.env_file(2).is_none());
+        assert_eq!(daemon.refusal(1).unwrap().matched, Some(3));
+        assert!(daemon.refusal(2).is_none());
+        assert_eq!(
+            daemon.environment(1),
+            Some(vec![("NAME".into(), Some("value".into()))])
+        );
+        assert_eq!(daemon.environment(9), None);
+        assert!(!log_of(&daemon).contains("cannot keep"));
+        let snapshot = daemon.snapshot(&[], 10);
+        assert!(snapshot.daemon_running);
+        assert_eq!(snapshot.waiting.len(), 2);
+
+        // One that waits for a failed task never starts.
+        change(&daemon, 1, |task| task.state = State::Failed);
+        let id = daemon.submit(after(home.spec("d"), 1)).unwrap();
+        assert_eq!(state(&daemon, id), State::Cancelled);
+    }
+
+    #[test]
+    fn what_a_task_did_teaches_how_long_its_script_takes() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        let line = home.script(&sleep(1));
+        let first = daemon.submit(home.spec(&line)).unwrap();
+        let estimates = daemon.core().tasks[&first].own_estimates.unwrap();
+        assert_eq!(estimates.scripts_secs, None);
+        let (id, spec) = daemon.take_next().unwrap();
+        daemon.run(id, spec);
+
+        assert_eq!(state(&daemon, id), State::Succeeded);
+        assert!(daemon.core().running.is_empty());
+        assert!(!daemon.processes(id).unwrap().processes.is_empty());
+        assert!(daemon.usage(id).is_some());
+        assert!(daemon.store.load_script(id).is_some());
+        assert_eq!(daemon.graph(id).unwrap().nodes.len(), 1);
+        assert!(daemon.core().history.estimate(&line).is_some());
+
+        let second = daemon.submit(home.spec(&line)).unwrap();
+        let estimates = daemon.core().tasks[&second].own_estimates.unwrap();
+        assert!(estimates.scripts_secs.is_some_and(|secs| secs > 0));
+        assert_eq!(estimates.scripts_at_least_secs, None);
+    }
+
+    #[test]
+    fn a_script_with_nothing_in_it_gives_no_estimate() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        let line = home.script("");
+        let id = daemon.submit(home.spec(&line)).unwrap();
+        let task = daemon.core().tasks[&id].clone();
+        assert_eq!(task.script_estimates[0].ms, 0);
+        let estimates = task.own_estimates.unwrap();
+        assert_eq!(estimates.scripts_secs, None);
+        assert_eq!(estimates.scripts_at_least_secs, None);
+    }
+
+    #[test]
+    fn a_task_without_a_record_has_nothing_to_show() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        add(&daemon, 1, State::Queued, home.spec("a"));
+        assert!(daemon.processes(1).is_none());
+        assert!(daemon.usage(1).is_none());
+        assert!(daemon.script(1).is_none());
+        assert!(daemon.graph(1).is_none());
+        assert!(daemon.env_file(1).is_none());
+        assert!(daemon.variables(9).is_empty());
+    }
+
+    #[test]
+    fn what_is_known_of_a_running_task_is_shown_and_kept() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        add(&daemon, 1, State::Running, home.spec("a"));
+        let child = occupy(&home, &daemon, 1);
+        let (tracker, usage) = {
+            let core = daemon.core();
+            let running = &core.running[&1];
+            (running.processes.clone(), running.usage.clone())
+        };
+        tracker.lock().unwrap().missed();
+        usage.lock().unwrap().cores = 77;
+        assert_eq!(daemon.processes(1).unwrap().unread, 1);
+        assert_eq!(daemon.usage(1).unwrap().cores, 77);
+        daemon.keep_processes(1, &tracker, false);
+        daemon.keep_usage(1, &usage);
+        assert_eq!(daemon.store.load_processes(1).unwrap().unread, 1);
+        assert_eq!(daemon.store.load_usage(1).unwrap().cores, 77);
+        end(&daemon, 1, child);
+    }
+
+    #[test]
+    fn variables_of_a_task_are_listed() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        let mut spec = home.spec("a");
+        spec.set_env = BTreeMap::from([("NAME".into(), "value".into())]);
+        spec.env_names = vec!["NAME".into()];
+        add(&daemon, 1, State::Succeeded, spec);
+        let names: Vec<String> = daemon.variables(1).into_iter().map(|v| v.name).collect();
+        assert_eq!(names, ["NAME"]);
+    }
+
+    #[test]
+    fn resubmitted_tasks_are_tied_and_compared() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        let again = |of, line: &str| Spec {
+            resubmit_of: Some(of),
+            ..home.spec(line)
+        };
+        add(&daemon, 1, State::Succeeded, home.spec("a"));
+        add(&daemon, 2, State::Queued, again(1, "b"));
+        add(&daemon, 3, State::Queued, again(1, "c"));
+        add(&daemon, 4, State::Queued, again(9, "d"));
+
+        let first = daemon.resubmits(1);
+        assert_eq!(
+            (first.of, first.of_kept, first.later),
+            (None, false, vec![2, 3])
+        );
+        let second = daemon.resubmits(2);
+        assert_eq!(
+            (second.of, second.of_kept, second.later),
+            (Some(1), true, vec![])
+        );
+        let lost = daemon.resubmits(4);
+        assert_eq!((lost.of, lost.of_kept), (Some(9), false));
+
+        assert!(daemon.compare(2).is_some());
+        assert!(daemon.compare(1).is_none());
+        assert!(daemon.compare(4).is_none());
+
+        // Waiting for the new run of what the old one waited for is no change.
+        add(&daemon, 5, State::Queued, after(again(1, "a"), 2));
+        change(&daemon, 1, |task| task.spec.after = Some(3));
+        change(&daemon, 2, |task| task.spec.resubmit_of = Some(3));
+        let same = daemon.compare(5).unwrap();
+        change(&daemon, 2, |task| task.spec.resubmit_of = Some(1));
+        let other = daemon.compare(5).unwrap();
+        let waits = |of: &Comparison| {
+            of.asked
+                .iter()
+                .find(|r| r.name == "Waits for")
+                .map(|r| r.differs)
+        };
+        assert_eq!(waits(&same), Some(false));
+        assert_eq!(waits(&other), Some(true));
+    }
+
+    #[test]
+    fn cancelling_takes_along_what_waited() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        add(&daemon, 3, State::Queued, home.spec("a"));
+        add(&daemon, 4, State::Queued, after(home.spec("b"), 3));
+        add(&daemon, 5, State::Queued, home.spec("c"));
+        let events = daemon.subscribe(None);
+
+        assert!(daemon.cancel(9).is_err());
+        let message = daemon.cancel(3).unwrap();
+        assert_eq!(message, removed(3, &[4]));
+        assert_eq!(
+            heard(&events),
+            [(Kind::Cancelled, Some(3)), (Kind::Cancelled, Some(4))]
+        );
+        assert_eq!(daemon.store.load_task(4).unwrap().state, State::Cancelled);
+        assert_eq!(daemon.cancel(3).unwrap(), "task 3 had already cancelled");
+
+        daemon.cancel(5).unwrap();
+        assert_eq!(
+            heard(&events),
+            [(Kind::Cancelled, Some(5)), (Kind::QueueEmpty, None)]
+        );
+    }
+
+    #[test]
+    fn cancelling_a_running_task_stops_its_processes() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        add(&daemon, 1, State::Running, home.spec("a"));
+        let mut child = occupy(&home, &daemon, 1);
+        assert_eq!(daemon.cancel(1).unwrap(), "task 1 is being stopped");
+        assert!(daemon.core().running[&1].cancelled);
+        assert!(daemon.core().cancel_early.is_empty());
+        assert!(until(|| child.try_wait().unwrap().is_some()));
+    }
+
+    #[test]
+    fn what_a_cancel_takes_along_is_said() {
+        assert_eq!(removed(2, &[]), "task 2 removed from the queue");
+        assert_eq!(
+            removed(2, &[3]),
+            "task 2 removed from the queue; task 3, waiting for it or for each other, will not run"
+        );
+        assert_eq!(
+            removed(2, &[3, 4]),
+            "task 2 removed from the queue; tasks 3, 4, waiting for them or for each other, \
+             will not run"
+        );
+    }
+
+    #[test]
+    fn what_can_never_start_is_ended_and_returned() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        add(&daemon, 2, State::Failed, home.spec("a"));
+        add(&daemon, 3, State::Queued, after(home.spec("b"), 2));
+        add(&daemon, 4, State::Queued, after(home.spec("c"), 3));
+        assert_eq!(end_blocked(&mut daemon.core().tasks), [3, 4]);
+        assert!(daemon.core().tasks[&3].note.is_some());
+    }
+
+    #[test]
+    fn the_next_task_is_marked_running_unless_rtq_is_stopping() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        assert!(daemon.take_next().is_none());
+        add(&daemon, 3, State::Queued, home.spec("a"));
+        daemon.core().stopping = true;
+        assert!(daemon.take_next().is_none());
+        daemon.core().stopping = false;
+        assert_eq!(daemon.take_next().unwrap().0, 3);
+        assert_eq!(state(&daemon, 3), State::Running);
+        assert_eq!(daemon.core().starting, Some(3));
+    }
+
+    #[test]
+    fn how_a_task_ended_is_kept_and_told() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        for id in 1..=3 {
+            add(&daemon, id, State::Running, home.spec("key"));
+            change(&daemon, id, |task| task.started_ms = Some(now_ms()));
+        }
+        daemon.core().seen.late.insert(1);
+        daemon.core().cancel_early.insert(1);
+        daemon.core().starting = Some(1);
+        let events = daemon.subscribe(None);
+
+        daemon.complete(1, State::Failed, Some(2), Some("note".into()));
+        assert_eq!(heard(&events), [(Kind::Finished, Some(1))]);
+        assert_eq!(daemon.store.history().len(), 0);
+        let core = daemon.core();
+        assert!(core.seen.late.is_empty() && core.cancel_early.is_empty());
+        assert_eq!(core.starting, None);
+        assert_eq!(core.tasks[&1].exit_code, Some(2));
+        drop(core);
+
+        daemon.complete(2, State::Cancelled, None, None);
+        assert_eq!(heard(&events), [(Kind::Cancelled, Some(2))]);
+        // An ended task does not end again, and an unknown one not at all.
+        daemon.complete(2, State::Succeeded, None, None);
+        daemon.complete(9, State::Succeeded, None, None);
+        assert_eq!(heard(&events), []);
+        assert_eq!(state(&daemon, 2), State::Cancelled);
+
+        daemon.complete(3, State::Succeeded, Some(0), None);
+        assert_eq!(
+            heard(&events),
+            [(Kind::Finished, Some(3)), (Kind::QueueEmpty, None)]
+        );
+        assert_eq!(daemon.store.history().len(), 1);
+    }
+
+    #[test]
+    fn a_task_that_cannot_start_fails_and_says_why_in_its_log() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        let spec = Spec {
+            shell: false,
+            ..home.spec("no-such-program-for-rtq")
+        };
+        let id = daemon.submit(spec).unwrap();
+        let (_, spec) = daemon.take_next().unwrap();
+        daemon.run(id, spec);
+        assert_eq!(state(&daemon, id), State::Failed);
+        let log = std::fs::read_to_string(daemon.store.log_path(id)).unwrap();
+        assert!(log.starts_with("rtq: could not start"));
+    }
+
+    #[test]
+    fn stopping_ends_what_runs_and_leaves_what_waits() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        add(&daemon, 1, State::Running, home.spec("a"));
+        add(&daemon, 2, State::Queued, after(home.spec("b"), 1));
+        add(&daemon, 3, State::Queued, home.spec("c"));
+        let mut child = occupy(&home, &daemon, 1);
+        std::fs::write(daemon.store.daemon_file(), "{}").unwrap();
+        let events = daemon.subscribe(None);
+
+        daemon.stop_tasks();
+        assert!(daemon.core().stopping);
+        assert!(until(|| child.try_wait().unwrap().is_some()));
+        assert_eq!(state(&daemon, 1), State::Interrupted);
+        assert_eq!(state(&daemon, 2), State::Cancelled);
+        assert_eq!(state(&daemon, 3), State::Queued);
+        assert!(daemon.store.load_processes(1).is_some());
+        assert!(daemon.store.load_usage(1).is_some());
+        assert!(!daemon.store.daemon_file().exists());
+        assert!(!heard(&events).contains(&(Kind::QueueEmpty, None)));
+    }
+
+    #[test]
+    fn stopping_tells_that_the_queue_is_empty_only_if_it_cut_something_off() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        let events = daemon.subscribe(None);
+        daemon.stop_tasks();
+        assert_eq!(heard(&events), []);
+
+        add(&daemon, 1, State::Running, home.spec("a"));
+        daemon.core().starting = Some(1);
+        daemon.stop_tasks();
+        assert_eq!(
+            heard(&events),
+            [(Kind::Interrupted, Some(1)), (Kind::QueueEmpty, None)]
+        );
+    }
+
+    #[test]
+    fn the_scheduler_runs_what_is_added_and_rests_when_there_is_nothing() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        let scheduler = daemon.clone();
+        std::thread::spawn(move || scheduler.schedule());
+        std::thread::sleep(Duration::from_millis(200));
+        // Looking for work reads the settings, so at rest they are not read.
+        home.config("web_port = 1234");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(daemon.last_config.lock().unwrap().web_port, 7878);
+
+        let id = daemon.submit(home.spec("exit 0")).unwrap();
+        assert!(until(|| state(&daemon, id) == State::Succeeded));
+    }
+
+    #[test]
+    fn requests_are_answered_and_events_passed_on() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let info = DaemonInfo {
+            pid: std::process::id(),
+            port: listener.local_addr().unwrap().port(),
+            web_port: 0,
+            in_use: BTreeMap::new(),
+            config_version: store::CONFIG_VERSION,
+            token: "token".into(),
+        };
+        let server = daemon.clone();
+        std::thread::spawn(move || serve(server, listener, "token".into()));
+        assert!(matches!(ipc::call(&info, Request::Ping), Ok(Response::Ok)));
+
+        let mut lines = ipc::listen(&info, None).unwrap();
+        daemon.events.send(Event::new(Kind::Reordered));
+        let mut line = String::new();
+        lines.read_line(&mut line).unwrap();
+        assert!(line.contains("reordered"), "{line}");
+        // Returns once the listener has been told the end.
+        let closed = Instant::now();
+        daemon.events.close(Duration::from_secs(5));
+        assert!(closed.elapsed() < Duration::from_secs(4));
+        line.clear();
+        assert_eq!(lines.read_line(&mut line).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_listener_that_cannot_be_answered_is_let_go_at_once() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let _caller = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        let (returned, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            stream_events(&daemon, &stream, None);
+            returned.send(())
+        });
+        assert!(wait.recv_timeout(Duration::from_secs(5)).is_ok());
+    }
+
+    #[test]
+    fn a_panic_is_written_to_the_log() {
+        let home = Home::new();
+        log_panics(&home.store());
+        let panicked = std::thread::spawn(|| panic!("on purpose")).join();
+        assert!(panicked.is_err());
+        let log = log_of(&home.daemon());
+        assert!(log.contains("rtq panicked at "), "{log}");
+        assert!(!log.contains("on purpose"), "{log}");
+    }
+
+    /// Runs in a process of its own, so that what it prints can be read.
+    #[test]
+    fn printing_helper() {
+        if let Some(dir) = std::env::var_os("RTQ_TEST_LOG") {
+            let journal = Journal::new(dir.into());
+            let limits = Config::default().log_limits();
+            write_log(&journal, Level::Info, "kept quiet", limits);
+            write_log(&journal, Level::Warning, "said aloud", limits);
+        }
+    }
+
+    #[test]
+    fn only_what_went_wrong_is_printed() {
+        let home = Home::new();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "daemon::tests::printing_helper", "--nocapture"])
+            .env("RTQ_TEST_LOG", &home.0)
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stderr);
+        assert!(printed.contains("rtq: said aloud"), "{printed}");
+        assert!(!printed.contains("kept quiet"), "{printed}");
+    }
+
+    /// Runs in a process of its own, as it closes the handles of the process.
+    #[test]
+    fn detached_helper() {
+        if std::env::var_os("RTQ_TEST_DETACHED").is_some() {
+            detached();
+            let _ = writeln!(std::io::stdout(), "still heard");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_detached_process_prints_nothing() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "daemon::tests::detached_helper", "--nocapture"])
+            .env("RTQ_TEST_DETACHED", "1")
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(printed.contains("running 1 test"), "{printed}");
+        assert!(!printed.contains("still heard"), "{printed}");
+    }
+
+    fn no_web(_: Arc<Daemon>, port: u16) -> Result<u16> {
+        Ok(port)
+    }
+
+    #[test]
+    fn starting_takes_up_what_was_left() {
+        let home = Home::new();
+        let store = home.store();
+        let mut cut_off = Task::new(1, home.spec("a"));
+        cut_off.state = State::Running;
+        store.save_task(&cut_off).unwrap();
+        store
+            .save_task(&Task::new(2, after(home.spec("b"), 1)))
+            .unwrap();
+
+        let (daemon, _, _) = start_daemon(store, no_web).unwrap();
+        assert_eq!(state(&daemon, 1), State::Interrupted);
+        assert_eq!(state(&daemon, 2), State::Cancelled);
+        assert_eq!(daemon.core().next_id, 3);
+        let kinds: Vec<Kind> = heard(&daemon.subscribe(Some(0)))
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .collect();
+        for kind in [Kind::RtqStarted, Kind::Interrupted, Kind::QueueEmpty] {
+            assert!(kinds.contains(&kind), "{kinds:?}");
+        }
+        assert!(daemon.store.daemon_file().exists());
+    }
+
+    #[test]
+    fn starting_says_the_queue_is_empty_only_after_cutting_tasks_off() {
+        for waiting in [false, true] {
+            let home = Home::new();
+            let store = home.store();
+            if waiting {
+                let mut cut_off = Task::new(1, home.spec("a"));
+                cut_off.state = State::Running;
+                store.save_task(&cut_off).unwrap();
+                store
+                    .save_task(&Task::new(2, home.spec(&sleep(1))))
+                    .unwrap();
+            }
+            let (daemon, _, _) = start_daemon(store, no_web).unwrap();
+            let heard = heard(&daemon.subscribe(Some(0)));
+            assert!(!heard.contains(&(Kind::QueueEmpty, None)), "{heard:?}");
+            if waiting {
+                assert!(until(|| state(&daemon, 2) == State::Succeeded));
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_rtq_waits_only_when_it_takes_over_and_not_for_ever() {
+        let most = TAKE_OVER_WAIT;
+        assert!(gives_up(false, Duration::ZERO));
+        assert!(!gives_up(true, Duration::ZERO));
+        assert!(!gives_up(true, most));
+        assert!(gives_up(true, most + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn only_one_rtq_runs_a_queue() {
+        let home = Home::new();
+        let lock = File::create(home.store().daemon_lock()).unwrap();
+        lock.try_lock().unwrap();
+        // On a thread of its own, so that one that waits for ever fails the test.
+        let (answer, answered) = std::sync::mpsc::channel();
+        let store = home.store();
+        std::thread::spawn(move || answer.send(run(store, false, no_web, |_, _| {}).unwrap()));
+        assert_eq!(answered.recv_timeout(Duration::from_secs(5)), Ok(false));
+    }
+
+    #[test]
+    fn rtq_takes_over_once_the_other_is_gone() {
+        let home = Home::new();
+        let lock = File::create(home.store().daemon_lock()).unwrap();
+        lock.try_lock().unwrap();
+        let (serving, served) = std::sync::mpsc::channel();
+        let store = home.store();
+        // It serves until the tests end.
+        std::thread::spawn(move || {
+            run(store, true, no_web, move |_, _| {
+                let _ = serving.send(());
+            })
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        drop(lock);
+        assert!(served.recv_timeout(Duration::from_secs(10)).is_ok());
+    }
 
     /// A daemon on the folder `home`, without its threads and its port.
     pub(super) fn daemon_in(home: &std::path::Path) -> Daemon {
@@ -1266,7 +2268,9 @@ mod tests {
         // Marked as running, but no process is there to end yet.
         let (_, spec) = daemon.take_next().unwrap();
         daemon.cancel(id).unwrap();
+        let started = Instant::now();
         daemon.run(id, spec);
+        assert!(started.elapsed() < Duration::from_secs(15));
 
         let state = daemon.core().tasks[&id].state;
         let _ = std::fs::remove_dir_all(&home);
