@@ -211,93 +211,114 @@ fn find(spec: &Spec) -> Option<(PathBuf, bool)> {
 
 /// The commands of one line, each as its words.
 pub(crate) fn split(line: &str, dialect: Dialect) -> Vec<Vec<String>> {
-    let mut commands = Vec::new();
-    let mut words = Vec::new();
-    let mut word = String::new();
+    let mut read = Words::default();
     let mut quote = None;
-    // After `<` or `>` come file names that are written or read, not run.
-    let mut redirected = false;
-    // Only quotes tell the title that `start` takes from a command.
-    let (mut quoted, mut titled) = (false, false);
     let mut chars = line.chars().peekable();
-    loop {
-        let c = chars.next();
+    // Ends with the characters, however each one is read.
+    while let Some(c) = chars.next() {
         match (c, quote) {
-            (Some(c), Some(q)) if c == q => {
+            (c, Some(q)) if c == q => {
                 quote = None;
                 // `""` on its own is a word too, as in `if "%X%"==""`.
                 if dialect == Dialect::Cmd
-                    && (word.is_empty() || word.ends_with("=="))
+                    && (read.word.is_empty() || read.word.ends_with("=="))
                     && chars.peek().is_none_or(|c| c.is_whitespace())
                 {
-                    word.push_str("\"\"");
+                    read.word.push_str("\"\"");
                 }
             }
-            (Some('\\'), q) if dialect == Dialect::Sh && q != Some('\'') => match chars.peek() {
+            ('\\', q) if dialect == Dialect::Sh && q != Some('\'') => match chars.peek() {
                 Some(&next) if q.is_none() || matches!(next, '"' | '\\') => {
-                    word.push(next);
+                    read.word.push(next);
                     chars.next();
                 }
-                _ => word.push('\\'),
+                _ => read.word.push('\\'),
             },
-            (Some(c), Some(_)) => word.push(c),
-            (Some('"'), None) => {
-                quoted |= word.is_empty();
+            (c, Some(_)) => read.word.push(c),
+            ('"', None) => {
+                read.quoted |= read.word.is_empty();
                 quote = Some('"');
             }
-            (Some('\''), None) if dialect != Dialect::Cmd => quote = Some('\''),
+            ('\'', None) if dialect != Dialect::Cmd => quote = Some('\''),
             // A block of PowerShell holds commands of its own, while `${x}` is
             // a variable.
-            (Some('{'), None) if dialect == Dialect::PowerShell && word.ends_with('$') => {
-                word.push('{');
+            ('{', None) if dialect == Dialect::PowerShell && read.word.ends_with('$') => {
+                read.word.push('{');
                 for c in chars.by_ref() {
-                    word.push(c);
+                    read.word.push(c);
                     if c == '}' {
                         break;
                     }
                 }
             }
             // A comment, which may hold quotes that are never closed.
-            (Some('#'), None)
-                if word.is_empty() && matches!(dialect, Dialect::Sh | Dialect::PowerShell) =>
+            ('#', None)
+                if read.word.is_empty() && matches!(dialect, Dialect::Sh | Dialect::PowerShell) =>
             {
                 while chars.next_if(|&c| c != '\n').is_some() {}
             }
             (c, _) => {
                 let ends_command = match c {
-                    None | Some('&' | '|' | '\n' | '(' | ')') => true,
-                    Some(';') => dialect != Dialect::Cmd,
-                    Some('{' | '}') => dialect == Dialect::PowerShell,
+                    '&' | '|' | '\n' | '(' | ')' => true,
+                    ';' => dialect != Dialect::Cmd,
+                    '{' | '}' => dialect == Dialect::PowerShell,
                     _ => false,
                 };
-                let redirects = matches!(c, Some('<' | '>'));
-                if !(ends_command || redirects || c.is_some_and(char::is_whitespace)) {
-                    word.extend(c);
+                let redirects = matches!(c, '<' | '>');
+                if !(ends_command || redirects || c.is_whitespace()) {
+                    read.word.push(c);
                     continue;
                 }
-                if !word.is_empty() {
-                    let done = std::mem::take(&mut word);
-                    if !redirected {
-                        if dialect == Dialect::Cmd && quoted && !titled && awaits_title(&words) {
-                            titled = true;
-                        } else {
-                            words.push(done);
-                        }
-                    }
-                }
-                quoted = false;
-                redirected |= redirects;
+                read.end_word(dialect);
+                read.redirected |= redirects;
                 if ends_command {
-                    redirected = false;
-                    titled = false;
-                    if !words.is_empty() {
-                        commands.push(std::mem::take(&mut words));
-                    }
-                }
-                if c.is_none() {
-                    return commands;
+                    read.end_command();
                 }
             }
+        }
+    }
+    read.end_word(dialect);
+    read.end_command();
+    read.commands
+}
+
+/// What `split` has read so far.
+#[derive(Default)]
+struct Words {
+    commands: Vec<Vec<String>>,
+    words: Vec<String>,
+    word: String,
+    /// After `<` or `>` come file names that are written or read, not run.
+    redirected: bool,
+    /// Only quotes tell the title that `start` takes from a command.
+    quoted: bool,
+    titled: bool,
+}
+
+impl Words {
+    fn end_word(&mut self, dialect: Dialect) {
+        if !self.word.is_empty() {
+            let done = std::mem::take(&mut self.word);
+            if !self.redirected {
+                if dialect == Dialect::Cmd
+                    && self.quoted
+                    && !self.titled
+                    && awaits_title(&self.words)
+                {
+                    self.titled = true;
+                } else {
+                    self.words.push(done);
+                }
+            }
+        }
+        self.quoted = false;
+    }
+
+    fn end_command(&mut self) {
+        self.redirected = false;
+        self.titled = false;
+        if !self.words.is_empty() {
+            self.commands.push(std::mem::take(&mut self.words));
         }
     }
 }
@@ -445,8 +466,6 @@ fn locate(word: &str, ctx: &Ctx) -> Option<Target> {
 fn unnamed(word: &str, dialect: Dialect, sourced: bool, ctx: &Ctx) -> Option<Target> {
     let word = match &ctx.own {
         Some(own) => word.replace(OWN, &own.display().to_string()),
-        // The command of a task is only looked at where a shell reads it.
-        None if dialect == Dialect::Direct => return None,
         None => word.to_string(),
     };
     let separated = word.contains(['/', '\\']);
@@ -456,6 +475,7 @@ fn unnamed(word: &str, dialect: Dialect, sourced: bool, ctx: &Ctx) -> Option<Tar
         // These run nothing from the folder by a name alone.
         Dialect::PowerShell if separated => &["ps1", "bat", "cmd"],
         Dialect::Sh if sourced || separated => &[""],
+        // Arguments already apart are not looked up: no shell reads them.
         _ => return None,
     };
     let path: PathBuf = ctx.cwd.join(&word).components().collect();
@@ -627,39 +647,37 @@ fn after_cmd(args: &[String], ctx: &Ctx) -> Option<Target> {
 
 fn after_powershell(args: &[String], ctx: &Ctx) -> Option<Target> {
     let mut ctx = ctx.clone();
-    let mut i = 0;
-    while let Some(arg) = args.get(i) {
+    let mut rest = args;
+    // Each step shortens what is left, so this ends.
+    while let [arg, after @ ..] = rest {
         let Some(option) = arg.strip_prefix('-') else {
             // Without `-File`, what is left is the command to run.
-            return command_text(&args[i..], Dialect::PowerShell, &ctx);
+            return command_text(rest, Dialect::PowerShell, &ctx);
         };
         let option = option.to_ascii_lowercase();
         // PowerShell takes any start of a name, and a few short forms.
         let is = |name: &str| !option.is_empty() && name.starts_with(&option);
         if is("file") {
-            return locate(args.get(i + 1)?, &ctx);
+            return locate(after.first()?, &ctx);
         }
         if is("command") {
-            return command_text(&args[i + 1..], Dialect::PowerShell, &ctx);
+            return command_text(after, Dialect::PowerShell, &ctx);
         }
         if is("encodedcommand") || option == "ec" {
             return None;
         }
-        if is("workingdirectory") || option == "wd" {
-            ctx.moved = true;
-            i += 1;
-        } else if is("executionpolicy")
+        let moves = is("workingdirectory") || option == "wd";
+        ctx.moved |= moves;
+        let valued = moves
+            || is("executionpolicy")
             || is("windowstyle")
             || is("version")
             || is("inputformat")
             || is("outputformat")
             || is("configurationname")
             || is("settingsfile")
-            || matches!(option.as_str(), "ep" | "of")
-        {
-            i += 1;
-        }
-        i += 1;
+            || matches!(option.as_str(), "ep" | "of");
+        rest = after.get(usize::from(valued)..).unwrap_or_default();
     }
     None
 }
@@ -784,9 +802,224 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_copy_or_says_why_there_is_none() {
+        let mut task = Task::new(1, spec(&["x.sh"], false));
+        task.state = State::Failed;
+        let kept = Script::read(Path::new("kept.sh"));
+        assert_eq!(shown(&task, Some(kept.clone())), Some(kept));
+        let note = |task: &Task| shown(task, None).and_then(|script| script.note);
+        assert_eq!(
+            note(&task).as_deref(),
+            Some("The task never started, so there is no copy of the script.")
+        );
+        task.started_ms = Some(1);
+        assert_eq!(
+            note(&task).as_deref(),
+            Some("No copy of the script was kept for this task.")
+        );
+        task.state = State::Running;
+        assert_eq!(note(&task).as_deref(), Some("There is no such file."));
+    }
+
+    /// The words of each command, joined with `,`, and the commands with `;`.
+    fn words(line: &str, dialect: Dialect) -> String {
+        let commands = split(line, dialect).into_iter();
+        let commands: Vec<String> = commands.map(|words| words.join(",")).collect();
+        commands.join(";")
+    }
+
+    #[test]
+    fn splits_quotes_and_escapes_as_each_shell_does() {
+        use Dialect::{Cmd, PowerShell, Sh};
+        for (dialect, line, left) in [
+            (Cmd, r#"if "%X%"=="" a"#, r#"if,%X%=="",a"#),
+            (Cmd, r#"a "" b"#, r#"a,"",b"#),
+            (Cmd, r#"a """#, r#"a,"""#),
+            (Cmd, r#"a x"""#, "a,x"),
+            (Cmd, r#"a ""x"#, "a,x"),
+            (Sh, r#"a "" b"#, "a,b"),
+            (Sh, r"a\ b", "a b"),
+            (Sh, r#"\"a b\""#, r#""a,b""#),
+            (Sh, r#""a\"b\\c\d""#, r#"a"b\c\d"#),
+            (Sh, r"'a\ b'", r"a\ b"),
+            (Cmd, r"a\ b", r"a\,b"),
+            (Sh, "echo 'a b'", "echo,a b"),
+            (Cmd, "echo 'a b'", "echo,'a,b'"),
+            (PowerShell, "${a b} c", "${a b},c"),
+            (PowerShell, "f {a}", "f;a"),
+            (Sh, "echo ${x y}", "echo,${x,y}"),
+            (Sh, "a # b\nc", "a;c"),
+            (PowerShell, "a # b", "a"),
+            (Sh, "a b#c", "a,b#c"),
+            (Cmd, "a # b", "a,#,b"),
+            (Sh, "a>x b;c", "a;c"),
+            (Cmd, "a;b", "a;b"),
+        ] {
+            assert_eq!(words(line, dialect), left, "{dialect:?} {line}");
+        }
+    }
+
+    #[test]
+    fn leaves_out_the_title_that_start_takes() {
+        for (line, left) in [
+            (r#"start "a title" x.cmd"#, "start,x.cmd"),
+            (
+                r#"@start /wait /d sub "t" x.cmd"#,
+                "@start,/wait,/d,sub,x.cmd",
+            ),
+            (r#"start x "y z""#, "start,x,y z"),
+            (r#"start "t" "x y""#, "start,x y"),
+        ] {
+            assert_eq!(words(line, Dialect::Cmd), left, "{line}");
+        }
+    }
+
+    #[test]
+    fn knows_the_words_a_shell_carries_out_itself() {
+        use Dialect::{Cmd, PowerShell, Sh};
+        for word in ["param", "catch", "Get-Item", "12", "{x", "}", "["] {
+            assert!(builtin(word, PowerShell), "{word}");
+        }
+        for word in ["param", "get-item", "12"] {
+            assert!(!builtin(word, Sh), "{word}");
+            assert!(!builtin(word, Cmd), "{word}");
+        }
+        assert!(!builtin("tools-get", PowerShell));
+    }
+
+    /// An empty folder of this test's own.
+    fn folder(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("rtq-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    fn in_folder(folder: &Path) -> Ctx {
+        Ctx {
+            cwd: folder.to_path_buf(),
+            path: None,
+            moved: false,
+            own: None,
+        }
+    }
+
+    #[test]
+    fn finds_a_script_named_without_its_extension() {
+        let folder = folder("unnamed");
+        for name in ["build.cmd", "build.ps1"] {
+            std::fs::write(folder.join(name), "").unwrap();
+        }
+        std::fs::write(folder.join("plain"), "echo").unwrap();
+        std::fs::write(folder.join("marked"), "#!/bin/sh").unwrap();
+        let ctx = in_folder(&folder);
+        let name = |word: &str, dialect, sourced| {
+            unnamed(word, dialect, sourced, &ctx).map(|target| target.word)
+        };
+        // As in the command of a task, where no script's folder is known.
+        assert_eq!(
+            name("build", Dialect::Cmd, false).as_deref(),
+            Some("build.cmd")
+        );
+        assert_eq!(name("build", Dialect::PowerShell, false), None);
+        assert_eq!(
+            name("./build", Dialect::PowerShell, false).as_deref(),
+            Some("./build.ps1")
+        );
+        assert_eq!(name("./build", Dialect::Direct, false), None);
+        assert_eq!(name("./plain", Dialect::Sh, false), None);
+        assert_eq!(name("plain", Dialect::Sh, true).as_deref(), Some("plain"));
+        assert_eq!(
+            name("./marked", Dialect::Sh, false).as_deref(),
+            Some("./marked")
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn takes_a_bare_name_from_path_as_each_shell_does() {
+        let folder = folder("path");
+        let bin = folder.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        // A copy of a program, as only those are looked up in `PATH` everywhere.
+        let program = std::env::current_exe().unwrap();
+        for name in ["both.cmd", "there.cmd"] {
+            std::fs::copy(&program, bin.join(name)).unwrap();
+        }
+        std::fs::write(folder.join("both.cmd"), "").unwrap();
+        let mut ctx = in_folder(&folder);
+        ctx.path = Some(bin.clone().into_os_string());
+        let file = |word: &str, dialect| program_file(word, dialect, &ctx);
+        assert_eq!(file("both.cmd", Dialect::Cmd), folder.join("both.cmd"));
+        assert_eq!(file("both.cmd", Dialect::Sh), bin.join("both.cmd"));
+        assert_eq!(file("there.cmd", Dialect::Cmd), bin.join("there.cmd"));
+        // A name with a folder is not looked up.
+        assert_eq!(file("./there.cmd", Dialect::Sh), folder.join("there.cmd"));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    fn program_file(word: &str, dialect: Dialect, ctx: &Ctx) -> PathBuf {
+        program(word, dialect, ctx).unwrap().file.unwrap()
+    }
+
+    #[test]
+    fn follows_a_wrapper_into_another_folder() {
+        assert_eq!(found(&["env", "X=1", "sh", "x.sh"]), here("x.sh"));
+        assert_eq!(found(&["env", "-C", "sub", "sh", "x.sh"]), None);
+    }
+
+    #[test]
+    fn skips_the_values_of_powershell_options() {
+        for option in [
+            "-ExecutionPolicy",
+            "-ep",
+            "-WindowStyle",
+            "-Version",
+            "-InputFormat",
+            "-OutputFormat",
+            "-of",
+            "-ConfigurationName",
+            "-SettingsFile",
+        ] {
+            let command = ["powershell", option, "value", "x.ps1"];
+            assert_eq!(found(&command), here("x.ps1"), "{option}");
+        }
+        for command in [
+            &["powershell", "-ec", "x.ps1"][..],
+            &["powershell", "-wd", "sub", "x.ps1"],
+            &["powershell", "-WorkingDirectory", "sub", "-File", "x.ps1"],
+            &["powershell", "-File"],
+            &["powershell", "-wd"],
+            &["powershell", "-", "x.ps1"],
+        ] {
+            let expected = if command[1] == "-" {
+                here("x.ps1")
+            } else {
+                None
+            };
+            assert_eq!(found(command), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn marks_a_script_after_a_working_directory_as_moved() {
+        for option in ["-wd", "-WorkingDirectory"] {
+            let command = ["powershell", option, "sub", "-File", "x.ps1"].map(String::from);
+            let ctx = context(&Spec::default());
+            let target = in_words(&command, Dialect::Direct, &ctx).unwrap();
+            assert_eq!(
+                (target.word.as_str(), target.moved),
+                ("x.ps1", true),
+                "{option}"
+            );
+        }
+    }
+
+    #[test]
     fn reads_text_and_says_why_it_cannot() {
         assert_eq!(decode(b"\xef\xbb\xbfecho"), Some("echo".into()));
         assert_eq!(decode(b"\xff\xfeh\0i\0"), Some("hi".into()));
+        assert_eq!(decode(b"\xfe\xff\0h\0i"), Some("hi".into()));
         assert_eq!(decode(b"caf\xe9"), Some("caf\u{fffd}".into()));
         assert_eq!(decode(b"MZ\0\0"), None);
 
@@ -805,11 +1038,21 @@ mod tests {
 mod properties {
     use proptest::prelude::*;
 
-    use super::{Dialect, split};
+    use super::{Dialect, find, split};
+    use crate::model::Spec;
 
     const PIECES: &[&str] = &[
         "a", "start", "/d", "if", "==", " ", "\t", "\n", "\"", "'", "\\", "#", "&", "|", "(", ")",
         "{", "}", "$", "<", ">", ";", "@", "^", "`", "%",
+    ];
+
+    const OPTIONS: &[&[&str]] = &[
+        &["-NoProfile"],
+        &["-NonInteractive"],
+        &["-ExecutionPolicy", "Bypass"],
+        &["-ep", "Bypass"],
+        &["-WindowStyle", "Hidden"],
+        &["-OutputFormat", "Text"],
     ];
 
     proptest! {
@@ -819,6 +1062,37 @@ mod properties {
                 let commands = split(&line, dialect);
                 prop_assert!(commands.iter().all(|words| !words.is_empty()), "{commands:?}");
             }
+        }
+
+        #[test]
+        fn quoted_words_come_back_as_they_were(
+            words in proptest::collection::vec("[a-z &|;<>#(){}]{1,8}", 1..6),
+        ) {
+            let line: Vec<String> = words.iter().map(|word| format!("\"{word}\"")).collect();
+            for dialect in [Dialect::Cmd, Dialect::PowerShell, Dialect::Sh] {
+                prop_assert_eq!(split(&line.join(" "), dialect), vec![words.clone()]);
+            }
+        }
+
+        #[test]
+        fn finds_the_script_after_any_powershell_options(
+            options in proptest::collection::vec(
+                proptest::sample::select(OPTIONS),
+                0..6,
+            ),
+            file in any::<bool>(),
+        ) {
+            let mut command = vec!["powershell"];
+            command.extend(options.concat());
+            command.extend(file.then_some("-File"));
+            command.push("x.ps1");
+            let spec = Spec {
+                command: command.iter().map(|word| word.to_string()).collect(),
+                cwd: "task-folder".into(),
+                ..Spec::default()
+            };
+            let found = find(&spec).map(|(path, _)| path);
+            prop_assert_eq!(found, Some(std::path::Path::new("task-folder").join("x.ps1")));
         }
     }
 }
