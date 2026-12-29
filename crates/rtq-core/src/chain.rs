@@ -512,6 +512,8 @@ mod tests {
         ] {
             steps(line, dialect);
         }
+        // `cmd` does not quote with `'`.
+        assert_eq!(steps("echo it's && b", Dialect::Cmd).len(), 2);
         let why = |line| match parse(line, Dialect::Sh) {
             Some(Parsed::Unsupported(why)) => why,
             other => panic!("{line}: {other:?}"),
@@ -580,7 +582,11 @@ mod tests {
     #[test]
     fn a_script_after_a_change_of_folder_is_not_told() {
         let commands = ["cd sub".to_string(), "sh a.sh".to_string()];
-        let (script, _) = read(&Spec::default(), &commands, Dialect::Sh, None, true);
+        let spec = Spec {
+            cwd: "w".into(),
+            ..Spec::default()
+        };
+        let (script, _) = read(&spec, &commands, Dialect::Sh, None, true);
         assert_eq!(script.calls[0].path, "a.sh");
     }
 
@@ -715,6 +721,10 @@ mod tests {
             (Some(1), 1, Some(4))
         );
         assert_eq!((first.line, shown.programs[1].line), (1, 2));
+        // Its script being over, the next has not been seen yet.
+        let ran = [(0, "sh a.sh", 1, Some(5))];
+        let over = graph("sh a.sh && make", &ran, State::Running);
+        assert_eq!(states(&over), [Done, NotStarted]);
         let ran = [(0, "sh a.sh", 1, None)];
         let twice = graph("sh a.sh && sh a.sh", &ran, State::Running);
         assert_eq!(states(&twice), [Running, NotStarted]);
