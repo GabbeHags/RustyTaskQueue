@@ -794,8 +794,8 @@ page.
 
 In the `Script graph`, each script is a box, with a line to each script it
 calls; one that is called from several places is one box with several lines.
-Select a box to read the script. Above it is each script that calls it, with `▶`
-at the lines that do.
+Select a box to read the script. Above it is each script that calls it, with the
+lines that do highlighted.
 Below a script are [the programs it runs](#the-programs-of-a-script).
 
 | State | What it means |
@@ -850,8 +850,8 @@ expected to take, as `est. 2m 10s`.
 Each line of a script that runs a program has a box of its own below the
 script's, whatever the program is, with its state and how long it ran. Select it
 to see the command line that was seen to run, and below that the whole script,
-with `▶` at the line of the box. A program that no script names has no line to
-mark. Clear `Show programs` to see the scripts alone.
+with the line of the box highlighted. A program that no script names has no line
+to mark. Clear `Show programs` to see the scripts alone.
 
 - Commands built into the shell, such as `echo`, `cd` or `Remove-Item`, and the
   functions of the scripts get no box. Neither do the processes that a program
