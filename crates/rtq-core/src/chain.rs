@@ -663,6 +663,16 @@ mod tests {
         }
     }
 
+    /// Only a pipe of the line itself makes a command a pipeline, and only
+    /// `|&` takes the character after it along.
+    #[test]
+    fn a_pipe_is_read_where_the_shell_reads_it() {
+        assert!(scan("a | b", Dialect::Cmd).piped);
+        assert!(!scan("echo $(a | b)", Dialect::Sh).piped);
+        assert!(!scan("(a | b)", Dialect::Cmd).piped);
+        assert_eq!(steps("a |'x && y' && b", Dialect::Sh), ["a |'x && y'", "b"]);
+    }
+
     #[test]
     fn each_program_of_a_pipeline_is_taken_to_be_it() {
         let ran = [
@@ -738,7 +748,12 @@ mod tests {
             assert_eq!(command.written, "cargo clippy");
             assert_eq!((command.state, command.ran_ms), (expected, ran_ms));
             assert_eq!((graph.nodes.len(), graph.programs.len()), (1, 1));
-            assert_eq!((graph.nodes[0].state, graph.chain), (expected, true));
+            let node = &graph.nodes[0];
+            assert_eq!(
+                (node.state, node.ran_ms, graph.chain),
+                (expected, ran_ms, true)
+            );
+            assert_eq!(node.runs, u32::from(started.is_some()));
         }
     }
 
