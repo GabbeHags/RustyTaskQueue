@@ -440,6 +440,53 @@ fn unnamed(command: &str, words: &[String], ctx: &Ctx, files: &[File]) -> Option
     (!named && !ctx.on_path(&path)).then(|| path.display().to_string())
 }
 
+/// The script that a process was started to run, as its command line has it.
+fn script_word(command: &str, words: &[String], ctx: &Ctx) -> Option<String> {
+    match programs::batch_file(command) {
+        Some(batch) => batch.into_iter().next(),
+        None => Some(script::in_words(words, Dialect::Direct, ctx)?.word),
+    }
+}
+
+/// The scripts that shells of a task were seen to start, each as named.
+pub(crate) fn script_runs(tree: &Tree, ctx: &Ctx) -> Vec<String> {
+    tree.processes
+        .iter()
+        .filter(|process| {
+            process.parent.is_some_and(|at| {
+                let name = &tree.processes[at].name;
+                is_shell(name) || is_wrapper(name)
+            })
+        })
+        .filter_map(|p| script_word(&p.command, &arguments(&p.command), ctx))
+        .collect()
+}
+
+/// Whether a file can be the one that a call names, where the name holds a
+/// variable or is relative to a folder that the text does not tell. Both are
+/// keys of paths.
+pub(crate) fn can_name(written: &str, file: &str) -> bool {
+    let mut parts = file.rsplit('/');
+    let extension = |name: &str| name.rsplit('.').next().map(str::to_string);
+    for (at, part) in written.rsplit('/').enumerate() {
+        let variable = part.contains(['$', '%', '!', '~']);
+        if at == 0 && variable {
+            return parts.next().and_then(extension) == extension(part);
+        }
+        // What stands before these could be anything.
+        if variable || part == "." || part == ".." {
+            return true;
+        }
+        if !parts
+            .next()
+            .is_some_and(|found| platform::same_folder_name(found, part))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// What the processes of a task show.
 struct Observed<'a> {
     /// For each script.
@@ -887,6 +934,39 @@ mod tests {
             processes,
             ..Tree::default()
         }
+    }
+
+    #[test]
+    fn a_call_can_name_a_file_that_ends_as_it_is_written() {
+        for (written, file, can) in [
+            ("scripts/build.ps1", "scripts/build.ps1", true),
+            ("scripts/build.ps1", "c:/a/scripts/build.ps1", true),
+            ("scripts/build.ps1", "build.ps1", false),
+            ("scripts/build.ps1", "c:/a/other/build.ps1", false),
+            ("build.ps1", "test.ps1", false),
+            ("%root%/build.ps1", "c:/a/build.ps1", true),
+            ("$dir/sub/build.ps1", "c:/a/build.ps1", false),
+            ("../build.ps1", "c:/a/build.ps1", true),
+            ("./build.ps1", "c:/a/build.ps1", true),
+            ("%name%.ps1", "c:/a/build.ps1", true),
+            ("%name%.ps1", "c:/a/build.cmd", false),
+        ] {
+            assert_eq!(can_name(written, file), can, "{written} {file}");
+        }
+    }
+
+    #[test]
+    fn only_the_scripts_that_shells_start_are_runs() {
+        let tree = tree(&[
+            (None, "cmd /c job.cmd", 0, Some(9)),
+            (Some(0), "cmd /c a.cmd", 1, Some(2)),
+            (Some(0), "ninja", 2, Some(3)),
+            (Some(2), "cmd /c b.cmd", 2, Some(3)),
+            (Some(0), "timeout 9 sh c.sh", 3, Some(4)),
+            (Some(4), "sh c.sh", 3, Some(4)),
+        ]);
+        let ctx = script::context(&task(State::Succeeded).spec);
+        assert_eq!(script_runs(&tree, &ctx), ["a.cmd", "c.sh", "c.sh"]);
     }
 
     pub(super) fn shown(graph: &Graph) -> Vec<String> {

@@ -1634,7 +1634,8 @@ async function refreshTask() {
     if (script !== undefined) {
       view.scripts = script;
       fillScript(view, script);
-      view.scriptKept = t.state !== 'queued' && !script?.as_now && view.script === JSON.stringify(script);
+      // Looked at again until the task has ended, as more may be found then.
+      view.scriptKept = t.state !== 'queued' && t.state !== 'running' && !script?.as_now && view.script === JSON.stringify(script);
     }
     if (graph !== undefined) {
       fillGraph(view, graph);

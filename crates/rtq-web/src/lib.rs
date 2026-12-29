@@ -205,7 +205,7 @@ fn compare(daemon: &Daemon, id: &str) -> ResponseBox {
 /// The script a task runs; `null` if its command names none.
 fn script(daemon: &Daemon, id: &str) -> ResponseBox {
     match id.parse::<u64>() {
-        Ok(id) => json(&daemon.script(id)),
+        Ok(id) => json(&daemon.script_run(id)),
         Err(_) => text(404, "not found"),
     }
 }

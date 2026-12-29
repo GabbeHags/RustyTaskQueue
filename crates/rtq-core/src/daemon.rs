@@ -16,6 +16,7 @@ use crate::compare::{self, Comparison};
 use crate::deny::Refusal;
 use crate::estimate;
 use crate::events::{Event, Events, Kind, Next, Subscription};
+use crate::found;
 use crate::graph::{self, Graph};
 use crate::ipc::{self, Request, Response};
 use crate::journal::{self, Chunk, Cursor, Journal, Level};
@@ -619,6 +620,14 @@ impl Daemon {
         script::shown(&task, self.store.load_script(id))
     }
 
+    /// The script of a task as it is shown, with what was found once it had
+    /// run.
+    pub fn script_run(&self, id: u64) -> Option<Script> {
+        let mut script = self.script(id)?;
+        found::apply(&mut script, &self.store.load_found(id));
+        Some(script)
+    }
+
     /// The script that the line of a task's estimator named when it was asked.
     pub fn estimator_script(&self, id: u64) -> Option<Script> {
         self.store.load_estimator_script(id)
@@ -665,14 +674,15 @@ impl Daemon {
             Some((chain::Parsed::Steps(steps), dialect)) => {
                 let kept = self.store.load_chain(id);
                 let live = matches!(task.state, State::Queued | State::Running);
-                let (script, steps) = chain::read(&task.spec, &steps, dialect, kept, live);
+                let (mut script, steps) = chain::read(&task.spec, &steps, dialect, kept, live);
+                found::apply(&mut script, &self.store.load_found(id));
                 let tree = processes.as_ref();
                 return Some(graph::build_chain(&script, &steps, tree, &task, now_ms()));
             }
             Some((chain::Parsed::Unsupported(why), _)) => Some(why.to_string()),
             None => None,
         };
-        let mut graph = match self.script(id) {
+        let mut graph = match self.script_run(id) {
             Some(script) => graph::build(&script, processes.as_ref(), &task, now_ms()),
             None if note.is_some() => Graph::default(),
             None => return None,
@@ -704,6 +714,26 @@ impl Daemon {
         };
         if let Err(e) = self.store.save_script(id, &copy) {
             self.warn(&format!("cannot keep the script of task {id}: {e:#}"));
+        }
+    }
+
+    /// Keeps the scripts that the processes of a finished task show, while the
+    /// files are as they were when it ran. Takes the spec, as the queue may be
+    /// held by the caller.
+    fn keep_found(&self, id: u64, spec: &Spec, processes: &Mutex<Tracker>) {
+        let tree = &processes.lock().unwrap_or_else(|e| e.into_inner()).tree;
+        let ctx = script::context(spec);
+        let mut found = found::Found::new();
+        let copies = [self.store.load_script(id), self.store.load_chain(id)];
+        for copy in copies.into_iter().flatten() {
+            found.extend(found::find(&copy, tree, &ctx));
+        }
+        if !found.is_empty()
+            && let Err(e) = self.store.save_found(id, &found)
+        {
+            self.warn(&format!(
+                "cannot keep the found scripts of task {id}: {e:#}"
+            ));
         }
     }
 
@@ -754,6 +784,9 @@ impl Daemon {
                 running.tree.kill();
                 self.keep_processes(*id, &running.processes, true);
                 self.keep_usage(*id, &running.usage);
+                if let Some(task) = core.tasks.get(id) {
+                    self.keep_found(*id, &task.spec, &running.processes);
+                }
             }
             let cut_off: Vec<u64> = core.running.keys().copied().chain(core.starting).collect();
             for id in &cut_off {
@@ -876,6 +909,7 @@ impl Daemon {
         if !stopping {
             self.keep_processes(id, &processes, cancelled);
             self.keep_usage(id, &usage);
+            self.keep_found(id, &spec, &processes);
         }
         let running = self.core().running.remove(&id);
         let cancelled = running.is_some_and(|r| r.cancelled);
@@ -1703,6 +1737,32 @@ mod tests {
         change(&daemon, 1, |task| task.state = State::Failed);
         let id = daemon.submit(after(home.spec("d"), 1)).unwrap();
         assert_eq!(state(&daemon, id), State::Cancelled);
+    }
+
+    #[test]
+    fn a_finished_task_shows_the_script_it_ran_after_a_change_of_folder() {
+        let _limit = crate::testing::time_limit();
+        let home = Home::new();
+        let daemon = home.daemon();
+        let (tool, run) = if cfg!(windows) {
+            ("tool.cmd", "cmd /c tool.cmd")
+        } else {
+            ("tool.sh", "sh tool.sh")
+        };
+        std::fs::create_dir(home.0.join("sub")).unwrap();
+        std::fs::write(home.0.join("sub").join(tool), sleep(1)).unwrap();
+        let line = home.script(&format!("cd sub\n{run}\n"));
+        daemon.submit(home.spec(&line)).unwrap();
+        let (id, spec) = daemon.take_next().unwrap();
+        daemon.run(id, spec);
+
+        // The copy from when the task started stays as it was.
+        assert_eq!(daemon.script(id).unwrap().calls[0].text, None);
+        let call = daemon.script_run(id).unwrap().calls.remove(0);
+        assert_eq!(call.text, Some(sleep(1)));
+        let graph = daemon.graph(id).unwrap();
+        assert_eq!(graph.nodes[1].path, call.path);
+        assert_eq!(graph.nodes[1].runs, 1);
     }
 
     #[test]
