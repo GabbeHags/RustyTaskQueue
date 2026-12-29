@@ -750,6 +750,78 @@ mod tests {
         );
         assert!(later.running[0].late);
         assert_eq!(later.running[0].overdue_secs, 30);
+        // How much longer a late task takes is not known.
+        assert!(later.waiting.iter().all(|v| v.starts_in_at_least));
+    }
+
+    #[test]
+    fn an_unknown_length_is_taken_for_the_middle_of_five_known_ones() {
+        let tasks = [
+            task(1, Some(50), 0),
+            task(2, Some(40), 0),
+            task(3, None, 0),
+            task(4, Some(30), 0),
+            task(5, Some(20), 0),
+            task(6, Some(10), 0),
+        ];
+        // Task 3 ties with task 4 and was added first.
+        assert_eq!(sorted(&tasks, &Config::default(), 0), [6, 5, 3, 4, 2, 1]);
+    }
+
+    #[test]
+    fn a_short_wait_does_not_outweigh_a_long_estimate() {
+        let tasks = [task(1, Some(600), 0), task(2, Some(30), 10)];
+        assert_eq!(sorted(&tasks, &Config::default(), 10), [2, 1]);
+    }
+
+    #[test]
+    fn the_oldest_finished_tasks_go_until_the_rest_fit() {
+        let finished = |id, at| {
+            let mut t = task(id, None, 0);
+            t.state = State::Succeeded;
+            t.finished_ms = Some(at);
+            t
+        };
+        let tasks = [
+            (finished(5, 4), 40),
+            (finished(6, 1), 10),
+            (task(7, None, 0), 500),
+            (finished(8, 3), 30),
+            (finished(9, 2), 20),
+        ];
+        let over = |limit| over_limit(tasks.iter().map(|(t, bytes)| (t, *bytes)), limit);
+        // Removing the two oldest leaves exactly the limit.
+        assert_eq!(over(Some(70)), [6, 9]);
+        assert_eq!(over(Some(100)), [0u64; 0]);
+        assert_eq!(over(None), [0u64; 0]);
+    }
+
+    #[test]
+    fn stopping_loses_the_tasks_that_wait_for_a_running_one() {
+        let mut running = task(1, Some(100), 0);
+        running.state = State::Running;
+        // Task 3 waits for it through task 2, and task 4 not at all.
+        let tasks = [running, then(2, 1, 1), then(3, 1, 2), task(4, Some(1), 0)];
+        let snap = snapshot(
+            &tasks,
+            &History::default(),
+            &Config::default(),
+            |_| String::new(),
+            0,
+            10,
+            &[],
+        );
+        assert_eq!(snap.lost_by_stopping(), 2);
+    }
+
+    #[test]
+    fn only_a_running_task_is_overdue() {
+        let mut t = task(1, Some(10), 0);
+        t.started_ms = Some(0);
+        t.finished_ms = Some(100_000);
+        t.state = State::Succeeded;
+        let view = view(&t, &History::default(), String::new(), 100_000);
+        assert_eq!((view.late, view.overdue_secs), (false, 0));
     }
 }
 
