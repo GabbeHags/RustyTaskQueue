@@ -1311,6 +1311,7 @@ mod tests {
 
     #[test]
     fn a_submitted_task_has_its_environment_and_its_estimate() {
+        let _limit = crate::testing::time_limit();
         let queue = Queue::new("submit");
         let added = accepting(&queue.0);
         let options = SubmitOptions {

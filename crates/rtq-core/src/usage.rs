@@ -473,6 +473,7 @@ mod tests {
 
     #[test]
     fn a_task_that_is_over_at_once_is_not_looked_at() {
+        let _limit = crate::testing::time_limit();
         let task = Resting::new();
         let usage = measured(&task.tree, |_| {});
         assert!(usage.times.is_empty());
@@ -480,6 +481,7 @@ mod tests {
 
     #[test]
     fn a_task_that_ends_before_the_first_look_is_due_is_looked_at_then() {
+        let _limit = crate::testing::time_limit();
         let task = Resting::new();
         let usage = measured(&task.tree, |_| {
             std::thread::sleep(SHORTEST + Duration::from_millis(100));
@@ -489,6 +491,7 @@ mod tests {
 
     #[test]
     fn a_running_task_is_looked_at_now_and_then_and_when_it_ends() {
+        let _limit = crate::testing::time_limit();
         let task = Resting::new();
         let usage = measured(&task.tree, |usage| {
             let started = Instant::now();

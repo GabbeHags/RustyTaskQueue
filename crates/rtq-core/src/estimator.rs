@@ -120,6 +120,7 @@ mod tests {
 
     #[test]
     fn a_slow_one_is_waited_for_and_warned_about() {
+        let _limit = crate::testing::time_limit();
         let line = if cfg!(windows) {
             "ping -n 4 127.0.0.1 >nul & echo 5"
         } else {
