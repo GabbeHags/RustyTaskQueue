@@ -143,9 +143,14 @@ jobs:
         with:
           shared-key: deps
           save-if: false
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: nextest@0.9.154
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo nextest run --locked --no-fail-fast
+      # nextest does not run the examples in the documentation.
+      - run: cargo test --locked --doc
       - run: cargo build --locked --release
 
   test-windows:
@@ -235,13 +240,13 @@ jobs:
           save-if: false
       - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
-          tool: cargo-mutants@27.1.0
+          tool: cargo-mutants@27.1.0,nextest@0.9.154
       - run: git diff HEAD^1 HEAD --output=mutants.diff
       # In place, as this checkout is thrown away.
       - run: >-
           scripts/mutants.sh --in-place --in-diff mutants.diff
           --shard ${{ matrix.shard }}/${{ needs.mutants-plan.outputs.count }}
-          --baseline skip --timeout 60
+          --baseline skip --timeout 60 --test-tool nextest
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -270,13 +275,13 @@ jobs:
           save-if: false
       - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
-          tool: cargo-mutants@27.1.0
+          tool: cargo-mutants@27.1.0,nextest@0.9.154
       - run: git diff HEAD^1 HEAD --output=mutants.diff
       - run: >-
           scripts/mutants.ps1 --in-place --in-diff mutants.diff
           --file '**/windows.rs' --file '**/windows/**'
           --shard ${{ matrix.shard }}/${{ needs.mutants-plan.outputs.windows-count }}
-          --baseline skip --timeout 60
+          --baseline skip --timeout 60 --test-tool nextest
       - uses: actions/upload-artifact@v7
         if: always()
         with:
