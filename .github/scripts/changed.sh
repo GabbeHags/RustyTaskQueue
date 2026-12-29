@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Usage: changed.sh
+#
+# Says in the outputs of its step when the tests can be left out, as only
+# documentation changed (`skip`), or when those of one system are enough
+# (`only`): a file in `unix.rs`, `unix/`, `windows.rs` or `windows/` is compiled
+# for that system alone. Anything less certain than either is tested.
+#
+# Needs BEFORE, what a branch was before the push to it, and a checkout that
+# holds the parent of HEAD.
+set -euo pipefail
+
+# On a pull request HEAD is it merged into its base, so its first
+# parent is what to compare with. A push can bring several commits.
+base=HEAD^1
+if [ "$GITHUB_EVENT_NAME" = push ]; then
+  git fetch --quiet --depth=1 origin "$BEFORE"
+  base=$BEFORE
+fi
+
+# --no-renames also names the old path, so that code renamed to a
+# document, or moved between systems, still counts.
+files=$(git diff --name-only --no-renames "$base" HEAD)
+linux=
+windows=
+while IFS= read -r file; do
+  case $file in
+    '' | *.md | LICENSE | .gitignore | .github/CODEOWNERS) ;;
+    crates/*/unix.rs | crates/*/unix/*) linux=true ;;
+    crates/*/windows.rs | crates/*/windows/*) windows=true ;;
+    *) echo "$file is for both systems."; exit 0 ;;
+  esac
+done <<< "$files"
+
+case "$linux $windows" in
+  "true true") echo "Code for each system changed." ;;
+  "true ") echo "Only Unix code changed."; echo "only=Linux" >> "$GITHUB_OUTPUT" ;;
+  " true") echo "Only Windows code changed."; echo "only=Windows" >> "$GITHUB_OUTPUT" ;;
+  *) echo "Only documentation changed."; echo "skip=true" >> "$GITHUB_OUTPUT" ;;
+esac

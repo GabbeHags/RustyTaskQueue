@@ -53,35 +53,7 @@ jobs:
         id: code
         env:
           BEFORE: ${{ github.event.before }}
-        run: |
-          # On a pull request HEAD is it merged into its base, so its first
-          # parent is what to compare with. A push can bring several commits.
-          base=HEAD^1
-          if [ "$GITHUB_EVENT_NAME" = push ]; then
-            git fetch --quiet --depth=1 origin "$BEFORE"
-            base=$BEFORE
-          fi
-
-          # --no-renames also names the old path, so that code renamed to a
-          # document, or moved between systems, still counts.
-          files=$(git diff --name-only --no-renames "$base" HEAD)
-          linux=
-          windows=
-          while IFS= read -r file; do
-            case $file in
-              '' | *.md | LICENSE | .gitignore | .github/CODEOWNERS) ;;
-              crates/*/unix.rs | crates/*/unix/*) linux=true ;;
-              crates/*/windows.rs | crates/*/windows/*) windows=true ;;
-              *) echo "$file is for both systems."; exit 0 ;;
-            esac
-          done <<< "$files"
-
-          case "$linux $windows" in
-            "true true") echo "Code for each system changed." ;;
-            "true ") echo "Only Unix code changed."; echo "only=Linux" >> "$GITHUB_OUTPUT" ;;
-            " true") echo "Only Windows code changed."; echo "only=Windows" >> "$GITHUB_OUTPUT" ;;
-            *) echo "Only documentation changed."; echo "skip=true" >> "$GITHUB_OUTPUT" ;;
-          esac
+        run: .github/scripts/changed.sh
 
       - name: did the pull request already test this?
         id: find
@@ -91,34 +63,7 @@ jobs:
           REPO: ${{ github.repository }}
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.sha }}
-        run: |
-          pr=$(gh api "repos/$REPO/commits/$AFTER/pulls" \
-            --jq '.[] | select(.merge_commit_sha == env.AFTER) | "\(.number) \(.head.sha)"')
-          read -r number head <<< "$pr" || true
-          [ -n "$head" ] || { echo "No merged pull request ends here."; exit 0; }
-
-          # The pull request was tested merged into its base. That equals its
-          # head only if the head contains the base, so it must contain the
-          # main of today, which is newer than any base it was tested on.
-          status=$(gh api "repos/$REPO/compare/$BEFORE...$head" --jq .status)
-          [ "$status" = ahead ] || { echo "#$number was behind main."; exit 0; }
-
-          # A pull request that once had another base may have been tested with
-          # commits that are not on main.
-          rebased=$(gh api --paginate "repos/$REPO/issues/$number/timeline" \
-            --jq '.[] | select(.event == "base_ref_changed" or .event == "automatic_base_change_succeeded") | .event')
-          [ -z "$rebased" ] || { echo "#$number changed its base."; exit 0; }
-
-          landed=$(gh api "repos/$REPO/git/commits/$AFTER" --jq .tree.sha)
-          proposed=$(gh api "repos/$REPO/git/commits/$head" --jq .tree.sha)
-          [ "$landed" = "$proposed" ] || { echo "main differs from #$number."; exit 0; }
-
-          passed=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=pull_request&status=success&head_sha=$head" \
-            --jq .total_count)
-          [ "$passed" -gt 0 ] || { echo "#$number has no successful run."; exit 0; }
-
-          echo "#$number already tested these files."
-          echo "skip=true" >> "$GITHUB_OUTPUT"
+        run: .github/scripts/already-tested.sh
 
   # Saves the built dependencies that the jobs below start from. A pull request
   # can read a cache saved on main, but not one saved by another pull request.
@@ -279,7 +224,6 @@ jobs:
       # started, and a re-run keeps it. The history of main is fetched as it is
       # now.
       - name: check out with history
-        if: github.event_name == 'pull_request'
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -291,29 +235,12 @@ jobs:
             echo "::error::The CI or Cargo files on main changed after this run. Rebase on main."
             exit 1
           }
-      # A job passes by succeeding, or by being skipped when it was not needed.
-      # Every one that did not is named.
       - name: did every job pass?
         env:
           RESULTS: ${{ toJSON(needs) }}
           SKIP: ${{ needs.tested.outputs.skip }}
           ONLY: ${{ needs.tested.outputs.only }}
-        run: |
-          failed=0
-          while read -r job result; do
-            case "$job $result" in
-              "tested "*) continue ;;
-              *" success") continue ;;
-              *" skipped")
-                [ "$SKIP" = true ] && continue
-                [ "$job $ONLY" = "test-linux Windows" ] && continue
-                [ "$job $ONLY" = "test-windows Linux" ] && continue
-                ;;
-            esac
-            echo "::error::$job: $result"
-            failed=1
-          done < <(jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<< "$RESULTS")
-          exit "$failed"
+        run: .github/scripts/passed.sh
 
   # A check that passed stays passed when main moves on, so after a change to the
   # files of CI or cargo the runs going on are cancelled and it is asked for again, and
@@ -374,22 +301,7 @@ jobs:
           tool: cargo-mutants@27.1.0
       - name: count the mutants and shards
         id: plan
-        run: |
-          git diff HEAD^1 HEAD --output=mutants.diff
-          # How many runners a system gets: about 20 mutants each, at most 8.
-          plan() {
-            mutants=$(grep -c '^crates/' <<< "$2" || true)
-            count=$(( (mutants + 19) / 20 ))
-            count=$(( count > 8 ? 8 : count ))
-            echo "$1: $mutants mutants in $count shards."
-            echo "$1count=$count" >> "$GITHUB_OUTPUT"
-            echo "$1shards=$(seq 0 $(( count - 1 )) | jq -cs .)" >> "$GITHUB_OUTPUT"
-          }
-          plan '' "$(scripts/mutants.sh --list --in-diff mutants.diff)"
-          # The script leaves out the Windows files here, so they are listed
-          # without it. Listing does not run the code.
-          plan windows- "$(cargo mutants --workspace --list --in-diff mutants.diff \
-            --file '**/windows.rs' --file '**/windows/**')"
+        run: .github/scripts/plan-mutants.sh
 
   # Code that both systems share, and the code for Unix.
   mutants-linux:
