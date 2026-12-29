@@ -673,6 +673,14 @@ mod tests {
         commands.map(|p| p.state).collect()
     }
 
+    /// A line of commands is no script that could have started one.
+    #[test]
+    fn a_script_that_a_chain_does_not_name_hangs_from_nothing() {
+        let ran = [(0, "sh plan.sh", 1, Some(2))];
+        let graph = graph_with("make x && echo x", &[], &ran, State::Succeeded);
+        assert_eq!(graph.nodes.len(), 1);
+    }
+
     /// What a script in the same shell runs is not taken for a later command.
     #[test]
     fn a_sourced_script_runs_its_programs_first() {

@@ -1043,6 +1043,21 @@ pub(crate) fn seen_boxes(processes: &[(usize, Ran)], task: &Progressed) -> Vec<P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quote_that_is_escaped_or_a_splat_starts_no_block_of_text() {
+        let source = Source {
+            path: "job.ps1",
+            text: Some("zq `\"a; zr\nzs @x"),
+            state: Progress::Done,
+        };
+        let ctx = script::context(&crate::model::Spec::default());
+        let written: Vec<String> = read(&source, &ctx, &HashSet::new())
+            .into_iter()
+            .map(|line| line.written)
+            .collect();
+        assert_eq!(written, ["zq \"a", "zr", "zs @x"]);
+    }
     use crate::model::Spec;
 
     /// Each line as it is left for splitting, one after the other.
