@@ -410,3 +410,11 @@ mod properties {
         }
     }
 }
+
+#[test]
+fn a_local_time_ends_with_the_year_9999() {
+    // The first of June, so that no zone moves it into another year.
+    let year = |ms| local_time(ms).map(|time| time.year);
+    assert_eq!(year(253_383_811_200_000), Some(9999));
+    assert_eq!(year(253_415_347_200_000), None);
+}

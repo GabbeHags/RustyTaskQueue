@@ -17,12 +17,35 @@ pub fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// A time as rtq writes every one it saves or shows: `2026-01-31 23:59:59`, in
+/// local time.
+pub fn date_text(ms: u64) -> String {
+    match rtq_sys::local_time(ms) {
+        Some(t) => format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            t.year, t.month, t.day, t.hour, t.minute, t.second
+        ),
+        // Only for a time no calendar reaches.
+        None => format!("{ms} ms after 1970"),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Resource {
     Cpu,
     Gpu,
     Disk,
+}
+
+impl Resource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Resource::Cpu => "cpu",
+            Resource::Gpu => "gpu",
+            Resource::Disk => "disk",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +258,15 @@ pub struct Task {
     pub submitted_ms: u64,
     pub started_ms: Option<u64>,
     pub finished_ms: Option<u64>,
+    /// The three times above as `date_text` wrote them when they came, so that
+    /// a later change of time zone does not rewrite what happened. Tasks saved
+    /// before this was recorded do not have them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
     pub exit_code: Option<i32>,
     pub note: Option<String>,
     /// Waits ahead of every other task: it was killed to stop rtq at once.
@@ -250,19 +282,47 @@ pub struct Task {
 
 impl Task {
     pub fn new(id: u64, spec: Spec) -> Task {
+        let now = now_ms();
         Task {
             id,
             spec,
             state: State::Queued,
-            submitted_ms: now_ms(),
+            submitted_ms: now,
             started_ms: None,
             finished_ms: None,
+            added_at: Some(date_text(now)),
+            started_at: None,
+            finished_at: None,
             exit_code: None,
             note: None,
             first: false,
             own_estimates: None,
             script_estimates: Vec::new(),
         }
+    }
+
+    /// Sets or, for a task that is to run again, takes back when it started.
+    pub fn set_started(&mut self, ms: Option<u64>) {
+        self.started_ms = ms;
+        self.started_at = ms.map(date_text);
+    }
+
+    pub fn set_finished(&mut self, ms: u64) {
+        self.finished_ms = Some(ms);
+        self.finished_at = Some(date_text(ms));
+    }
+
+    /// When it was added, as saved, or else made the same way.
+    pub fn added_text(&self) -> String {
+        (self.added_at.clone()).unwrap_or_else(|| date_text(self.submitted_ms))
+    }
+
+    pub fn started_text(&self) -> Option<String> {
+        (self.started_at.clone()).or_else(|| self.started_ms.map(date_text))
+    }
+
+    pub fn finished_text(&self) -> Option<String> {
+        (self.finished_at.clone()).or_else(|| self.finished_ms.map(date_text))
     }
 
     /// Seconds the task has run, or ran.
@@ -323,6 +383,63 @@ mod tests {
     fn now_is_the_clock_in_milliseconds() {
         let clock = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         assert!(now_ms().abs_diff(clock.as_millis() as u64) < 60_000);
+    }
+
+    #[test]
+    fn a_time_is_written_as_a_date_and_a_time_of_day_here() {
+        let ms = 1_798_496_415_123;
+        let t = rtq_sys::local_time(ms).unwrap();
+        assert_eq!(
+            date_text(ms),
+            format!(
+                "{}-{:02}-{:02} {:02}:{:02}:{:02}",
+                t.year, t.month, t.day, t.hour, t.minute, t.second
+            )
+        );
+        assert_eq!(date_text(ms).len(), 19);
+        assert_eq!(date_text(u64::MAX), format!("{} ms after 1970", u64::MAX));
+    }
+
+    #[test]
+    fn a_time_is_saved_as_text_when_it_comes() {
+        let mut task = Task::new(1, Spec::default());
+        assert_eq!(task.added_at, Some(date_text(task.submitted_ms)));
+        assert_eq!((task.started_text(), task.finished_text()), (None, None));
+        task.set_started(Some(1_000_000));
+        task.set_finished(2_000_000);
+        assert_eq!(task.started_at, Some(date_text(1_000_000)));
+        assert_eq!(task.finished_at, Some(date_text(2_000_000)));
+        assert_eq!(task.finished_ms, Some(2_000_000));
+        task.set_started(None);
+        assert_eq!((task.started_ms, task.started_text()), (None, None));
+    }
+
+    /// What was saved is what is shown, and a task saved without it gets the
+    /// same text from its milliseconds.
+    #[test]
+    fn the_saved_text_is_shown_or_else_made() {
+        let mut task = Task::new(1, Spec::default());
+        task.added_at = Some("then".into());
+        task.started_at = Some("later".into());
+        task.finished_at = Some("last".into());
+        assert_eq!(task.added_text(), "then");
+        assert_eq!(task.started_text().as_deref(), Some("later"));
+        assert_eq!(task.finished_text().as_deref(), Some("last"));
+        task.added_at = None;
+        task.started_at = None;
+        task.finished_at = None;
+        (task.started_ms, task.finished_ms) = (Some(5000), Some(9000));
+        assert_eq!(task.added_text(), date_text(task.submitted_ms));
+        assert_eq!(task.started_text(), Some(date_text(5000)));
+        assert_eq!(task.finished_text(), Some(date_text(9000)));
+    }
+
+    #[test]
+    fn a_resource_is_called_as_it_is_saved() {
+        for resource in [Resource::Cpu, Resource::Gpu, Resource::Disk] {
+            let saved = serde_json::to_string(&resource).unwrap();
+            assert_eq!(saved, format!("\"{}\"", resource.label()));
+        }
     }
 
     #[test]

@@ -5,13 +5,14 @@
 //! `rtq.<n>.log`, with `n` counting up, so that a reader's place in a file
 //! stays good when it is renamed.
 
-use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use serde::Serialize;
+
+use crate::model::date_text;
 
 /// Longer messages are cut, so that no one line fills a log.
 const LONGEST: usize = 2000;
@@ -340,36 +341,7 @@ fn line(level: Level, message: &str, now_ms: u64) -> String {
             c => c,
         })
         .collect();
-    format!("{} {} {message}\n", Time(now_ms), level.label())
-}
-
-/// A time in UTC, as `2026-01-31T23:59:59Z`. The local zone is not to be had
-/// without more dependencies, and the web page shows it as local time.
-struct Time(u64);
-
-impl fmt::Display for Time {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let secs = self.0 / 1000;
-        let (days, day) = (secs / 86_400, secs % 86_400);
-        // Days to a date, counting years from March so that the leap day is
-        // the last one: <https://howardhinnant.github.io/date_algorithms.html>.
-        let z = days + 719_468;
-        let era = z / 146_097;
-        let doe = z % 146_097;
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let date = doy - (153 * mp + 2) / 5 + 1;
-        let month = if mp < 10 { mp + 3 } else { mp - 9 };
-        let year = yoe + era * 400 + u64::from(month <= 2);
-        write!(
-            f,
-            "{year:04}-{month:02}-{date:02}T{:02}:{:02}:{:02}Z",
-            day / 3600,
-            day / 60 % 60,
-            day % 60
-        )
-    }
+    format!("{} {} {message}\n", date_text(now_ms), level.label())
 }
 
 #[cfg(test)]
@@ -383,15 +355,12 @@ mod tests {
     }
 
     #[test]
-    fn a_time_is_written_as_a_date_and_time_in_utc() {
-        for (ms, text) in [
-            (0, "1970-01-01T00:00:00Z"),
-            (951_782_400_000, "2000-02-29T00:00:00Z"),
-            (1_735_689_599_999, "2024-12-31T23:59:59Z"),
-            (1_798_496_415_000, "2026-12-28T22:20:15Z"),
-        ] {
-            assert_eq!(Time(ms).to_string(), text);
-        }
+    fn a_line_starts_with_its_date_and_time() {
+        let ms = 1_798_496_415_000;
+        assert_eq!(
+            line(Level::Info, "task 1 added", ms),
+            format!("{} info task 1 added\n", date_text(ms))
+        );
     }
 
     #[test]
@@ -423,10 +392,8 @@ mod tests {
     #[test]
     fn a_message_of_several_lines_is_written_as_one() {
         let text = line(Level::Warning, "bad config\n  at line 2\r\n", 0);
-        assert_eq!(
-            text,
-            "1970-01-01T00:00:00Z warning bad config   at line 2  \n"
-        );
+        let time = date_text(0);
+        assert_eq!(text, format!("{time} warning bad config   at line 2  \n"));
     }
 }
 

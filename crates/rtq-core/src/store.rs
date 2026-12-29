@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::config_version::CONFIG_VERSION;
 use crate::config_version::{self, Parsed, Step};
 use crate::deny::Refusal;
-use crate::found::Found;
+use crate::found::{self, Found};
 use crate::journal::{Journal, Limits};
 use crate::lookup::FileCopy;
 use crate::model::Task;
@@ -463,6 +463,34 @@ impl Store {
     pub fn load_refusal(&self, id: u64) -> Option<Refusal> {
         let bytes = fs::read(self.refusal_path(id)).ok()?;
         serde_json::from_slice(&bytes).ok()
+    }
+
+    /// The text of what is kept of a task beside the task itself, for a search:
+    /// its env file and scripts, each as it may be shown. Not the processes,
+    /// which like the log record what a task did, and can be many megabytes.
+    pub(crate) fn kept_texts(&self, id: u64) -> Vec<String> {
+        let mut texts = Vec::new();
+        if let Some(file) = self.load_env_file(id) {
+            texts.extend([file.path, file.text]);
+        }
+        // Only where it was: a command it refuses is in every task it checked.
+        texts.extend(self.load_refusal(id).map(|refusal| refusal.path));
+        let found = self.load_found(id);
+        let mut scripts: Vec<Script> = [self.load_script(id), self.load_chain(id)]
+            .into_iter()
+            .flatten()
+            .collect();
+        for script in &mut scripts {
+            found::apply(script, &found);
+        }
+        scripts.extend(self.load_estimator_script(id));
+        while let Some(script) = scripts.pop() {
+            texts.push(script.path);
+            texts.extend(script.text);
+            texts.extend(script.note);
+            scripts.extend(script.calls);
+        }
+        texts
     }
 
     fn processes_path(&self, id: u64) -> PathBuf {
@@ -979,6 +1007,54 @@ pub fn write_replace(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::model::{Spec, State};
+
+    #[test]
+    fn all_that_is_kept_of_a_task_is_read_for_a_search() {
+        let store = scratch("kept-texts");
+        assert!(store.kept_texts(1).is_empty());
+        fs::create_dir_all(store.task_dir(1)).unwrap();
+        let script = |name: &str, calls| Script {
+            path: format!("{name}.path"),
+            text: Some(format!("{name} text")),
+            note: Some(format!("{name} note")),
+            as_now: false,
+            calls,
+            line: None,
+            again: Vec::new(),
+            own_process: false,
+        };
+        let called = vec![script("called", Vec::new())];
+        store.save_script(1, &script("own", called)).unwrap();
+        store.save_chain(1, &script("chain", Vec::new())).unwrap();
+        let estimator = script("estimator", Vec::new());
+        store.save_estimator_script(1, &estimator).unwrap();
+        let file = FileCopy {
+            path: "env.path".into(),
+            text: "env text".into(),
+        };
+        store.save_env_file(1, &file).unwrap();
+        let refusal = Refusal {
+            path: "refusal.path".into(),
+            text: Some("never this".into()),
+            forced: false,
+            matched: None,
+        };
+        store.save_refusal(1, &refusal).unwrap();
+        let mut texts = store.kept_texts(1);
+        texts.sort();
+        let mut wanted = vec!["env.path", "env text", "refusal.path"];
+        let scripts: Vec<String> = ["own", "called", "chain", "estimator"]
+            .into_iter()
+            .flat_map(|name| ["path", "text", "note"].map(|part| (name, part)))
+            .map(|(name, part)| match part {
+                "path" => format!("{name}.path"),
+                part => format!("{name} {part}"),
+            })
+            .collect();
+        wanted.extend(scripts.iter().map(String::as_str));
+        wanted.sort_unstable();
+        assert_eq!(texts, wanted);
+    }
 
     #[test]
     fn a_trial_gets_a_copy_of_what_rtq_reads_when_it_starts() {

@@ -96,12 +96,29 @@ above, is refused; see [refusing commands](docs/guide.md#refusing-commands).
 
 `rtq search` and the search box on the queue page look through every task that is
 kept, for example `rtq search relese` for a `cargo build --release`. Every word
-has to be in the task's name, command, branch or folder. The case of letters does
-not matter, and a longer word may be misspelled: one typo from three letters on,
-two from nine,
-and in a word of three or four letters only against a whole word. A typo is a letter left out, added or wrong, or two that have
-changed places. The closest matches come first, and among equals the newest.
-Logs are not searched.
+has to be found in something known about the task, and both find the same:
+
+- its number (`12` or `#12`), name, command, folder, branch and worktree
+- its state, such as `succeeded` or `failed`, exit code and note
+- when it was added, started and finished, as `2026-12-29 14:30:00` in local
+  time: any part finds it, such as `12-29`, `2026-12` or `14:30`
+- the variables set for it with `--env`, `--secret-env` or an env file, by name
+  or value, and the names of the others it got, typed in full (`CARGO_HOME`)
+- the `rtq` command and options that added it, what it needs, its priority, key,
+  estimates and how long it waited and ran, and the tasks it waits for or was
+  resubmitted from
+- the text of its env file and scripts, as they are kept
+
+A hidden value is never found. Nor are the values of inherited variables, the
+logs, or the record of its processes and of what it used.
+
+The case of letters does not matter. In what the queue view shows of a task (its
+number, name, command, folder, branch, needs, state, exit code, note and low
+priority) a longer word may be misspelled: one typo from three letters on, two
+from nine, and in a word of three or four letters only against a whole word. A
+typo is a letter left out, added or wrong, or two that have changed places.
+Everything else, and every number, date and time, has to be typed right. The
+closest matches come first, and among equals the newest.
 
 ### Exit codes of `run` and `wait`
 
