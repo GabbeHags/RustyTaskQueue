@@ -46,6 +46,28 @@ pub(crate) fn search_path(env: &BTreeMap<String, String>) -> Option<&str> {
 }
 
 #[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::search_path;
+
+    #[test]
+    fn programs_are_looked_up_in_the_path_of_the_variables() {
+        let env = |name: &str| {
+            BTreeMap::from([
+                ("HOME".to_string(), "home".to_string()),
+                (name.to_string(), "some folders".to_string()),
+            ])
+        };
+        assert_eq!(search_path(&env("PATH")), Some("some folders"));
+        // Only Windows takes `Path` for the same variable.
+        let windows_only = cfg!(windows).then_some("some folders");
+        assert_eq!(search_path(&env("Path")), windows_only);
+        assert_eq!(search_path(&env("OTHER")), None);
+    }
+}
+
+#[cfg(test)]
 mod properties {
     use std::collections::BTreeMap;
     use std::path::{MAIN_SEPARATOR, Path, PathBuf};
