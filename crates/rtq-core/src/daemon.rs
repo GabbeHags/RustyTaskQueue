@@ -472,6 +472,7 @@ impl Daemon {
     fn submit(&self, mut spec: Spec) -> Result<u64> {
         let env_file = spec.env_file.take();
         let refusal = spec.refusal.take();
+        let estimator_script = spec.estimator_script.take();
         // Read before the queue is locked, as it may be slow.
         let script = script::read(&spec, false);
         let mut core = self.core();
@@ -503,6 +504,14 @@ impl Daemon {
         {
             self.warn(&format!(
                 "cannot keep the env file of task {}: {e:#}",
+                task.id
+            ));
+        }
+        if let Some(script) = estimator_script
+            && let Err(e) = self.store.save_estimator_script(task.id, &script)
+        {
+            self.warn(&format!(
+                "cannot keep the estimator script of task {}: {e:#}",
                 task.id
             ));
         }
@@ -578,6 +587,11 @@ impl Daemon {
         // Cloned, so that the queue is not held while files are read.
         let task = self.core().tasks.get(&id)?.clone();
         script::shown(&task, self.store.load_script(id))
+    }
+
+    /// The script that the line of a task's estimator named when it was asked.
+    pub fn estimator_script(&self, id: u64) -> Option<Script> {
+        self.store.load_estimator_script(id)
     }
 
     /// The processes a task has started. `None` if none were recorded, as for
@@ -1152,13 +1166,13 @@ fn start_daemon(
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_cancel_while_the_task_starts_is_not_lost() {
-        let home = std::env::temp_dir().join(format!("rtq-early-cancel-{}", std::process::id()));
-        std::fs::create_dir_all(&home).unwrap();
-        let daemon = Daemon {
+    /// A daemon on the folder `home`, without its threads and its port.
+    pub(super) fn daemon_in(home: &std::path::Path) -> Daemon {
+        Daemon {
             journal: Journal::new(home.join("logs")),
-            store: Store { home: home.clone() },
+            store: Store {
+                home: home.to_path_buf(),
+            },
             in_use: BTreeMap::new(),
             last_config: Mutex::default(),
             core: Mutex::new(Core {
@@ -1175,7 +1189,66 @@ mod tests {
             }),
             changed: Condvar::new(),
             events: Events::default(),
+        }
+    }
+
+    #[test]
+    fn the_script_of_an_estimator_is_copied_before_it_runs() {
+        let home = std::env::temp_dir().join(format!("rtq-estimator-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        // It removes what it calls, so only an earlier copy can have it. The
+        // folder is named, as a shell may be set not to look there.
+        let (name, inner, text, line) = if cfg!(windows) {
+            (
+                "estimate.cmd",
+                "inner.cmd",
+                "@call .\\inner.cmd\n@del inner.cmd\n@echo 90\n",
+                "call .\\estimate.cmd",
+            )
+        } else {
+            (
+                "estimate.sh",
+                "inner.sh",
+                "sh ./inner.sh\nrm inner.sh\necho 90\n",
+                "sh estimate.sh",
+            )
         };
+        std::fs::write(home.join(name), text).unwrap();
+        // Prints nothing, so that the answer stays a number.
+        std::fs::write(home.join(inner), "\n").unwrap();
+        let daemon = daemon_in(&home);
+        let mut spec = Spec {
+            command: vec!["true".into()],
+            cwd: home.display().to_string(),
+            estimator_shell: Some(line.into()),
+            env: Some(std::env::vars().collect()),
+            ..Spec::default()
+        };
+        crate::client::ask_estimator(&mut spec);
+        assert_eq!(spec.estimator_secs, Some(90));
+        assert!(!home.join(inner).exists());
+
+        let id = daemon.submit(spec).unwrap();
+        std::fs::remove_file(home.join(name)).unwrap();
+        let kept = daemon.estimator_script(id).unwrap();
+        let in_task = daemon.core().tasks[&id].spec.estimator_script.is_some();
+        let of_command = daemon.script(id);
+        let _ = std::fs::remove_dir_all(&home);
+
+        assert_eq!(kept.text.as_deref(), Some(text));
+        assert!(!kept.as_now);
+        assert_eq!(kept.calls[0].text.as_deref(), Some("\n"));
+        assert!(!kept.calls[0].as_now);
+        // Kept apart: not in the queue, and not taken for the task's script.
+        assert!(!in_task);
+        assert_eq!(of_command, None);
+    }
+
+    #[test]
+    fn a_cancel_while_the_task_starts_is_not_lost() {
+        let home = std::env::temp_dir().join(format!("rtq-early-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let daemon = daemon_in(&home);
         let sleep = if cfg!(windows) {
             "ping -n 31 127.0.0.1 >nul"
         } else {
@@ -1198,5 +1271,73 @@ mod tests {
         let state = daemon.core().tasks[&id].state;
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(state, State::Cancelled);
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+    use proptest::sample::select;
+
+    use super::*;
+
+    proptest! {
+        // Each case starts a process.
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        /// Whatever way a line names a script, the task keeps what was in it
+        /// when it was added.
+        #[test]
+        fn the_script_that_a_line_names_is_kept_with_its_task(
+            (before, after) in select(if cfg!(windows) {
+                // The folder is named, as a shell may be set not to look there.
+                &[("", ""), ("call ", ""), ("cmd /c ", " --fast"), ("", " a b")][..]
+            } else {
+                &[("sh ", ""), ("sh ", " a b"), (". ", ""), ("sh -e ", " --fast")][..]
+            }),
+            stem in "[a-z]{1,8}( [a-z]{1,8})?",
+            secs in 0..100_000u64,
+            there in any::<bool>(),
+        ) {
+            let home = std::env::temp_dir()
+                .join(format!("rtq-test-estimator-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let extension = if cfg!(windows) { "cmd" } else { "sh" };
+            let name = format!("{stem}.{extension}");
+            let text = if cfg!(windows) {
+                format!("@echo {secs}\n")
+            } else {
+                format!("echo {secs}\n")
+            };
+            if there {
+                std::fs::write(home.join(&name), &text).unwrap();
+            }
+            // Quoted, as the name may hold a space.
+            let folder = if cfg!(windows) { ".\\" } else { "./" };
+            let line = format!("{before}\"{folder}{name}\"{after}");
+
+            let daemon = tests::daemon_in(&home);
+            let mut spec = Spec {
+                command: vec!["true".into()],
+                cwd: home.display().to_string(),
+                estimator_shell: Some(line),
+                env: Some(std::env::vars().collect()),
+                ..Spec::default()
+            };
+            crate::client::ask_estimator(&mut spec);
+            let answer = spec.estimator_secs;
+            let id = daemon.submit(spec).unwrap();
+            let _ = std::fs::remove_file(home.join(&name));
+            let kept = daemon.estimator_script(id);
+            let _ = std::fs::remove_dir_all(&home);
+
+            let kept = kept.expect("the line names a script");
+            prop_assert!(kept.path.ends_with(&name), "{}", kept.path);
+            prop_assert!(!kept.as_now);
+            prop_assert_eq!(answer, there.then_some(secs));
+            prop_assert_eq!(kept.text, there.then_some(text));
+            prop_assert_eq!(kept.note.is_some(), !there);
+        }
     }
 }

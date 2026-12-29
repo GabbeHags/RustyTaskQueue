@@ -20,6 +20,7 @@ use crate::model::{HIDDEN, Priority, Resource, Spec, State, Task, is_secret_name
 use crate::platform::{PATH_LIST_SEPARATOR, same_name, url_opener};
 use crate::project;
 use crate::sched::{self, Snapshot};
+use crate::script;
 use crate::store::{CONFIG_VERSION, DaemonInfo, Store};
 
 fn running_daemon(store: &Store) -> Option<DaemonInfo> {
@@ -417,6 +418,7 @@ fn build_spec(
         estimate_secs: options.estimate_secs,
         estimator_shell: options.estimator_shell,
         estimator_secs: None,
+        estimator_script: None,
         priority: options.priority.unwrap_or_default(),
         key,
         worktree: project.worktree.map(|p| p.display().to_string()),
@@ -489,6 +491,8 @@ pub(crate) fn ask_estimator(spec: &mut Spec) {
     let (Some(line), Some(env)) = (&spec.estimator_shell, &spec.env) else {
         return;
     };
+    // Before it runs, so that what is kept is what was asked.
+    spec.estimator_script = script::of_estimator(spec);
     // Not `eprintln!`, which panics when nobody reads it.
     let warn = |text: String| {
         let _ = writeln!(std::io::stderr(), "rtq: {text}");
