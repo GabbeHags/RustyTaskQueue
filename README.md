@@ -18,8 +18,8 @@ The [user guide](docs/guide.md) describes everything you need to use it.
 cargo install --path .
 ```
 
-Run `rtq stop` before installing a new version, because a running `rtq` keeps its
-program file locked.
+Run `rtq stop --for-update` before installing a new version, because a running
+`rtq` keeps its program file locked, and `rtq start --end-update` after it.
 
 [Installing](docs/install.md) has the requirements and each step of building and
 updating.
@@ -48,8 +48,8 @@ rtq list
 | `rtq logs <id> [--tail 50]` | A task's output |
 | `rtq cancel <id>...` | Remove a waiting task or stop a running one |
 | `rtq web` | Open the queue page |
-| `rtq start` | Start the background process |
-| `rtq stop [--force] [--clear] [--yes]` | Stop the background process once the running task has ended |
+| `rtq start [--end-update]` | Start the background process |
+| `rtq stop [--force] [--clear] [--yes] [--for-update]` | Stop the background process once the running task has ended |
 | `rtq config [set <key> <value>]` | Show or change settings |
 
 Options for `submit` and `run`:

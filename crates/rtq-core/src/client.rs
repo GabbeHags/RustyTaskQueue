@@ -15,6 +15,7 @@ use crate::deny::{self, Refusal};
 use crate::envfile::{self, Change};
 use crate::estimator;
 use crate::ipc::{self, Request, Response};
+use crate::journal::{Journal, Level};
 use crate::lookup::{self, FileCopy};
 use crate::model::{
     HIDDEN, Priority, Resource, Spec, State, Stopping, Task, is_secret_name, now_ms,
@@ -24,6 +25,7 @@ use crate::project;
 use crate::sched::{self, Snapshot};
 use crate::script;
 use crate::store::{CONFIG_VERSION, DaemonInfo, Store};
+use crate::update;
 
 fn running_daemon(store: &Store) -> Option<DaemonInfo> {
     let bytes = std::fs::read(store.daemon_file()).ok()?;
@@ -70,6 +72,9 @@ pub fn ensure_daemon(store: &Store) -> Result<DaemonInfo> {
     if let Some(info) = running_daemon(store) {
         return Ok(info);
     }
+    if update::recent(store, now_ms()) {
+        bail!(update::NOT_STARTED);
+    }
     store.config()?;
     spawn_daemon(store, &[])?;
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -80,6 +85,74 @@ pub fn ensure_daemon(store: &Store) -> Result<DaemonInfo> {
         }
     }
     bail!("the background process did not start; run `rtq daemon` to see why")
+}
+
+/// How long to wait for the lock of an rtq that does not answer.
+const REACH_WAIT: Duration = Duration::from_secs(30);
+
+enum Reached {
+    Running(DaemonInfo),
+    /// Nothing runs the queue, and nothing starts to while this lock is held:
+    /// the files can be changed.
+    Stopped(File),
+}
+
+/// The background process, or the lock it would hold. Another command may hold
+/// that for a moment, and one that is starting or ending does not answer yet.
+fn reach(store: &Store) -> Result<Reached> {
+    let deadline = Instant::now() + REACH_WAIT;
+    let lock = File::create(store.daemon_lock())?;
+    loop {
+        if lock.try_lock().is_ok() {
+            return Ok(Reached::Stopped(lock));
+        }
+        if let Some(info) = running_daemon(store) {
+            return Ok(Reached::Running(info));
+        }
+        if deadline.checked_duration_since(Instant::now()).is_none() {
+            bail!("rtq holds its lock but does not answer");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Whether an update is going on: tasks are kept, and rtq is not started.
+pub fn updating(store: &Store) -> bool {
+    update::recorded(store)
+        && (update::recent(store, now_ms())
+            // A stop that waits for a long task has not run out.
+            || running_daemon(store).is_some_and(|info| {
+                ask_snapshot(&info, None, Vec::new(), 0).is_ok_and(|q| q.stopping.is_some())
+            }))
+}
+
+/// Records that rtq is being updated, before it is asked to stop. From here on
+/// nothing starts it until `end_update`, or until the record runs out.
+pub fn begin_update(store: &Store) -> Result<()> {
+    update::record(store, now_ms())
+}
+
+/// Says that the update is over, or given up. It starts nothing by itself.
+pub fn end_update(store: &Store) -> Result<()> {
+    // With the lock when nothing runs, so that no task is being added beside an
+    // rtq that is about to start.
+    let _reached = reach(store)?;
+    update::remove(store)
+}
+
+/// To be held by a command for as long as it runs, as it runs the program file
+/// that an update replaces.
+pub fn in_use(store: &Store) -> Result<File> {
+    update::in_use(store)
+}
+
+/// How long an update waits for the other commands to end.
+const OTHERS_WAIT: Duration = Duration::from_secs(10);
+
+/// Waits until no other command holds `in_use`, so that the program file can be
+/// replaced. `false` if one still does.
+pub fn wait_for_others(store: &Store) -> Result<bool> {
+    update::wait_unused(store, OTHERS_WAIT)
 }
 
 /// Starts a background process without waiting for it.
@@ -523,10 +596,35 @@ fn add(store: &Store, mut spec: Spec) -> Result<u64> {
     // Here, so that a resubmitted task is asked about after the old one is
     // cancelled, and sees what that left behind.
     ask_estimator(&mut spec);
-    let info = ensure_daemon(store)?;
+    loop {
+        let info = match reach(store)? {
+            Reached::Running(info) => info,
+            Reached::Stopped(lock) => {
+                if update::recent(store, now_ms()) {
+                    return add_stopped(store, spec);
+                }
+                drop(lock);
+                ensure_daemon(store)?
+            }
+        };
+        match send(&info, spec.clone()) {
+            // It ended for an update before it could take the task.
+            Err(e)
+                if e.to_string() == ipc::ENDING
+                    || (update::recorded(store) && !is_running(store)) =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            sent => return sent,
+        }
+    }
+}
+
+/// Hands a task to the background process.
+fn send(info: &DaemonInfo, spec: Spec) -> Result<u64> {
     let answer = match spec.after {
-        None => ipc::call(&info, Request::Submit(Box::new(spec))),
-        Some(_) => ipc::call(&info, Request::SubmitAfter(Box::new(spec))).map_err(|e| {
+        None => ipc::call(info, Request::Submit(Box::new(spec))),
+        Some(_) => ipc::call(info, Request::SubmitAfter(Box::new(spec))).map_err(|e| {
             // An older one drops the request without a word.
             if e.to_string() == ipc::CLOSED {
                 e.context(
@@ -544,15 +642,62 @@ fn add(store: &Store, mut spec: Spec) -> Result<u64> {
     }
 }
 
+/// Adds a task to the files, for the next background process. Only with its
+/// lock held.
+fn add_stopped(store: &Store, mut spec: Spec) -> Result<u64> {
+    let kept = daemon::Kept::take(&mut spec);
+    let script = script::read(&spec, false);
+    let mut tasks: BTreeMap<u64, Task> =
+        store.load_tasks().into_iter().map(|t| (t.id, t)).collect();
+    if let Some(after) = spec.after
+        && !tasks.contains_key(&after)
+    {
+        bail!("there is no task {after} to wait for");
+    }
+    let id = store.last_id() + 1;
+    let task = daemon::new_task(id, spec, script, &store.history(), &store.parts());
+    store.save_task(&task)?;
+    kept.save(store, id, |warning| {
+        // Not `eprintln!`, which panics when nobody reads it.
+        let _ = writeln!(std::io::stderr(), "rtq: {warning}");
+    });
+    note(store, &format!("task {id} added during an update"));
+    // What it waits for may have failed before it was added.
+    tasks.insert(id, task);
+    for ended in daemon::end_blocked(&mut tasks) {
+        store.save_task(&tasks[&ended])?;
+    }
+    Ok(id)
+}
+
+/// Puts a line in rtq's own log, which the background process writes otherwise.
+fn note(store: &Store, message: &str) {
+    let limits = store.config().unwrap_or_default().log_limits();
+    // A task is added whether or not this can be said.
+    let _ = Journal::new(store.log_dir()).write(Level::Info, message, limits, now_ms());
+}
+
+/// Why `events` returned.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Listened {
+    /// `each` wanted no more.
+    Enough,
+    /// rtq stopped for an update, which a listener must not be in the way of.
+    Updating,
+}
+
 /// Calls `each` with every event as a line of JSON, until it returns false.
 /// While rtq is not running this waits for it, without starting it, and goes
-/// on after a restart.
-pub fn events(store: &Store, mut each: impl FnMut(&str) -> bool) -> Result<()> {
+/// on after a restart. It does not wait while rtq is being updated.
+pub fn events(store: &Store, mut each: impl FnMut(&str) -> bool) -> Result<Listened> {
     // Since when there has been no rtq to listen to.
     let mut waiting_since = None;
     let mut refused = 0;
     loop {
         let Some(info) = running_daemon(store) else {
+            if update::recent(store, now_ms()) {
+                return Ok(Listened::Updating);
+            }
             waiting_since.get_or_insert_with(now_ms);
             std::thread::sleep(Duration::from_millis(500));
             continue;
@@ -577,7 +722,7 @@ pub fn events(store: &Store, mut each: impl FnMut(&str) -> bool) -> Result<()> {
         while reader.read_line(&mut line).is_ok() && line.ends_with('\n') {
             let event = line.trim_end();
             if !event.is_empty() && !each(event) {
-                return Ok(());
+                return Ok(Listened::Enough);
             }
             line.clear();
         }
@@ -769,32 +914,36 @@ fn ask_snapshot(
 pub fn cancel(store: &Store, id: u64) -> Result<String> {
     // Starting the background process just to cancel would start the queue.
     // Holding its lock keeps it from starting while the file changes.
-    let lock = File::create(store.daemon_lock())?;
-    if lock.try_lock().is_ok() {
-        let mut tasks: BTreeMap<u64, Task> =
-            store.load_tasks().into_iter().map(|t| (t.id, t)).collect();
-        let task = tasks
-            .get_mut(&id)
-            .with_context(|| format!("there is no task {id}"))?;
-        if task.state != State::Queued {
-            return Ok(format!("task {id} is not waiting or running"));
-        }
-        task.state = State::Cancelled;
-        task.finished_ms = Some(now_ms());
-        task.spec.forget_env();
-        store.save_task(task)?;
-        let ended = daemon::end_blocked(&mut tasks);
-        for id in &ended {
-            store.save_task(&tasks[id])?;
-        }
-        return Ok(daemon::removed(id, &ended));
-    }
-    drop(lock);
-    let info = ensure_daemon(store)?;
+    let info = match reach(store)? {
+        Reached::Running(info) => info,
+        Reached::Stopped(_lock) => return cancel_stopped(store, id),
+    };
     match ipc::call(&info, Request::Cancel(id))? {
         Response::Cancelled(message) => Ok(message),
         _ => bail!("unexpected answer from the background process"),
     }
+}
+
+/// Cancels a task in the files. Only with the lock of the background process
+/// held.
+fn cancel_stopped(store: &Store, id: u64) -> Result<String> {
+    let mut tasks: BTreeMap<u64, Task> =
+        store.load_tasks().into_iter().map(|t| (t.id, t)).collect();
+    let task = tasks
+        .get_mut(&id)
+        .with_context(|| format!("there is no task {id}"))?;
+    if task.state != State::Queued {
+        return Ok(format!("task {id} is not waiting or running"));
+    }
+    task.state = State::Cancelled;
+    task.finished_ms = Some(now_ms());
+    task.spec.forget_env();
+    store.save_task(task)?;
+    let ended = daemon::end_blocked(&mut tasks);
+    for id in &ended {
+        store.save_task(&tasks[id])?;
+    }
+    Ok(daemon::removed(id, &ended))
 }
 
 /// What clearing the queue would remove, to ask before doing it. `None` when
@@ -834,7 +983,16 @@ pub fn stop(
     clear: bool,
     mut waiting: impl FnMut(&[u64]),
 ) -> Result<Stopped> {
-    let Some(info) = running_daemon(store) else {
+    let info = match running_daemon(store) {
+        Some(info) => Some(info),
+        // For an update, one that is starting is waited for, and then stopped.
+        None if update::recorded(store) => match reach(store)? {
+            Reached::Running(info) => Some(info),
+            Reached::Stopped(_) => None,
+        },
+        None => None,
+    };
+    let Some(info) = info else {
         if clear {
             clear_stopped(store)?;
         }
@@ -1193,6 +1351,107 @@ mod tests {
         added
     }
 
+    /// Holds the lock of the background process, as a running or starting one
+    /// does.
+    fn locked(store: &Store) -> File {
+        let lock = File::create(store.daemon_lock()).unwrap();
+        lock.lock().unwrap();
+        lock
+    }
+
+    /// Lets go of `held` a little later.
+    fn release_later<T: Send + 'static>(held: T) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        })
+    }
+
+    #[test]
+    fn the_lock_is_waited_for_while_nobody_answers() {
+        let queue = Queue::new("reach");
+        let released = release_later(locked(&queue.0));
+        assert!(matches!(reach(&queue.0), Ok(Reached::Stopped(_))));
+        released.join().unwrap();
+    }
+
+    #[test]
+    fn a_stop_waits_for_one_that_is_starting_only_during_an_update() {
+        for updating in [false, true] {
+            let queue = Queue::new("stop-starting");
+            let store = &queue.0;
+            if updating {
+                begin_update(store).unwrap();
+            }
+            let released = release_later(locked(store));
+            let asked = Instant::now();
+            let stopped = stop(store, false, false, |_| {}).unwrap();
+            assert_eq!(stopped, Stopped::NotRunning);
+            assert_eq!(asked.elapsed() >= Duration::from_millis(300), updating);
+            released.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn the_other_commands_are_waited_for() {
+        let queue = Queue::new("others");
+        let released = release_later(in_use(&queue.0).unwrap());
+        let asked = Instant::now();
+        assert!(wait_for_others(&queue.0).unwrap());
+        assert!(asked.elapsed() >= Duration::from_millis(300));
+        released.join().unwrap();
+    }
+
+    #[test]
+    fn an_update_goes_on_while_it_is_recorded_and_rtq_waits_to_stop() {
+        for (stopping, since, expected) in [
+            (Some(Stopping::Stop), None, false),
+            (Some(Stopping::Stop), Some(0), true),
+            (None, Some(0), false),
+        ] {
+            let queue = Queue::new("updating");
+            serve(&queue.0, CONFIG_VERSION, move |_| {
+                Act::Answer(waiting_queue(stopping))
+            });
+            if let Some(since) = since {
+                update::record(&queue.0, since).unwrap();
+            }
+            assert_eq!(updating(&queue.0), expected, "{stopping:?} {since:?}");
+        }
+    }
+
+    #[test]
+    fn a_task_is_sent_again_only_when_it_was_not_taken() {
+        // What the first answer is, whether an update is recorded, and whether
+        // the task is then sent a second time.
+        for (answer, recorded, again) in [
+            (ipc::ENDING, false, true),
+            (ipc::ENDING, true, true),
+            ("there is no task 7", false, false),
+            ("there is no task 7", true, false),
+        ] {
+            let queue = Queue::new("send-again");
+            let store = &queue.0;
+            let mut first = true;
+            serve(store, CONFIG_VERSION, move |_| {
+                let response = match std::mem::take(&mut first) {
+                    true => Response::Error(answer.into()),
+                    false => Response::Submitted(5),
+                };
+                Act::Answer(response)
+            });
+            let _running = locked(store);
+            if recorded {
+                begin_update(store).unwrap();
+            }
+            let added = add(store, Spec::default());
+            match again {
+                true => assert_eq!(added.unwrap(), 5),
+                false => assert_eq!(added.unwrap_err().to_string(), answer),
+            }
+        }
+    }
+
     fn echo() -> SubmitOptions {
         SubmitOptions {
             shell: Some("echo forbidden".into()),
@@ -1417,7 +1676,7 @@ mod tests {
                 seen.push(event.to_string());
                 event != "last"
             });
-            let _ = done.send(listened.map(|()| seen));
+            let _ = done.send(listened.map(|_| seen));
         });
         ended
             .recv_timeout(Duration::from_secs(20))
@@ -1796,6 +2055,65 @@ mod tests {
         }
         assert_eq!(snapshot.waiting.len(), 3);
         assert_eq!(position(&snapshot, 4), None);
+    }
+}
+
+#[cfg(test)]
+mod updates {
+    use super::*;
+    use crate::testing::Folder;
+
+    fn store(folder: &Folder) -> Store {
+        Store {
+            home: folder.path().to_path_buf(),
+        }
+    }
+
+    fn task(folder: &Folder, after: Option<u64>) -> Spec {
+        Spec {
+            command: vec!["echo".into()],
+            shell: true,
+            cwd: folder.path().display().to_string(),
+            after,
+            ..Spec::default()
+        }
+    }
+
+    #[test]
+    fn during_an_update_the_files_take_the_tasks() {
+        let folder = Folder::new();
+        let store = store(&folder);
+        begin_update(&store).unwrap();
+        assert!(updating(&store));
+        // Nothing here may start a process: it would be the test program.
+        let error = ensure_daemon(&store).unwrap_err().to_string();
+        assert_eq!(error, update::NOT_STARTED);
+
+        assert_eq!(add(&store, task(&folder, None)).unwrap(), 1);
+        assert_eq!(add(&store, task(&folder, Some(1))).unwrap(), 2);
+        assert!(add(&store, task(&folder, Some(7))).is_err());
+        let state = |id| store.load_task(id).unwrap().state;
+        assert_eq!([state(1), state(2)], [State::Queued; 2]);
+        cancel(&store, 1).unwrap();
+        assert_eq!([state(1), state(2)], [State::Cancelled; 2]);
+        // Added after what it waits for had ended.
+        assert_eq!(add(&store, task(&folder, Some(1))).unwrap(), 3);
+        assert_eq!(state(3), State::Cancelled);
+        let log: String = std::fs::read_dir(store.log_dir())
+            .unwrap()
+            .filter_map(|file| std::fs::read_to_string(file.unwrap().path()).ok())
+            .collect();
+        assert!(log.contains("task 1 added during an update"), "{log}");
+
+        let listened = events(&store, |_| true).unwrap();
+        assert_eq!(listened, Listened::Updating);
+        assert_eq!(
+            stop(&store, false, false, |_| {}).unwrap(),
+            Stopped::NotRunning
+        );
+        assert!(updating(&store));
+        end_update(&store).unwrap();
+        assert!(!updating(&store));
     }
 }
 

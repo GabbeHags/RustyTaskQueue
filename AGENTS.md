@@ -56,6 +56,7 @@ run the real program are in `tests/cli.rs`.
 | `daemon.rs` | The background process and the scheduler |
 | `events.rs` | What happens to the queue, sent to whoever listens |
 | `journal.rs` | rtq's own log: writing, rotating and reading it |
+| `update.rs` | The record that rtq is being updated, and who still runs its program |
 | `sched.rs` | Which task goes next, and the queue as shown. No side effects |
 | `store.rs` | Files under `~/.rtq`, settings and run time history |
 | `config_version.rs` | The version of the config file's format, migration and backup |
@@ -91,6 +92,9 @@ run the real program are in `tests/cli.rs`.
 - `rtq stop` loses no task: it waits for the running one. Removing waiting tasks
   with `--clear` needs a yes, or `--yes`, unless `--force` is given too. A command
   never waits for an answer when there is no terminal.
+- While rtq is being updated nothing starts it, tasks are still taken, and no
+  command goes on running, as that would keep the program file in use. A
+  forgotten update runs out.
 - The web page shows tasks, changes settings and stops or restarts rtq. It cannot
   add, cancel or reorder tasks. Every setting has a description, listed in `Config::settings`.
 - The web server answers local host names only, and takes changes only from its

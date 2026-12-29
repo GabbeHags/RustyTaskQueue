@@ -6,7 +6,7 @@ use std::io::{IsTerminal, Read, Seek, SeekFrom};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use rtq_core::client::{position, snapshot};
+use rtq_core::client::{position, snapshot, updating};
 use rtq_core::model::{Priority, State, format_secs};
 use rtq_core::sched::{Source, View};
 use rtq_core::store::Store;
@@ -298,6 +298,15 @@ pub fn wait(store: &Store, ids: &[u64], options: WaitOptions) -> Result<i32> {
         } else {
             unreachable + 1
         };
+        // At once: this process runs the program file that is being replaced.
+        if !snapshot.daemon_running && updating(store) {
+            tell!(
+                "rtq: rtq is being updated, and task {} runs after the update; continue then \
+                 with `{again}`",
+                pending.id
+            );
+            return Ok(exit::WAIT_TIMEOUT);
+        }
         if unreachable >= 5 {
             tell!(
                 "rtq: rtq is not running, so task {} cannot progress; `rtq start` starts it",

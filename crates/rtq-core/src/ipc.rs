@@ -15,6 +15,8 @@ use crate::store::DaemonInfo;
 const MAX_MESSAGE: u64 = 8 * 1024 * 1024;
 /// The error when the other end hung up instead of answering.
 pub const CLOSED: &str = "the connection closed early";
+/// The error of a background process that takes no more tasks, as it is ending.
+pub const ENDING: &str = "rtq is ending";
 
 #[derive(Serialize, Deserialize)]
 pub enum Request {

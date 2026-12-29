@@ -2940,3 +2940,322 @@ fn a_task_keeps_running_when_the_group_of_its_submitter_is_killed() {
     assert_eq!(rtq.state(id), "running");
     rtq.ok(&["cancel", id]);
 }
+
+/// Starts `rtq stop --for-update` and returns once the background process has
+/// taken it.
+fn stopping_for_update(rtq: &Rtq) -> Child {
+    let child = rtq
+        .command(&["stop", "--for-update"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while
+        serde_json::from_str::<serde_json::Value>(&rtq.ok(&["list", "--json"])).unwrap()["stopping"]
+            .is_null()
+    {
+        assert!(started.elapsed() < Duration::from_secs(20), "no stop");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    child
+}
+
+/// Fails the test, instead of hanging it, when the command does not end.
+fn ended(mut child: Child) -> Output {
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        assert!(started.elapsed() < Duration::from_secs(30), "did not end");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// `start` and `web` start nothing while rtq is down for an update.
+fn refuses_to_start(rtq: &Rtq) {
+    for args in [&["start"][..], &["web", "--print"]] {
+        let out = rtq.run(args);
+        assert_eq!(out.status.code(), Some(121), "{args:?}");
+        assert!(
+            said(&out).contains("rtq is being updated"),
+            "{}",
+            said(&out)
+        );
+        assert!(said(&out).contains("--end-update"), "{}", said(&out));
+    }
+    assert!(!rtq.home.join("daemon.json").exists());
+}
+
+#[test]
+fn tasks_added_during_an_update_are_kept_and_run_after_it() {
+    let rtq = Rtq::new("update");
+    let running = rtq.ok(&["submit", "--shell", &until_go()]);
+    rtq.until(&running, "running");
+    let piped = |args: &[&str]| {
+        let mut command = rtq.command(args);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.spawn().unwrap()
+    };
+    let waiter = piped(&["wait", &running]);
+    let listener = piped(&["events"]);
+    let stop = stopping_for_update(&rtq);
+
+    // While the last task still runs.
+    let out = rtq.run(&["submit", "--shell", "echo early"]);
+    assert!(out.status.success());
+    assert!(said(&out).contains("after the update"), "{}", said(&out));
+    let early = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(rtq.ok(&["list"]).contains("rtq is being updated"));
+    let out = rtq.run(&["start"]);
+    assert!(said(&out).contains("being updated"), "{}", said(&out));
+    assert_eq!(rtq.state(&running), "running");
+
+    std::fs::write(rtq.home.join("go"), "").unwrap();
+    let stopped = ended(stop);
+    assert!(stopped.status.success(), "{}", said(&stopped));
+    assert!(
+        said(&stopped).contains("--end-update"),
+        "{}",
+        said(&stopped)
+    );
+    assert_eq!(ended(waiter).status.code(), Some(0));
+    let listened = ended(listener);
+    assert_eq!(listened.status.code(), Some(121), "{}", said(&listened));
+    refuses_to_start(&rtq);
+
+    // After rtq has stopped.
+    let late = rtq.ok(&["submit", "--shell", "echo late"]);
+    let after = rtq.ok(&["submit", "--after", &early, "--shell", "echo after"]);
+    let dropped = rtq.ok(&["submit", "--shell", "echo dropped"]);
+    rtq.ok(&["cancel", &dropped]);
+    let again = rtq.ok(&["resubmit", &late]);
+    let out = rtq.run(&["run", "--shell", "echo run"]);
+    assert_eq!(out.status.code(), Some(124), "{}", said(&out));
+    assert!(said(&out).contains("after the update"), "{}", said(&out));
+    assert_eq!(rtq.run(&["wait", &after]).status.code(), Some(124));
+    assert_eq!(ended(piped(&["events"])).status.code(), Some(121));
+    refuses_to_start(&rtq);
+    assert_eq!([rtq.state(&early), rtq.state(&after)], ["queued"; 2]);
+
+    rtq.ok(&["start", "--end-update"]);
+    rtq.ok(&["wait", &early, &after, &again]);
+    assert_eq!(rtq.state(&late), "cancelled");
+    assert_eq!(rtq.state(&dropped), "cancelled");
+}
+
+#[test]
+fn an_update_can_be_taken_back_while_rtq_still_runs() {
+    let rtq = Rtq::new("update-back");
+    let running = rtq.ok(&["submit", "--shell", &until_go()]);
+    rtq.until(&running, "running");
+    let stop = stopping_for_update(&rtq);
+    assert!(rtq.ok(&["start", "--end-update"]).contains("taken back"));
+    let out = ended(stop);
+    assert_eq!(out.status.code(), Some(121), "{}", said(&out));
+    std::fs::write(rtq.home.join("go"), "").unwrap();
+    rtq.ok(&["run", "--shell", "echo goes on"]);
+}
+
+/// What an update by hand does, with a copy of the program in place of the
+/// installed one. Windows refuses to write a program that runs.
+#[test]
+fn the_program_can_be_replaced_during_an_update() {
+    let rtq = Rtq::new("update-replace");
+    let real = env!("CARGO_BIN_EXE_rtq");
+    let installed = rtq.home.join(Path::new(real).file_name().unwrap());
+    std::fs::copy(real, &installed).unwrap();
+    let copy = |args: &[&str]| {
+        let mut command = Command::new(&installed);
+        command
+            .args(args)
+            .current_dir(&rtq.home)
+            .env("RTQ_HOME", &rtq.home)
+            .env("RTQ_NO_TRAY", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command.spawn().unwrap()
+    };
+    let done = |args: &[&str]| ended(copy(args));
+
+    assert!(done(&["submit", "--shell", &until_go()]).status.success());
+    rtq.until("1", "running");
+    assert!(done(&["submit", "--shell", "echo next"]).status.success());
+    let waiter = copy(&["wait", "2"]);
+    let listener = copy(&["events"]);
+    std::fs::write(rtq.home.join("go"), "").unwrap();
+    // The next task may start before the stop arrives.
+    let stopped = done(&["stop", "--for-update"]);
+    assert!(stopped.status.success(), "{}", said(&stopped));
+
+    done(&["submit", "--shell", "echo during"]);
+    done(&["start"]);
+    done(&["web", "--print"]);
+    done(&["run", "--shell", "echo also"]);
+    ended(waiter);
+    ended(listener);
+    // The system may hold on to a program for a moment after it has ended.
+    let started = Instant::now();
+    while let Err(e) = std::fs::copy(real, &installed) {
+        assert!(started.elapsed() < Duration::from_secs(5), "locked: {e}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!rtq.home.join("daemon.json").exists());
+    assert!(done(&["start", "--end-update"]).status.success());
+    rtq.ok(&["wait", "3", "4"]);
+    // It runs the copy, which the folder is removed with.
+    rtq.ok(&["stop", "--force", "--clear"]);
+}
+
+#[test]
+fn a_forgotten_update_does_not_block_the_queue() {
+    let rtq = Rtq::new("update-forgotten");
+    rtq.ok(&["stop", "--for-update"]);
+    refuses_to_start(&rtq);
+    // As it is after enough time.
+    std::fs::write(rtq.home.join("update.json"), "{\"since_ms\":0}").unwrap();
+    let out = rtq.run(&["run", "--shell", "echo again"]);
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(!said(&out).contains("being updated"), "{}", said(&out));
+    assert!(!rtq.home.join("update.json").exists());
+}
+
+#[derive(Debug, Clone)]
+enum DuringUpdate {
+    Submit,
+    After(usize),
+    Run,
+    Cancel(usize),
+    Resubmit(usize),
+    Start,
+    Web,
+    Wait(usize),
+    StopAgain,
+}
+
+#[test]
+fn whatever_is_done_during_an_update_starts_nothing_and_loses_no_task() {
+    use DuringUpdate as Do;
+
+    let step = prop_oneof![
+        3 => Just(Do::Submit),
+        1 => any::<usize>().prop_map(Do::After),
+        1 => Just(Do::Run),
+        2 => any::<usize>().prop_map(Do::Cancel),
+        1 => any::<usize>().prop_map(Do::Resubmit),
+        1 => Just(Do::Start),
+        1 => Just(Do::Web),
+        1 => any::<usize>().prop_map(Do::Wait),
+        1 => Just(Do::StopAgain),
+    ];
+    // Each case starts programs, so fewer are tried than usual.
+    let config = ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(8)
+    };
+    let steps = proptest::collection::vec(step, 1..12);
+    TestRunner::new(config)
+        .run(&steps, |steps| {
+            let rtq = Rtq::new("update-any");
+            rtq.ok(&["submit", "--shell", "echo first"]);
+            rtq.ok(&["wait", "1"]);
+            rtq.ok(&["stop", "--for-update"]);
+            // The tasks that are to run afterwards, and those that are not.
+            // One that waits for a cancelled task is cancelled with it.
+            let mut waiting: Vec<(String, Option<String>)> = Vec::new();
+            let mut cancelled: Vec<String> = Vec::new();
+            let mut next = 2;
+            let line = "echo ran";
+            for step in steps {
+                let pick = |i: usize, of: &[(String, Option<String>)]| {
+                    of.get(i % of.len().max(1)).map(|(id, _)| id.clone())
+                };
+                let cancel = |id: &str,
+                              waiting: &mut Vec<(String, Option<String>)>,
+                              cancelled: &mut Vec<String>| {
+                    let mut gone = vec![id.to_string()];
+                    while let Some(id) = gone.pop() {
+                        waiting.retain(|(other, _)| *other != id);
+                        for (other, after) in waiting.iter() {
+                            if after.as_ref() == Some(&id) {
+                                gone.push(other.clone());
+                            }
+                        }
+                        cancelled.push(id);
+                    }
+                };
+                match step {
+                    Do::Submit => {
+                        let id = rtq.ok(&["submit", "--shell", line]);
+                        prop_assert_eq!(&id, &next.to_string());
+                        waiting.push((id, None));
+                        next += 1;
+                    }
+                    Do::After(i) => {
+                        let Some(first) = pick(i, &waiting) else {
+                            continue;
+                        };
+                        let id = rtq.ok(&["submit", "--after", &first, "--shell", line]);
+                        waiting.push((id, Some(first)));
+                        next += 1;
+                    }
+                    Do::Run => {
+                        let out = rtq.run(&["run", "--shell", line]);
+                        prop_assert_eq!(out.status.code(), Some(124), "{}", said(&out));
+                        waiting.push((next.to_string(), None));
+                        next += 1;
+                    }
+                    Do::Cancel(i) => {
+                        let Some(id) = pick(i, &waiting) else {
+                            continue;
+                        };
+                        rtq.ok(&["cancel", &id]);
+                        cancel(&id, &mut waiting, &mut cancelled);
+                    }
+                    Do::Resubmit(i) => {
+                        // One that is part of a chain brings the rest with it.
+                        let chained = |id: &str| {
+                            waiting.iter().any(|(other, after)| {
+                                after.as_deref() == Some(id) || (other == id && after.is_some())
+                            })
+                        };
+                        let alone: Vec<(String, Option<String>)> = waiting
+                            .iter()
+                            .filter(|(id, _)| !chained(id))
+                            .cloned()
+                            .collect();
+                        let Some(id) = pick(i, &alone) else {
+                            continue;
+                        };
+                        let new = rtq.ok(&["resubmit", &id]);
+                        cancel(&id, &mut waiting, &mut cancelled);
+                        waiting.push((new, None));
+                        next += 1;
+                    }
+                    Do::Start => prop_assert_eq!(rtq.run(&["start"]).status.code(), Some(121)),
+                    Do::Web => prop_assert_eq!(rtq.run(&["web"]).status.code(), Some(121)),
+                    Do::Wait(i) => {
+                        let Some(id) = pick(i, &waiting) else {
+                            continue;
+                        };
+                        prop_assert_eq!(rtq.run(&["wait", &id]).status.code(), Some(124));
+                    }
+                    Do::StopAgain => {
+                        rtq.ok(&["stop"]);
+                    }
+                }
+                prop_assert!(!rtq.home.join("daemon.json").exists());
+                for (id, _) in &waiting {
+                    prop_assert_eq!(rtq.state(id), "queued");
+                }
+            }
+            rtq.ok(&["start", "--end-update"]);
+            for (id, _) in &waiting {
+                rtq.until(id, "succeeded");
+            }
+            for id in &cancelled {
+                prop_assert_eq!(rtq.state(id), "cancelled");
+            }
+            Ok(())
+        })
+        .unwrap();
+}

@@ -33,6 +33,7 @@ pub mod script;
 pub mod store;
 #[cfg(test)]
 mod testing;
+mod update;
 pub mod usage;
 pub mod variables;
 mod wrappers;

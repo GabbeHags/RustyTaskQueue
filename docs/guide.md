@@ -16,6 +16,7 @@ update it, see the [README](../README.md#install).
 - [The web page](#the-web-page)
 - [The tray icon](#the-tray-icon)
 - [Stopping, restarting and crashes](#stopping-restarting-and-crashes)
+- [Updating rtq](#updating-rtq)
 - [Logs, history and files](#logs-history-and-files)
 - [Windows and Linux](#windows-and-linux)
 - [Tell your agents](#tell-your-agents)
@@ -485,8 +486,8 @@ which has all the numbers.
 | `rtq cancel <number>...` | Remove waiting tasks, or stop the running one |
 | `rtq events` | [Print what happens to the queue](#events), as it happens |
 | `rtq web [--print]` | Open the queue page, or only print its address |
-| `rtq start` | Start the background process |
-| `rtq stop [--force] [--clear] [--yes]` | [Stop the background process](#stopping-restarting-and-crashes) once the running task has ended |
+| `rtq start [--end-update]` | Start the background process |
+| `rtq stop [--force] [--clear] [--yes] [--for-update]` | [Stop the background process](#stopping-restarting-and-crashes) once the running task has ended |
 | `rtq config` | Show the settings, each with a description |
 | `rtq config set <key> <value> [--yes]` | Change a setting |
 | `rtq --version` | The version |
@@ -495,7 +496,8 @@ which has all the numbers.
 
 `list`, `status`, `logs`, `wait` and `config` do not start `rtq`. When it is not
 running they read what is on disk. `events` does not start it either, and waits
-for it. `submit`, `run`, `resubmit`, `web` and `start` start it.
+for it. `submit`, `run`, `resubmit`, `web` and `start` start it, except
+[during an update](#updating-rtq).
 
 `--json` gives the same information for programs to read. There, `command` is
 what ran and `rtq_command` is the `rtq` command that added the task.
@@ -691,7 +693,8 @@ when the event is about one task. An event holds nothing else, so ask
 seconds; the rest are sent at once.
 
 Listening does not start `rtq`. While it is not running, `rtq events` waits for
-it, and it goes on listening after a stop or a restart. When it was waiting, it
+it, and it goes on listening after a stop or a restart, though not
+[during an update](#updating-rtq). When it was waiting, it
 also prints what happened between the start of `rtq` and the moment it connected.
 Otherwise nothing from before it started listening is sent. Cancelling a task
 while `rtq` is stopped sends no event. A reader that falls behind never slows the queue: it gets `missed`,
@@ -1038,6 +1041,31 @@ If `rtq` ends unexpectedly, the task that was running is marked `interrupted` th
 next time. On Windows its programs end with `rtq`. On Linux they may keep
 running, so look for them before you add the task again.
 
+## Updating rtq
+
+To replace the program, `rtq` has to be stopped, and it must stay stopped:
+others may add a task at any time, which would start it again.
+`rtq stop --for-update` stops it like `rtq stop` does, and records that it is
+being updated until `rtq start --end-update` starts it again.
+
+While the record stands, from the moment `rtq` is asked to stop:
+
+| Command | What it does |
+| --- | --- |
+| `submit`, `resubmit` | Add the task, say that it runs after the update, and do not start `rtq` |
+| `run` | Adds the task in the same way. Once `rtq` has stopped it ends with exit code 124 |
+| `wait` | Waits while `rtq` still runs, then ends with exit code 124 |
+| `events` | Listens while `rtq` still runs, then ends with exit code 121 |
+| `start`, `web` | Start nothing and say why |
+| `list`, `status`, `logs`, `cancel`, `config` | Work as they do when `rtq` is not running |
+
+`wait`, `run` and `events` end so that no command keeps the program file in use.
+`rtq stop --for-update` returns once those that were running have ended.
+
+If the update fails or you give it up, run `rtq start --end-update` too. A
+forgotten one runs out an hour after `rtq` stopped, and the next command that
+starts `rtq` then does.
+
 ## Logs, history and files
 
 Everything is in the folder `.rtq` in your home folder:
@@ -1128,6 +1156,10 @@ that added the task. Commands built into a shell, such as `echo` or `dir`, need
 
 **`rtq is not running, so task <number> cannot progress`.** It was stopped while
 you waited. `rtq start` starts it again.
+
+**`rtq is being updated, so it is not started`.** Someone is
+[updating it](#updating-rtq). The tasks you add are kept. If the update was given
+up, run `rtq start --end-update`.
 
 **`rtq stop` does not return.** It waits for the running task. `rtq stop --force`
 stops at once, and `rtq start` takes the stop back.

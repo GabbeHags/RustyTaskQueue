@@ -39,19 +39,21 @@ rtq --version
 ## Update from source
 
 A running `rtq` keeps its program file locked, so it has to be stopped first.
-`rtq stop` waits for the running task to finish, and no other task starts
-meanwhile.
+`rtq stop --for-update` waits for the running task to finish, and no other task
+starts meanwhile. Tasks that are added during the update are kept, and do not
+start `rtq` again; see [Updating rtq](guide.md#updating-rtq).
 
-An `rtq` from before this still kills the running task when it stops. For that
-one update, wait until `rtq list` shows none.
+An `rtq` from before this does not know `--for-update`. For that one update, wait
+until `rtq list` shows no running task, stop it with `rtq stop`, and finish with
+`rtq start`.
 
 In your copy of the repository:
 
 ```powershell
-rtq stop
+rtq stop --for-update
 git pull
 cargo install --path .
-rtq start
+rtq start --end-update
 ```
 
 Your settings, history and logs are kept. Waiting tasks stay in the queue.
