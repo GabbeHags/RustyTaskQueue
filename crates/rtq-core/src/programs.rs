@@ -985,6 +985,7 @@ mod tests {
             ("a; [[ x ]] b", "a;  b"),
             ("x=(a b) c", "x= c"),
             ("a (b)", "a (b)"),
+            ("a [[x]]", "a [[x]]"),
             ("x=$((1+2)) c", "x=$_ c"),
             ("a $(b)", "a $(b)"),
             ("a 2>x", "a >x"),
@@ -1013,6 +1014,10 @@ mod tests {
             ("tool in (x)", "tool in (x)"),
             ("a; (b)", "a; (b)"),
             (r#"a "x"#, r#"a "x"#),
+            (r#"echo "(a)""#, r#"echo "(a)""#),
+            ("echo '(b)'", "echo ' b '"),
+            ("echo a; (b)", "echo a;  b "),
+            ("echo a { (b)", "echo a {  b "),
         ] {
             assert_eq!(cleaned(Dialect::Cmd, &[line]), [left], "{line}");
         }
