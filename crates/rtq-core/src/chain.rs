@@ -1,15 +1,16 @@
 //! The commands of a line such as `cargo clippy && cargo test`, for the graph.
-//! Only `&&` is drawn: it is what says that a command ran because the one before
-//! it succeeded. A line joined in another way is named, so that the page can say
-//! why it has no graph.
+//! Only `&&` joins boxes: it is what says that a command ran because the one
+//! before it succeeded. A pipeline is one command. A line joined in another way
+//! is named, so that the page can say why it has no graph.
 
 use std::collections::HashSet;
 use std::path::Path;
 
 use crate::calls;
-use crate::graph::{self, Node, Progress, Span};
-use crate::model::Spec;
+use crate::graph::{self, Graph, Node, Progress, Span};
+use crate::model::{Spec, State, Task};
 use crate::platform::SHELL_DIALECT;
+use crate::processes::Tree;
 use crate::programs::{self, Line, Program, Progressed, Ran, Source, Word};
 use crate::script::{self, Ctx, Dialect, Script};
 
@@ -59,18 +60,33 @@ fn line(spec: &Spec) -> Option<(String, Dialect)> {
     }
 }
 
-/// Splits a line at each `&&` that is not inside quotes or parentheses. `None`
-/// for a line with one command only.
-pub(crate) fn parse(line: &str, dialect: Dialect) -> Option<Parsed> {
+/// What a shell makes of a line, as far as the graph needs it.
+struct Scanned {
+    /// The text between each `&&`.
+    steps: Vec<String>,
+    /// What else joins commands in the line, if anything does.
+    other: Option<&'static str>,
+    /// Whether some command is a pipeline.
+    piped: bool,
+    /// A `cmd` line has a pipe between single quotes, which quote nothing there.
+    pipe_in_quotes: bool,
+}
+
+/// Reads a line up to each `&&` that is not inside quotes or parentheses.
+fn scan(line: &str, dialect: Dialect) -> Scanned {
     let cmd = dialect == Dialect::Cmd;
     let mut chars = line.chars().peekable();
     let mut steps = vec![String::new()];
     let mut other = None;
+    let mut piped = false;
+    // What looks like a text in single quotes to whoever writes a `cmd` line:
+    // whether one is open, and has had a pipe.
+    let mut single: Option<bool> = None;
+    let mut pipe_in_quotes = false;
     let mut quote = None;
     let mut depth = 0usize;
-    while let Some(c) = chars.next() {
+    while let (Some(c), Some(step)) = (chars.next(), steps.last_mut()) {
         let next = chars.peek().copied();
-        let step = steps.last_mut()?;
         let escape = if cmd {
             c == '^' && quote.is_none()
         } else {
@@ -91,6 +107,19 @@ pub(crate) fn parse(line: &str, dialect: Dialect) -> Option<Parsed> {
         match c {
             '"' => quote = Some(c),
             '\'' | '`' if !cmd => quote = Some(c),
+            // An apostrophe inside a word opens and closes nothing.
+            '\'' => {
+                let starts = step.chars().last().is_none_or(char::is_whitespace);
+                let ends = next.is_none_or(|n| n.is_whitespace() || "&|)".contains(n));
+                match single {
+                    None if starts => single = Some(false),
+                    Some(pipe) if ends => {
+                        pipe_in_quotes |= pipe;
+                        single = None;
+                    }
+                    _ => {}
+                }
+            }
             '#' if !cmd && step.chars().last().is_none_or(char::is_whitespace) => break,
             '(' => depth += 1,
             ')' => depth = depth.saturating_sub(1),
@@ -102,13 +131,20 @@ pub(crate) fn parse(line: &str, dialect: Dialect) -> Option<Parsed> {
                 continue;
             }
             '|' if step.ends_with('>') => {}
+            '|' if depth == 0 && next == Some('|') => {
+                other.get_or_insert(why!("has ||"));
+                chars.next();
+                step.push(c);
+            }
             '|' if depth == 0 => {
-                other.get_or_insert(if next == Some('|') {
-                    why!("has ||")
-                } else {
-                    why!("has a pipe")
-                });
-                chars.next_if_eq(&'|');
+                piped = true;
+                single = single.map(|_| true);
+                // `|&` of `sh` pipes the errors too.
+                if !cmd && next == Some('&') {
+                    step.push(c);
+                    step.extend(chars.next());
+                    continue;
+                }
             }
             '&' if depth == 0 => {
                 other.get_or_insert(why!("has a single &"));
@@ -123,7 +159,18 @@ pub(crate) fn parse(line: &str, dialect: Dialect) -> Option<Parsed> {
         }
         step.push(c);
     }
-    let steps: Vec<String> = steps.iter().map(|s| s.trim().to_string()).collect();
+    Scanned {
+        steps: steps.iter().map(|s| s.trim().to_string()).collect(),
+        other,
+        piped,
+        pipe_in_quotes,
+    }
+}
+
+/// Splits a line into the commands that `&&` joins. `None` for a line with one
+/// command only.
+pub(crate) fn parse(line: &str, dialect: Dialect) -> Option<Parsed> {
+    let Scanned { steps, other, .. } = scan(line, dialect);
     if let Some(why) = other {
         return Some(Parsed::Unsupported(why));
     }
@@ -142,11 +189,90 @@ pub(crate) fn parse(line: &str, dialect: Dialect) -> Option<Parsed> {
     })
 }
 
+/// What to tell whoever wrote a command that does not do what it looks to do.
+pub(crate) fn warning(spec: &Spec) -> Option<&'static str> {
+    let (line, dialect) = line(spec)?;
+    (dialect == Dialect::Cmd && scan(&line, dialect).pipe_in_quotes).then_some(
+        "cmd does not quote with ', so a | between single quotes is a pipe. Use double quotes.",
+    )
+}
+
+/// The one command of a task that is neither a chain nor runs a script, as the
+/// script that the page shows for it.
+pub(crate) fn one(spec: &Spec) -> Script {
+    let (line, dialect) = line(spec).unwrap_or_else(|| (spec.command_line(), SHELL_DIALECT));
+    Script {
+        path: path(spec, dialect),
+        text: Some(line.trim().to_string()),
+        note: None,
+        as_now: false,
+        calls: Vec::new(),
+        line: None,
+        again: Vec::new(),
+        own_process: false,
+    }
+}
+
+/// The graph of such a task. The command is the task, so nothing about it has to
+/// be told from the processes.
+pub(crate) fn one_box(task: &Task, tree: Option<&Tree>, now: u64) -> Graph {
+    let script = one(&task.spec);
+    let state = match task.state {
+        State::Queued => Progress::NotStarted,
+        State::Running => Progress::Running,
+        _ if task.started_ms.is_some() => Progress::Done,
+        _ => Progress::Skipped,
+    };
+    let ran_ms = task
+        .started_ms
+        .map(|start| task.finished_ms.unwrap_or(now).saturating_sub(start));
+    let runs = u32::from(task.started_ms.is_some());
+    let node = Node {
+        state,
+        runs,
+        ran_ms,
+        ..graph::node(&script.path)
+    };
+    let command = Program {
+        script: 0,
+        line: 1,
+        written: script.text.unwrap_or_default(),
+        seen: tree
+            .and_then(|t| t.processes.first())
+            .map(|p| p.command.clone()),
+        state,
+        runs,
+        ran_ms,
+        guessed: false,
+        more: 0,
+        calls: None,
+        seen_only: false,
+        found: false,
+    };
+    Graph {
+        nodes: vec![node],
+        edges: Vec::new(),
+        programs: vec![command],
+        chain: true,
+        note: None,
+    }
+}
+
+/// Where the script that stands for a command line is said to be.
+fn path(spec: &Spec, dialect: Dialect) -> String {
+    let name = match dialect {
+        Dialect::Cmd => "chain.cmd",
+        _ => "chain.sh",
+    };
+    Path::new(&spec.cwd).join(name).display().to_string()
+}
+
 /// One command of a chain.
 pub(crate) struct Step {
     written: String,
-    /// The program it runs; `None` for one that the shell carries out itself.
-    line: Option<Line>,
+    /// The programs it runs, several for a pipeline; none for one that the
+    /// shell carries out itself.
+    lines: Vec<Line>,
     /// The script it calls, by the name that the graph knows it by.
     script: Option<String>,
     /// It may end the shell, after which nothing is run.
@@ -164,11 +290,7 @@ pub(crate) fn read(
     kept: Option<Script>,
     live: bool,
 ) -> (Script, Vec<Step>) {
-    let name = match dialect {
-        Dialect::Cmd => "chain.cmd",
-        _ => "chain.sh",
-    };
-    let path = Path::new(&spec.cwd).join(name).display().to_string();
+    let path = path(spec, dialect);
     let mut ctx = script::context(spec);
     let mut calls = Vec::new();
     let mut steps = Vec::new();
@@ -213,15 +335,19 @@ pub(crate) fn read(
             text: Some(written),
             state: Progress::Unknown,
         };
-        let line = match script {
-            Some(_) => None,
-            None => programs::read(&source, &ctx, &HashSet::new(), &mut HashSet::new())
-                .into_iter()
-                .next(),
+        let lines = match script {
+            Some(_) => Vec::new(),
+            None => {
+                let mut lines = programs::read(&source, &ctx, &HashSet::new(), &mut HashSet::new());
+                if !scan(written, dialect).piped {
+                    lines.truncate(1);
+                }
+                lines
+            }
         };
         steps.push(Step {
             written: written.clone(),
-            line,
+            lines,
             script,
             exits: first.eq_ignore_ascii_case("exit"),
         });
@@ -274,6 +400,8 @@ fn assign(steps: &[Step], sources: &[Source], ctx: &Ctx, ran: &mut Vec<Ran>) -> 
             inside.extend(lines.into_iter().map(|line| (i, line, false)));
         }
     }
+    // The programs of each command that a process has been given to.
+    let mut taken: Vec<Vec<bool>> = steps.iter().map(|s| vec![false; s.lines.len()]).collect();
     let mut last = 0;
     ran.retain(|process| {
         if process.under.is_some() {
@@ -284,17 +412,13 @@ fn assign(steps: &[Step], sources: &[Source], ctx: &Ctx, ran: &mut Vec<Ran>) -> 
             .first()
             .cloned()
             .unwrap_or_else(|| graph::program(process.name));
-        let is = |i: &usize| {
-            steps[*i]
-                .line
-                .as_ref()
-                .is_some_and(|l| fits(l, &words, &name))
-        };
-        let free: Vec<usize> = (last..steps.len())
-            .filter(is)
-            .filter(|&i| found[i].spans.is_empty())
-            .collect();
-        let Some(&at) = free.first() else {
+        let is = |i: &usize| steps[*i].lines.iter().any(|l| fits(l, &words, &name));
+        let free = (last..steps.len()).find_map(|i| {
+            let mut lines = steps[i].lines.iter().zip(&taken[i]);
+            let line = lines.position(|(l, taken)| !taken && fits(l, &words, &name))?;
+            Some((i, line))
+        });
+        let Some((at, line)) = free else {
             return true;
         };
         // What a script before it runs is that script's first.
@@ -306,14 +430,12 @@ fn assign(steps: &[Step], sources: &[Source], ctx: &Ctx, ran: &mut Vec<Ran>) -> 
             return true;
         }
         let alike = (0..steps.len()).filter(is).count();
-        let open = steps[at].line.as_ref().is_some_and(|l| {
-            l.args.iter().all(|w| !matches!(w, Word::Is(_))) && !l.args.is_empty()
-        });
-        found[at] = Found {
-            spans: vec![process.span],
-            seen: Some(process.command.to_string()),
-            guessed: alike > 1 || open,
-        };
+        let args = &steps[at].lines[line].args;
+        let open = args.iter().all(|w| !matches!(w, Word::Is(_))) && !args.is_empty();
+        taken[at][line] = true;
+        found[at].spans.push(process.span);
+        found[at].seen = Some(process.command.to_string());
+        found[at].guessed |= alike > 1 || open;
         last = at;
         false
     });
@@ -359,9 +481,9 @@ pub(crate) fn boxes(
                 .is_some_and(|n| calls[i].1 && nodes[n].state == Progress::Running)
     };
     // Whether it would be noticed if it ran.
-    let observable = |i: usize| match (&steps[i].line, calls[i].0) {
-        (Some(line), _) => line.name.is_some() && !line.elsewhere,
-        (None, Some(n)) => nodes[n].state != Progress::Unknown,
+    let observable = |i: usize| match (steps[i].lines.as_slice(), calls[i].0) {
+        (lines @ [_, ..], _) => lines.iter().any(|l| l.name.is_some() && !l.elsewhere),
+        ([], Some(n)) => nodes[n].state != Progress::Unknown,
         _ => false,
     };
     let reached = (0..steps.len()).rev().find(|&i| seen[i]);
@@ -415,7 +537,8 @@ pub(crate) fn boxes(
             written: step.written.clone(),
             seen: here.seen,
             state: states[i],
-            runs: here.spans.len() as u32,
+            // The programs of a pipeline are one run of it.
+            runs: u32::from(!here.spans.is_empty()),
             ran_ms: (!here.spans.is_empty()).then(|| graph::covered(here.spans, task.now)),
             guessed: here.guessed,
             more: 0,
@@ -467,7 +590,7 @@ mod tests {
     fn says_why_a_line_has_no_boxes() {
         for (line, dialect) in [
             ("a || b", Dialect::Cmd),
-            ("a && b | c", Dialect::Cmd),
+            ("a && b || c", Dialect::Cmd),
             ("a & b", Dialect::Cmd),
             ("a; b", Dialect::Sh),
             ("(a) && b", Dialect::Cmd),
@@ -528,8 +651,95 @@ mod tests {
             other => panic!("{line}: {other:?}"),
         };
         assert!(why("a || b").ends_with("has ||."));
-        assert!(why("a | b").ends_with("has a pipe."));
         assert!(why("a\nb").ends_with("has several lines."));
+    }
+
+    #[test]
+    fn a_pipeline_is_one_command() {
+        assert_eq!(steps("a && b | c", Dialect::Cmd), ["a", "b | c"]);
+        assert_eq!(steps("a |& b && c", Dialect::Sh), ["a |& b", "c"]);
+        for dialect in [Dialect::Cmd, Dialect::Sh] {
+            assert_eq!(parse("a | b", dialect), None);
+        }
+    }
+
+    #[test]
+    fn each_program_of_a_pipeline_is_taken_to_be_it() {
+        let ran = [
+            (0, "make a", 1, Some(5)),
+            (0, "tee log", 2, Some(9)),
+            (0, "ninja", 9, None),
+        ];
+        let shown = graph("make a | tee log && ninja", &ran, State::Running);
+        assert_eq!(states(&shown), [Done, Running]);
+        let first = &shown.programs[0];
+        assert_eq!((first.runs, first.ran_ms), (1, Some(8)));
+        // Seen by its second program alone.
+        let ran = [(0, "tee log", 2, Some(9))];
+        let shown = graph("make a | tee log && ninja", &ran, State::Failed);
+        assert_eq!(states(&shown), [Done, Skipped]);
+    }
+
+    #[test]
+    fn warns_of_a_pipe_that_only_looks_quoted() {
+        let warned = |line: &str| {
+            let spec = Spec {
+                command: vec!["cmd".into(), "/c".into(), line.into()],
+                ..Spec::default()
+            };
+            warning(&spec).is_some()
+        };
+        for line in [
+            "a -E 'test(x) | test(y)'",
+            "a && b 'x|y' && c",
+            "a '|'",
+            "a 'it's | b'",
+        ] {
+            assert!(warned(line), "{line}");
+        }
+        for line in [
+            "a 'x' | b",
+            "a \"'x | y'\"",
+            "echo it's | findstr 'x'",
+            "echo it's | b",
+            "a 'x || y'",
+            "a 'x ^| y'",
+        ] {
+            assert!(!warned(line), "{line}");
+        }
+        let sh = Spec {
+            command: vec!["sh".into(), "-c".into(), "a 'x | y'".into()],
+            ..Spec::default()
+        };
+        assert_eq!(warning(&sh), None);
+    }
+
+    #[test]
+    fn one_command_is_one_box_that_is_the_task() {
+        let mut task = Task::new(
+            1,
+            Spec {
+                command: vec!["cargo".into(), "clippy".into()],
+                cwd: "w".into(),
+                ..Spec::default()
+            },
+        );
+        for (state, started, expected, ran_ms) in [
+            (State::Queued, None, NotStarted, None),
+            (State::Running, Some(2), Running, Some(8)),
+            (State::Failed, Some(2), Done, Some(3)),
+            (State::Cancelled, None, Skipped, None),
+        ] {
+            task.state = state;
+            task.started_ms = started;
+            task.finished_ms = state.is_finished().then_some(5);
+            let graph = one_box(&task, None, 10);
+            let command = &graph.programs[0];
+            assert_eq!(command.written, "cargo clippy");
+            assert_eq!((command.state, command.ran_ms), (expected, ran_ms));
+            assert_eq!((graph.nodes.len(), graph.programs.len()), (1, 1));
+            assert_eq!((graph.nodes[0].state, graph.chain), (expected, true));
+        }
     }
 
     #[test]
@@ -606,7 +816,7 @@ mod tests {
     fn a_process_fits_a_line_by_its_name_and_arguments() {
         let commands = ["make x".to_string(), "make".to_string()];
         let (_, steps) = read(&Spec::default(), &commands, Dialect::Sh, None, false);
-        let line = steps[0].line.as_ref().unwrap();
+        let line = &steps[0].lines[0];
         let fits = |words: &[&str]| {
             let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
             let name = words.first().map_or("make", String::as_str);
@@ -822,7 +1032,7 @@ mod properties {
     use proptest::prelude::*;
 
     use super::tests::graph;
-    use super::{Parsed, Progress, parse, read};
+    use super::{Parsed, Progress, parse, read, warning};
     use crate::model::{Spec, State, Task};
     use crate::script::Dialect;
     use crate::testing::Folder;
@@ -945,6 +1155,54 @@ mod properties {
                     }
                 }
             }
+        }
+
+        /// Whatever pipelines a chain holds, it has a box for each command,
+        /// and each program that ran is taken to be its own.
+        #[test]
+        fn a_chain_with_pipelines_has_a_box_for_each_command(
+            sizes in proptest::collection::vec(1..4usize, 2..6),
+        ) {
+            let commands: Vec<Vec<String>> = sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &n)| (0..n).map(|k| format!("p{i}x{k} go")).collect())
+                .collect();
+            let processes: Vec<(usize, &str, u64, Option<u64>)> = commands
+                .iter()
+                .enumerate()
+                .flat_map(|(i, parts)| {
+                    let start = 10 * i as u64 + 1;
+                    parts.iter().map(move |p| (0, p.as_str(), start, Some(start + 5)))
+                })
+                .collect();
+            let written: Vec<String> = commands.iter().map(|c| c.join(" | ")).collect();
+            let graph = graph(&written.join(" && "), &processes, State::Succeeded);
+            prop_assert_eq!(graph.programs.len(), commands.len());
+            for (shown, written) in graph.programs.iter().zip(&written) {
+                prop_assert_eq!(&shown.written, written);
+                prop_assert_eq!(shown.state, Progress::Done);
+                prop_assert_eq!((shown.runs, shown.ran_ms, shown.guessed), (1, Some(5), false));
+            }
+        }
+
+        /// A pipe between single quotes is warned of in a `cmd` line, and one
+        /// outside them is not.
+        #[test]
+        fn a_pipe_is_warned_of_only_between_single_quotes(
+            before in "[a-z ]{0,6}",
+            inside in "[a-z() ]{0,6}",
+        ) {
+            let spec = |line: String| Spec {
+                command: vec!["cmd".into(), "/c".into(), line],
+                ..Spec::default()
+            };
+            let depth = inside.matches('(').count() == 0 && inside.matches(')').count() == 0;
+            prop_assume!(depth);
+            let quoted = spec(format!("x {before} '{inside}|{inside}'"));
+            prop_assert!(warning(&quoted).is_some());
+            let beside = spec(format!("x {before} '{inside}' | y"));
+            prop_assert!(warning(&beside).is_none());
         }
 
         #[test]

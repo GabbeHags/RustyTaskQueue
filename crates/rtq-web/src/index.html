@@ -1195,7 +1195,12 @@ function fillGraph(view, graph) {
   view.chain = chain;
   // A graph of one box is opened to read it, so it is selected from the start,
   // once, so that it stays closed if closed.
-  if (boxes === 1 && !view.picked && nodes.length) view.selected = nodes[0].path;
+  // A line of one command is drawn as that command alone.
+  const bare = chain && nodes.length === 1 && programs.length === 1;
+  if (!view.picked && nodes.length) {
+    if (bare) view.selected = programKey(programs[0]);
+    else if (boxes === 1) view.selected = nodes[0].path;
+  }
   view.picked ||= boxes > 0;
   const note = $('task-graph-note');
   note.textContent = graph.note ?? '';
@@ -1221,7 +1226,7 @@ function fillGraph(view, graph) {
     bottoms[column] = y + (1 + shown[i].length) * DOWN;
     return [column * ACROSS + 2, y];
   });
-  const size = { width: (bottoms.length - 1) * ACROSS + WIDTH + 4, height: Math.max(...bottoms) - (DOWN - HEIGHT) + 2 };
+  const size = { width: (bottoms.length - 1) * ACROSS + WIDTH + 4, height: bare ? HEIGHT + 4 : Math.max(...bottoms) - (DOWN - HEIGHT) + 2 };
   const picture = svg('svg', size);
   // A script that a command of a chain calls hangs from that command's box.
   const called = new Map();
@@ -1268,13 +1273,14 @@ function fillGraph(view, graph) {
     const [x, y] = places[i];
     const only = n.seen_only ? '\n' + SEEN_ONLY : n.found != null ? '\n' + FOUND : '';
     const file = n.found ?? n.path;
-    draw(n.path, n.state, x, y, WIDTH, chain && i === 0 ? 'Command line' : fileName(file), howFar(n), (chain && i === 0 ? 'Command line' : file) + ': ' + howFar(n) + only, n.seen_only || n.found != null ? ' seen-only' : '');
+    if (!bare) draw(n.path, n.state, x, y, WIDTH, chain && i === 0 ? 'Command line' : fileName(file), howFar(n), (chain && i === 0 ? 'Command line' : file) + ': ' + howFar(n) + only, n.seen_only || n.found != null ? ' seen-only' : '');
     shown[i].forEach((p, row) => {
-      const top = y + (row + 1) * DOWN;
-      picture.append(svg('path', { class: 'edge', d: `M${x + 8} ${top - DOWN + HEIGHT} V${top + HEIGHT / 2} H${x + INDENT}` }));
+      const top = bare ? y : y + (row + 1) * DOWN;
+      const indent = bare ? 0 : INDENT;
+      if (!bare) picture.append(svg('path', { class: 'edge', d: `M${x + 8} ${top - DOWN + HEIGHT} V${top + HEIGHT / 2} H${x + INDENT}` }));
       const how = howFar(p);
       const title = p.written + ': ' + how + (p.seen === null ? '' : '\nSeen to run: ' + p.seen) + (p.seen_only ? '\n' + SEEN_ONLY : p.found ? '\n' + FOUND : '');
-      draw(programKey(p), p.state, x + INDENT, top, WIDTH - INDENT, p.written, how, title, p.seen_only || p.found ? ' program seen-only' : ' program');
+      draw(programKey(p), p.state, x + indent, top, WIDTH - indent, p.written, how, title, p.seen_only || p.found ? ' program seen-only' : ' program');
     });
   });
   // Boxes added above the selected one would push it away from where it was

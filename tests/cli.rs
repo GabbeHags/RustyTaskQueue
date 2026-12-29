@@ -3690,3 +3690,44 @@ fn a_new_program_is_taken_only_when_it_answers_as_its_version() {
     rtq.ok(&["start", "--end-update"]);
     rtq.until(&id, "succeeded");
 }
+
+/// A real shell runs them: one command has a box of its own, and a pipeline is
+/// one command of its chain.
+#[test]
+fn one_command_and_a_pipeline_have_boxes() {
+    let rtq = Rtq::new("boxes");
+    let (one, chain) = if cfg!(windows) {
+        (
+            "ping -n 2 127.0.0.1",
+            "ping -n 2 127.0.0.1 >nul && ping -n 2 127.0.0.1 | findstr 127",
+        )
+    } else {
+        ("sleep 1", "sleep 1 && sleep 1 | cat")
+    };
+    let get = |line: &str| {
+        let id = rtq.ok(&["submit", "--shell", line]);
+        rtq.run(&["wait", &id]);
+        let url = rtq.ok(&["web", "--print"]);
+        let address = url.trim_start_matches("http://").trim_end_matches('/');
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "GET /api/graph/{id} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        let body = answer.split_once("\r\n\r\n").unwrap().1;
+        serde_json::from_str::<serde_json::Value>(body).unwrap()
+    };
+    for (line, commands) in [(one, 1), (chain, 2)] {
+        let graph = get(line);
+        assert_eq!(graph["chain"], true, "{graph}");
+        let boxes = graph["programs"].as_array().unwrap();
+        assert_eq!(boxes.len(), commands, "{graph}");
+        for command in boxes {
+            assert_eq!(command["state"], "done", "{graph}");
+            assert!(!command["ran_ms"].is_null(), "{graph}");
+        }
+    }
+}
