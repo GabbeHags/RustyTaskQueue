@@ -303,6 +303,43 @@ mod tests {
     }
 
     #[test]
+    fn a_process_seen_again_under_the_same_name_is_not_read_again() {
+        let mut tracker = Tracker::new(&Spec::default());
+        look(&mut tracker, 1, vec![process(1, 9, 1, "a")]);
+        tracker.update(2, vec![process(1, 9, 1, "a")], |_| Some("later".into()));
+        assert_eq!(tracker.tree.processes[0].command, "run 1");
+    }
+
+    #[test]
+    fn only_processes_that_have_not_ended_are_asked_about_again() {
+        let mut tracker = Tracker::new(&Spec::default());
+        look(
+            &mut tracker,
+            50,
+            vec![process(2, 1, 20, "b"), process(3, 1, 30, "c")],
+        );
+        let known = |tracker: &Tracker| {
+            let mut known = tracker.known();
+            known.sort();
+            known
+        };
+        assert_eq!(known(&tracker), [(2, 20), (3, 30)]);
+
+        tracker.ended(60, 2);
+        assert_eq!(known(&tracker), [(3, 30)]);
+        let ends: Vec<_> = tracker.tree.processes.iter().map(|e| e.ended_ms).collect();
+        assert_eq!(ends, [Some(60), None]);
+    }
+
+    #[test]
+    fn each_process_that_could_not_be_read_is_counted() {
+        let mut tracker = Tracker::new(&Spec::default());
+        tracker.missed();
+        tracker.missed();
+        assert_eq!(tracker.tree.unread, 2);
+    }
+
+    #[test]
     fn a_name_that_can_no_longer_be_read_is_kept() {
         let mut tracker = Tracker::new(&Spec::default());
         tracker.update(1, vec![process(1, 9, 1, "cmd.exe")], |_| {
