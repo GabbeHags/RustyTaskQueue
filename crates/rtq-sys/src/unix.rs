@@ -128,10 +128,8 @@ struct Seen {
 fn ticks_per_sec() -> u64 {
     // SAFETY: only reads a system value.
     let per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    u64::try_from(per_sec)
-        .ok()
-        .filter(|&n| n > 0)
-        .unwrap_or(100)
+    // -1 means that it cannot be told. It is divided by, so never 0.
+    u64::try_from(per_sec).unwrap_or(100).max(1)
 }
 
 /// Every process there is, by id.
