@@ -18,6 +18,7 @@ use rtq_core::model::{
     HIDDEN, Priority, Resource, State, Stopping, is_secret_name, parse_duration,
 };
 use rtq_core::store::{CONFIG_VERSION, Store};
+use rtq_core::upgrade::{self, Updated};
 
 use out::{say, tell};
 use report::{WaitOptions, exit};
@@ -230,6 +231,16 @@ enum Commands {
         #[arg(long)]
         for_update: bool,
     },
+    /// Install a newer rtq once the running task has ended, and start it
+    #[command(
+        after_help = "Builds with cargo while the queue keeps running; a failed build changes \
+                      nothing. Waiting tasks stay, and new ones are taken meanwhile."
+    )]
+    Update {
+        /// The newest code on main, released or not
+        #[arg(long, required = true)]
+        dev: bool,
+    },
     /// Show the settings, or change one
     Config {
         #[command(subcommand)]
@@ -429,6 +440,35 @@ fn say_updating(store: &Store, ids: &[u64]) {
     }
 }
 
+/// What `rtq update` says while it waits for the running task.
+fn waiting_to_update(ids: &[u64]) {
+    let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
+    tell!(
+        "rtq: updating once task {} has ended; to give the update up, press Ctrl+C and run \
+         `rtq start --end-update`",
+        ids.join(", ")
+    );
+}
+
+fn update(store: &Store) -> Result<i32> {
+    // Asked for before the program is moved aside, which changes the answer on
+    // Linux.
+    let installed = std::env::current_exe()?;
+    let version = rtq_core::VERSION;
+    let updated = upgrade::run(
+        &upgrade::Main::new(),
+        store,
+        &installed,
+        version,
+        &mut waiting_to_update,
+    )?;
+    match updated {
+        Updated::AlreadyNewest => say!("rtq {version} is the newest on main; it is running"),
+        Updated::Installed(new) => say!("rtq updated from {version} to {new}; it is running"),
+    }
+    Ok(0)
+}
+
 /// Stops rtq for an update: it stays stopped until `rtq start --end-update`.
 fn stop(store: &Store, force: bool, clear: bool, for_update: bool) -> Result<i32> {
     if for_update {
@@ -464,7 +504,10 @@ fn execute(command: Commands) -> Result<i32> {
     // Those that stop or start rtq are part of an update; the others are waited
     // for by it, as they run the program file.
     match command {
-        Commands::Start { .. } | Commands::Stop { .. } | Commands::Daemon { .. } => {}
+        Commands::Start { .. }
+        | Commands::Stop { .. }
+        | Commands::Update { .. }
+        | Commands::Daemon { .. } => {}
         // Never closed, so that it is held until the process is gone.
         _ => std::mem::forget(client::in_use(&store)?),
     }
@@ -658,6 +701,7 @@ fn execute(command: Commands) -> Result<i32> {
             }
             return stop(&store, force, clear, for_update);
         }
+        Commands::Update { dev: _ } => return update(&store),
         Commands::Config { action } => {
             if let Some(ConfigAction::Set { key, value, yes }) = action {
                 // Before any question about what the change would delete.

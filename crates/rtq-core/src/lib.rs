@@ -34,6 +34,7 @@ pub mod store;
 #[cfg(test)]
 mod testing;
 mod update;
+pub mod upgrade;
 pub mod usage;
 pub mod variables;
 mod wrappers;

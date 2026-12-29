@@ -3279,3 +3279,244 @@ fn whatever_is_done_during_an_update_starts_nothing_and_loses_no_task() {
         })
         .unwrap();
 }
+
+/// The queue of an installed copy of the program, and what stands in for GitHub
+/// and cargo, so that `rtq update --dev` runs without a network.
+struct Installed {
+    rtq: Rtq,
+    program: PathBuf,
+}
+
+/// What the fake cargo builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Build {
+    /// The program under test with a mark after it, which still runs.
+    Works,
+    Fails,
+    /// A file that does not run.
+    Broken,
+}
+
+const MARK: &[u8] = b"the next version";
+
+impl Installed {
+    fn new(test: &str) -> Installed {
+        let rtq = Rtq::new(test);
+        let real = env!("CARGO_BIN_EXE_rtq");
+        let program = rtq.home.join(Path::new(real).file_name().unwrap());
+        std::fs::copy(real, &program).unwrap();
+        // In place of the repository, with a commit that is not that of the
+        // program.
+        let repo = rtq.home.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "--quiet", "--initial-branch=main"][..],
+            &["commit", "--quiet", "--allow-empty", "-m", "newer"],
+        ] {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        Installed { rtq, program }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(&self.program);
+        command
+            .args(args)
+            .current_dir(&self.rtq.home)
+            .env("RTQ_HOME", &self.rtq.home)
+            .env("RTQ_NO_TRAY", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        ended(self.command(args).spawn().unwrap())
+    }
+
+    /// Starts `rtq update --dev`, with git sent to the local repository and
+    /// refused every other way of fetching.
+    fn update(&self, build: Build) -> Child {
+        let home = &self.rtq.home;
+        let new = home.join("new-program");
+        let mut bytes = std::fs::read(env!("CARGO_BIN_EXE_rtq")).unwrap();
+        if build == Build::Broken {
+            bytes.clear();
+        }
+        bytes.extend_from_slice(MARK);
+        std::fs::write(&new, bytes).unwrap();
+        let cargo = fake_cargo(home, &new, build == Build::Fails);
+        let repo = home.join("repo").display().to_string().replace('\\', "/");
+        self.command(&["update", "--dev"])
+            .env("CARGO", cargo)
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", format!("url.{repo}.insteadOf"))
+            .env("GIT_CONFIG_VALUE_0", env!("CARGO_PKG_REPOSITORY"))
+            .spawn()
+            .unwrap()
+    }
+
+    fn replaced(&self) -> bool {
+        std::fs::read(&self.program).unwrap().ends_with(MARK)
+    }
+
+    fn running(&self) -> bool {
+        !self.rtq.ok(&["list"]).contains("rtq is not running")
+    }
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        // The copy that may run is removed with the folder, so it has to end.
+        self.rtq.run(&["stop", "--force", "--clear"]);
+    }
+}
+
+/// Does what `cargo install --root <folder>` does with `new` as the program.
+fn fake_cargo(home: &Path, new: &Path, fails: bool) -> PathBuf {
+    let name = format!("rtq{}", std::env::consts::EXE_SUFFIX);
+    if cfg!(windows) {
+        let path = home.join("fake-cargo.cmd");
+        let text = if fails {
+            "@exit /b 101\r\n".to_string()
+        } else {
+            format!(
+                "@echo off\r\n:next\r\nif \"%~1\"==\"--root\" goto found\r\nshift\r\ngoto next\r\n\
+                 :found\r\nmkdir \"%~2\\bin\" 2>nul\r\ncopy /y \"{}\" \"%~2\\bin\\{name}\" >nul\r\n",
+                new.display()
+            )
+        };
+        std::fs::write(&path, text).unwrap();
+        return path;
+    }
+    let path = home.join("fake-cargo");
+    let text = if fails {
+        "#!/bin/sh\nexit 101\n".to_string()
+    } else {
+        format!(
+            "#!/bin/sh\nwhile [ \"$1\" != --root ]; do shift; done\nmkdir -p \"$2/bin\"\n\
+             cp '{}' \"$2/bin/{name}\"\nchmod +x \"$2/bin/{name}\"\n",
+            new.display()
+        )
+    };
+    // Written by another process: one that this one starts meanwhile would hold
+    // the file open for writing, and Linux does not run such a file.
+    let mut shell = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod +x \"$1\"", "sh"])
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    shell
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    assert!(shell.wait().unwrap().success());
+    path
+}
+
+#[test]
+fn update_dev_replaces_the_program_once_the_running_task_has_ended() {
+    let installed = Installed::new("upgrade");
+    let rtq = &installed.rtq;
+    let done = |args: &[&str]| {
+        let out = installed.run(args);
+        assert!(out.status.success(), "{args:?}: {}", said(&out));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let running = done(&["submit", "--shell", &until_go()]);
+    rtq.until(&running, "running");
+    let waiting = done(&["submit", "--shell", "echo waited"]);
+
+    let update = installed.update(Build::Works);
+    let started = Instant::now();
+    while
+        serde_json::from_str::<serde_json::Value>(&rtq.ok(&["list", "--json"])).unwrap()["stopping"]
+            .is_null()
+    {
+        assert!(started.elapsed() < Duration::from_secs(20), "no stop");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!installed.replaced());
+    let during = done(&["submit", "--shell", "echo during"]);
+    std::fs::write(rtq.home.join("go"), "").unwrap();
+
+    let out = ended(update);
+    assert!(out.status.success(), "{}", said(&out));
+    let told = String::from_utf8_lossy(&out.stdout);
+    assert!(told.contains("rtq updated from"), "{told}");
+    assert!(installed.replaced());
+    assert!(installed.running());
+    rtq.ok(&["wait", &running, &waiting, &during]);
+}
+
+#[test]
+fn whatever_becomes_of_an_update_the_queue_is_complete() {
+    let strategy = (
+        select(&[Build::Works, Build::Fails, Build::Broken][..]),
+        // Whether rtq runs, or is stopped for an update by hand.
+        any::<bool>(),
+        0..3usize,
+    );
+    // Each case copies and starts programs, so fewer are tried than usual.
+    let config = ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(6)
+    };
+    TestRunner::new(config)
+        .run(&strategy, |(build, running, waiting)| {
+            let installed = Installed::new("upgrade-any");
+            let rtq = &installed.rtq;
+            let done = |args: &[&str]| {
+                let out = installed.run(args);
+                assert!(out.status.success(), "{args:?}: {}", said(&out));
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            };
+            done(if running {
+                &["start"]
+            } else {
+                &["stop", "--for-update"]
+            });
+            let ids: Vec<String> = (0..waiting)
+                .map(|_| {
+                    // Holds its place in the queue until the update is over.
+                    done(&["submit", "--shell", &until_go()])
+                })
+                .collect();
+            if running && let Some(first) = ids.first() {
+                rtq.until(first, "running");
+            }
+            if !running {
+                std::fs::write(rtq.home.join("go"), "").unwrap();
+            }
+
+            let update = installed.update(build);
+            std::fs::write(rtq.home.join("go"), "").unwrap();
+            let out = ended(update);
+
+            let works = build == Build::Works;
+            prop_assert_eq!(out.status.success(), works, "{}", said(&out));
+            prop_assert_eq!(installed.replaced(), works);
+            // One that was stopped by hand stays so when nothing was done.
+            prop_assert_eq!(installed.running(), works || running);
+            if !works && !running {
+                done(&["start", "--end-update"]);
+            }
+            for id in &ids {
+                rtq.until(id, "succeeded");
+            }
+            Ok(())
+        })
+        .unwrap();
+}
