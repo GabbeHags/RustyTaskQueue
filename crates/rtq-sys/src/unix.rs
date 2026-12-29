@@ -154,37 +154,41 @@ fn all_processes() -> HashMap<u32, Seen> {
             let pid: u32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
             let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
             let stat = String::from_utf8_lossy(&stat);
-            // The name is in parentheses and may itself hold any character.
-            let (head, tail) = stat.rsplit_once(')')?;
-            let name = head.split_once('(')?.1.to_string();
-            let fields: Vec<&str> = tail.split_whitespace().collect();
-            let ended = matches!(*fields.first()?, "Z" | "X");
-            // `utime`, `stime`, `cutime` and `cstime`.
-            let cpu_ticks = fields
-                .get(11..15)?
-                .iter()
-                .filter_map(|n| n.parse::<u64>().ok())
-                .sum();
-            let parent = fields.get(1)?.parse().ok()?;
-            let group = fields.get(2)?.parse().ok()?;
-            let stamp: u64 = fields.get(19)?.parse().ok()?;
-            let process = Process {
-                pid,
-                parent,
-                stamp,
-                started_ms: boot_secs * 1000 + stamp * 1000 / per_sec,
-                ended_ms: None,
-                name,
-            };
-            let seen = Seen {
-                process,
-                group,
-                ended,
-                cpu_ticks,
-            };
-            Some((pid, seen))
+            Some((pid, parse_stat(pid, &stat, boot_secs, per_sec)?))
         })
         .collect()
+}
+
+/// Reads `/proc/<pid>/stat`.
+fn parse_stat(pid: u32, stat: &str, boot_secs: u64, per_sec: u64) -> Option<Seen> {
+    // The name is in parentheses and may itself hold any character.
+    let (head, tail) = stat.rsplit_once(')')?;
+    let name = head.split_once('(')?.1.to_string();
+    let fields: Vec<&str> = tail.split_whitespace().collect();
+    let ended = matches!(*fields.first()?, "Z" | "X");
+    // `utime`, `stime`, `cutime` and `cstime`.
+    let cpu_ticks = fields
+        .get(11..15)?
+        .iter()
+        .filter_map(|n| n.parse::<u64>().ok())
+        .sum();
+    let parent = fields.get(1)?.parse().ok()?;
+    let group = fields.get(2)?.parse().ok()?;
+    let stamp: u64 = fields.get(19)?.parse().ok()?;
+    let process = Process {
+        pid,
+        parent,
+        stamp,
+        started_ms: boot_secs * 1000 + stamp * 1000 / per_sec,
+        ended_ms: None,
+        name,
+    };
+    Some(Seen {
+        process,
+        group,
+        ended,
+        cpu_ticks,
+    })
 }
 
 /// The command line of a running process, if it can be read. The
@@ -228,3 +232,7 @@ pub fn spawn_detached(mut command: Command) -> io::Result<()> {
         .spawn()?;
     Ok(())
 }
+
+// These read `/proc`, which other Unix systems do not have.
+#[cfg(all(test, target_os = "linux"))]
+mod tests;

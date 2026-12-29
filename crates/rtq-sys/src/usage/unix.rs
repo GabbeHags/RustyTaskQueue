@@ -1,21 +1,24 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::path::Path;
 use std::time::Instant;
 
 use crate::{GpuUse, Reading};
 
+/// The time each client has had of each engine of a GPU, in nanoseconds.
+type EngineTimes = HashMap<(String, u64, String), u64>;
+
 /// Reads what GPU drivers put in `/proc`. NVIDIA's own driver puts nothing
 /// there, so its GPUs are not measured.
 pub struct Meter {
-    /// The time each client has had of each engine, in nanoseconds.
-    engines: HashMap<(String, u64, String), u64>,
+    engines: EngineTimes,
     looked: Instant,
     /// Whether a GPU here has a driver that reports use.
     reports: bool,
 }
 
 /// What one open GPU file says.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Client {
     gpu: String,
     id: u64,
@@ -26,21 +29,10 @@ struct Client {
 
 impl Meter {
     pub fn new() -> Meter {
-        let reports = fs::read_dir("/sys/class/drm")
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| fs::read_link(entry.ok()?.path().join("device/driver")).ok())
-            .any(|driver| {
-                let name = driver.file_name().and_then(|n| n.to_str());
-                matches!(
-                    name,
-                    Some("amdgpu" | "i915" | "xe" | "msm" | "panfrost" | "v3d")
-                )
-            });
         Meter {
             engines: HashMap::new(),
             looked: Instant::now(),
-            reports,
+            reports: reports_use(Path::new("/sys/class/drm")),
         }
     }
 
@@ -58,34 +50,59 @@ impl Meter {
         let now = Instant::now();
         let passed = now.duration_since(self.looked).as_nanos().max(1) as f64;
         self.looked = now;
-        // The same open file is often held by several processes.
-        let mut seen = HashSet::new();
-        let mut busy: BTreeMap<(String, String), f64> = BTreeMap::new();
-        let mut gpus: BTreeMap<String, GpuUse> = BTreeMap::new();
-        for client in pids.iter().flat_map(|&pid| clients(pid)) {
-            if !seen.insert((client.gpu.clone(), client.id)) {
-                continue;
-            }
-            gpus.entry(client.gpu.clone()).or_default().memory += client.memory.unwrap_or(0);
-            for (engine, total, capacity) in client.engines {
-                let key = (client.gpu.clone(), client.id, engine.clone());
-                // One not seen before was opened since the last look.
-                let before = self.engines.insert(key, total).unwrap_or(0);
-                let share = total.saturating_sub(before) as f64 / passed / capacity as f64;
-                *busy.entry((client.gpu.clone(), engine)).or_default() += share * 100.0;
-            }
-        }
-        for ((gpu, _), percent) in busy {
-            let gpu = gpus.entry(gpu).or_default();
-            gpu.busy = gpu.busy.max(percent.min(100.0));
-        }
-        reading.gpus = gpus
-            .into_iter()
-            .filter(|(_, gpu)| gpu.busy > 0.0 || gpu.memory > 0)
-            .map(|(id, gpu)| GpuUse { id, ..gpu })
-            .collect();
+        let found = pids.iter().flat_map(|&pid| clients(pid));
+        reading.gpus = gpu_use(&mut self.engines, passed, found);
         reading
     }
+}
+
+/// Whether one of the GPUs listed in `class` has a driver that reports use.
+fn reports_use(class: &Path) -> bool {
+    fs::read_dir(class)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| fs::read_link(entry.ok()?.path().join("device/driver")).ok())
+        .any(|driver| {
+            let name = driver.file_name().and_then(|n| n.to_str());
+            matches!(
+                name,
+                Some("amdgpu" | "i915" | "xe" | "msm" | "panfrost" | "v3d")
+            )
+        })
+}
+
+/// What `found` use of each GPU, `passed` nanoseconds after the last look.
+/// `engines` keeps the time of each engine from one look to the next.
+fn gpu_use(
+    engines: &mut EngineTimes,
+    passed: f64,
+    found: impl IntoIterator<Item = Client>,
+) -> Vec<GpuUse> {
+    // The same open file is often held by several processes.
+    let mut seen = HashSet::new();
+    let mut busy: BTreeMap<(String, String), f64> = BTreeMap::new();
+    let mut gpus: BTreeMap<String, GpuUse> = BTreeMap::new();
+    for client in found {
+        if !seen.insert((client.gpu.clone(), client.id)) {
+            continue;
+        }
+        gpus.entry(client.gpu.clone()).or_default().memory += client.memory.unwrap_or(0);
+        for (engine, total, capacity) in client.engines {
+            let key = (client.gpu.clone(), client.id, engine.clone());
+            // One not seen before was opened since the last look.
+            let before = engines.insert(key, total).unwrap_or(0);
+            let share = total.saturating_sub(before) as f64 / passed / capacity as f64;
+            *busy.entry((client.gpu.clone(), engine)).or_default() += share * 100.0;
+        }
+    }
+    for ((gpu, _), percent) in busy {
+        let gpu = gpus.entry(gpu).or_default();
+        gpu.busy = gpu.busy.max(percent.min(100.0));
+    }
+    gpus.into_iter()
+        .filter(|(_, gpu)| gpu.busy > 0.0 || gpu.memory > 0)
+        .map(|(id, gpu)| GpuUse { id, ..gpu })
+        .collect()
 }
 
 impl Default for Meter {
@@ -173,22 +190,4 @@ fn client(info: &str) -> Option<Client> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{Client, client};
-
-    #[test]
-    fn a_gpu_file_tells_engine_time_and_its_own_memory() {
-        let info = "pos:\t0\ndrm-driver:\tamdgpu\ndrm-pdev:\t0000:03:00.0\n\
-                    drm-client-id:\t7\ndrm-engine-gfx:\t500 ns\ndrm-engine-enc:\t40 ns\n\
-                    drm-engine-capacity-enc:\t2\ndrm-memory-vram:\t9 KiB\n\
-                    drm-resident-vram0:\t2 MiB\ndrm-memory-gtt:\t4 KiB\n";
-        let expected = Client {
-            gpu: "0000:03:00.0".into(),
-            id: 7,
-            engines: vec![("gfx".into(), 500, 1), ("enc".into(), 40, 2)],
-            memory: Some(2 << 20),
-        };
-        assert_eq!(client(info), Some(expected));
-        assert_eq!(client("pos:\t0\n"), None);
-    }
-}
+mod tests;
