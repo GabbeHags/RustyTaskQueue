@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::config_version::CONFIG_VERSION;
 use crate::config_version::{self, Parsed, Step};
 use crate::deny::Refusal;
+use crate::found::Found;
 use crate::journal::{Journal, Limits};
 use crate::lookup::FileCopy;
 use crate::model::Task;
@@ -383,6 +384,22 @@ impl Store {
     pub fn load_script(&self, id: u64) -> Option<Script> {
         let bytes = fs::read(self.script_path(id)).ok()?;
         serde_json::from_slice(&bytes).ok()
+    }
+
+    fn found_path(&self, id: u64) -> PathBuf {
+        self.task_dir(id).join("found.json")
+    }
+
+    /// Keeps the scripts that only the processes of a task could name. Apart
+    /// from the script, which stays as it was when the task started.
+    pub(crate) fn save_found(&self, id: u64, found: &Found) -> Result<()> {
+        write_replace(&self.found_path(id), &serde_json::to_vec(found)?)
+    }
+
+    pub(crate) fn load_found(&self, id: u64) -> Found {
+        let bytes = fs::read(self.found_path(id)).ok();
+        let found = bytes.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        found.unwrap_or_default()
     }
 
     fn estimator_script_path(&self, id: u64) -> PathBuf {

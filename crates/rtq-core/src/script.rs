@@ -23,6 +23,10 @@ const MOVED: &str = "rtq cannot tell which file this is, as it follows a change 
 const VARIABLE: &str = "rtq cannot tell which file this is, as its name uses a variable.";
 const HIDDEN: &str = "rtq cannot tell which script this starts, as it cannot read the arguments.";
 
+/// Said of a script that was read because the processes showed which it was.
+pub(crate) const FOUND: &str = "Found from the processes after the task ran, as the text does not \
+                                say which file this is. The file may have changed since.";
+
 const TYPES: [&str; 7] = ["cmd", "bat", "ps1", "sh", "bash", "py", "js"];
 
 /// A script as it is shown: its text, or a note on why there is none.
@@ -62,6 +66,12 @@ impl Script {
             line: None,
             own_process: false,
         }
+    }
+
+    /// Whether the text does not say which file this is, so that only the
+    /// processes can.
+    pub(crate) fn unresolved(&self) -> bool {
+        self.text.is_none() && matches!(self.note.as_deref(), Some(MOVED | VARIABLE))
     }
 
     /// Marks a tree read just now as the copy. Not read as one, as a file that

@@ -17,6 +17,7 @@ mod envfile;
 mod estimate;
 mod estimator;
 pub mod events;
+mod found;
 pub mod graph;
 mod ipc;
 pub mod journal;

@@ -820,6 +820,15 @@ that a script writes while the task runs and then starts, say, with the programs
 it runs and the scripts it calls in turn. Only what has run is there, and no
 text of it can be shown.
 
+The text does not always say which file a call means: its name may hold a
+variable, or the script may have changed folder before it. Once the task has
+ended, `rtq` looks for the file of a script that was seen to start, in the
+task's folder and in those that `cd` or `Set-Location` with a fixed path lead
+to. If just one file can be meant, it is read then, and can be opened from its
+box, marked as found afterwards, as it may have changed since it ran. It is left
+`unknown` when two files fit, or when a folder changes to one that the text
+does not say.
+
 Where [it is known](#time-estimates), each box also shows what the script was
 expected to take, as `est. 2m 10s`.
 
