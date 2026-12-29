@@ -66,7 +66,8 @@ impl Walk {
                 let before = (ctx.moved, changed);
                 let restored = match first.as_str() {
                     "popd" | "pop-location" => Some(pushed.pop()),
-                    "endlocal" if dialect == Dialect::Cmd => Some(local.pop()),
+                    // Only a batch file has anything saved here.
+                    "endlocal" => Some(local.pop()),
                     _ => None,
                 };
                 if let Some(restored) = restored {
@@ -256,10 +257,8 @@ pub(crate) fn statements(line: &str, dialect: Dialect) -> Vec<Vec<String>> {
         };
         match text {
             // The text is shorter than the line it was in, so this ends.
-            Some(text) if text.len() < line.len() => {
-                statements.extend(self::statements(&text, dialect));
-            }
-            _ => statements.push(words),
+            Some(text) => statements.extend(self::statements(&text, dialect)),
+            None => statements.push(words),
         }
     }
     statements
@@ -353,16 +352,12 @@ fn here_document(line: &str) -> Option<String> {
 fn own_folder(line: &str, dialect: Dialect) -> String {
     let own = OWN.to_string();
     // A script written for Windows names folders with `\`.
-    let line = if dialect == Dialect::Sh {
-        line.to_string()
-    } else {
-        platform::with_native_separators(line)
-    };
+    let windows = platform::with_native_separators;
     match dialect {
         // It ends in a separator of its own.
-        Dialect::Cmd => replace_any_case(&line, "%~dp0", &format!("{own}/")),
+        Dialect::Cmd => replace_any_case(&windows(line), "%~dp0", &format!("{own}/")),
         Dialect::PowerShell => {
-            let line = replace_any_case(&line, "${PSScriptRoot}", &own);
+            let line = replace_any_case(&windows(line), "${PSScriptRoot}", &own);
             replace_any_case(&line, "$PSScriptRoot", &own)
         }
         _ => {
@@ -405,19 +400,14 @@ pub(crate) fn command(mut words: Vec<String>, dialect: Dialect) -> Vec<String> {
     {
         words.drain(..2);
     }
-    let mut skip = 0;
-    while let Some(word) = words.get(skip) {
-        match word.to_ascii_lowercase().as_str() {
-            "if" | "@if" if dialect == Dialect::Cmd => {
-                skip += wrappers::condition(&words[skip..]);
-            }
-            "if" | "then" | "do" | "else" | "elif" | "while" | "until" | "!" | "{" | "}" => {
-                skip += 1;
-            }
+    while let Some(word) = words.first() {
+        let taken = match word.to_ascii_lowercase().as_str() {
+            "if" | "@if" if dialect == Dialect::Cmd => wrappers::condition(&words),
+            "if" | "then" | "do" | "else" | "elif" | "while" | "until" | "!" | "{" | "}" => 1,
             _ => break,
-        }
+        };
+        words.drain(..taken);
     }
-    words.drain(..skip);
     words
 }
 
@@ -457,12 +447,16 @@ mod tests {
 
         /// The tree of the script a command runs in this folder.
         fn read(&self, command: &[&str]) -> Script {
+            self.read_as(command, false)
+        }
+
+        fn read_as(&self, command: &[&str], as_now: bool) -> Script {
             let spec = Spec {
                 command: command.iter().map(|w| w.to_string()).collect(),
                 cwd: self.0.display().to_string(),
                 ..Spec::default()
             };
-            script::read(&spec, false).unwrap()
+            script::read(&spec, as_now).unwrap()
         }
     }
 
@@ -611,6 +605,7 @@ mod tests {
             ("call local.cmd", false),
             ("call ended.cmd", false),
             ("call back.cmd", false),
+            ("setlocal\ncd sub\nendlocal", false),
             ("cmd /c moves.cmd", false),
             ("start /wait moves.cmd", false),
         ] {
@@ -638,6 +633,117 @@ mod tests {
             let text = format!("{called}\n.\\x.ps1\n");
             assert_eq!(told("job.ps1", &text), !carried, "{called}");
         }
+    }
+
+    #[test]
+    fn says_which_scripts_run_with_variables_of_their_own() {
+        let mut files = vec![
+            (
+                "job.cmd",
+                "call a.cmd\nb.cmd\ncmd /c c.cmd\nCMD.EXE /c d.cmd\n\
+                 tools/cmd.exe /c e.cmd\nstart /wait f.cmd\ng.ps1\n",
+            ),
+            ("job.sh", ". ./h.sh\n./i.sh\n"),
+            ("job.ps1", "./j.ps1\ncmd /c k.cmd\n"),
+        ];
+        let called = [
+            "a.cmd", "b.cmd", "c.cmd", "d.cmd", "e.cmd", "f.cmd", "g.ps1", "h.sh", "i.sh", "j.ps1",
+            "k.cmd",
+        ];
+        files.extend(called.map(|name| (name, "")));
+        let folder = Folder::new("variables", &files);
+        let own = |command: &[&str]| -> Vec<bool> {
+            let tree = folder.read(command);
+            tree.calls.iter().map(|call| call.own_process).collect()
+        };
+        assert_eq!(
+            own(&["cmd", "/c", "job.cmd"]),
+            [false, false, true, true, true, true, true]
+        );
+        assert_eq!(own(&["sh", "job.sh"]), [false, true]);
+        assert_eq!(own(&["pwsh", "-File", "job.ps1"]), [false, true]);
+    }
+
+    #[test]
+    fn says_why_a_script_that_is_not_there_has_no_text() {
+        let folder = Folder::new("gone", &[("a.sh", "sh b.sh\nsh gone.sh\n"), ("b.sh", "")]);
+        for (as_now, note) in [
+            (false, "There was no such file when the task started."),
+            (true, "There is no such file."),
+        ] {
+            let tree = folder.read_as(&["sh", "a.sh"], as_now);
+            assert_eq!(tree.calls[0].note, None, "as now: {as_now}");
+            assert_eq!(tree.calls[1].note.as_deref(), Some(note));
+        }
+    }
+
+    #[test]
+    fn shows_a_script_that_just_fits() {
+        let job = "sh a.sh\nsh b.sh\nsh c.sh\nsh d.sh\nsh e.sh\n";
+        let full = "#".repeat(TOTAL / 4);
+        // With the job itself this makes exactly the most that is shown.
+        let rest = "#".repeat(TOTAL / 4 - job.len());
+        let folder = Folder::new(
+            "full",
+            &[
+                ("job.sh", job),
+                ("a.sh", &full),
+                ("b.sh", &full),
+                ("c.sh", &full),
+                ("d.sh", &rest),
+                ("e.sh", ""),
+            ],
+        );
+        let tree = folder.read(&["sh", "job.sh"]);
+        let shown: Vec<bool> = tree.calls.iter().map(|call| call.text.is_some()).collect();
+        assert_eq!(shown, [true, true, true, true, false]);
+    }
+
+    #[test]
+    fn leaves_out_the_lines_that_run_nothing() {
+        let check = |dialect, text, expected: &[(usize, &str)]| {
+            let lines = numbered_lines(text, dialect);
+            let lines: Vec<(usize, &str)> = lines.iter().map(|(n, l)| (*n, l.as_str())).collect();
+            assert_eq!(lines, expected, "{dialect:?}");
+        };
+        check(
+            Dialect::Cmd,
+            "rem a\n:: b\n@REM c\necho <<d\ncall e ^\nf\n",
+            &[(4, "echo <<d"), (6, "call e f")],
+        );
+        check(
+            Dialect::PowerShell,
+            "a `\nb\n<#\nc\nd #>\ne\n\
+                 $f = @'\ng\n'@ | h\ni\n\
+                 $j = @\"\nk\n\"@)\nl\n",
+            &[
+                (2, "a b"),
+                (6, "e"),
+                (7, "$f = @'"),
+                (10, "i"),
+                (11, "$j = @\""),
+                (14, "l"),
+            ],
+        );
+        check(
+            Dialect::Sh,
+            "cat <<A_1 >b\nc\nA_1\nread d <<<e\n# <<F\nls g\\ h \\\ni\n",
+            &[
+                (1, "cat <<A_1 >b"),
+                (4, "read d <<<e"),
+                (5, "# <<F"),
+                (7, "ls g\\ h i"),
+            ],
+        );
+    }
+
+    #[test]
+    fn takes_the_conditions_off_a_command() {
+        let of = |words: &[&str], dialect| {
+            command(words.iter().map(|w| w.to_string()).collect(), dialect)
+        };
+        assert_eq!(of(&["if", "a.sh"], Dialect::Sh), ["a.sh"]);
+        assert_eq!(of(&["$x", "="], Dialect::PowerShell), ["$x", "="]);
     }
 
     #[test]
