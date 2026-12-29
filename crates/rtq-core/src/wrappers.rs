@@ -1,6 +1,8 @@
 //! Commands that only start another command, such as `nohup` or `Start-Process`,
 //! and the condition of an `if` in a batch file. What they run is what counts.
 
+use std::iter::Peekable;
+
 use crate::script::{self, Dialect};
 
 /// The command that is run in the end.
@@ -37,8 +39,13 @@ pub(crate) fn inner(words: &[String], dialect: Dialect) -> Inner {
         elsewhere: false,
         hidden: None,
     };
-    // Each step drops at least the wrapper's own name, so this ends.
-    while inner.hidden.is_none() && peel(&mut inner, dialect) {}
+    // Each step drops at least the wrapper's own name, so there are fewer steps
+    // than letters. The limit also ends a step that drops nothing.
+    for _ in 0..words.iter().map(String::len).sum::<usize>() {
+        if inner.hidden.is_some() || !peel(&mut inner, dialect) {
+            break;
+        }
+    }
     inner
 }
 
@@ -67,18 +74,17 @@ fn peel(inner: &mut Inner, dialect: Dialect) -> bool {
 /// `start ["title"] [/switches] [/d folder] command`. The title is already gone,
 /// as only quotes tell it from a command.
 fn start(inner: &mut Inner) {
-    let mut at = 1;
-    while let Some(word) = inner.words.get(at) {
+    let mut words = std::mem::take(&mut inner.words).into_iter().skip(1);
+    while let Some(word) = words.next() {
         if word.eq_ignore_ascii_case("/d") {
             inner.moved = true;
-            at += 2;
-        } else if word.is_empty() || word == "\"\"" || word.starts_with('/') {
-            at += 1;
-        } else {
+            words.next();
+        } else if !(word.is_empty() || word == "\"\"" || word.starts_with('/')) {
+            inner.words.push(word);
             break;
         }
     }
-    inner.words.drain(..at.min(inner.words.len()));
+    inner.words.extend(words);
     inner.process = true;
 }
 
@@ -90,42 +96,31 @@ fn parameter(word: &str) -> Option<String> {
 }
 
 fn start_process(inner: &mut Inner) {
-    let words = std::mem::take(&mut inner.words);
+    let mut words = std::mem::take(&mut inner.words)
+        .into_iter()
+        .skip(1)
+        .peekable();
     let mut program = None;
     let mut arguments: Vec<String> = Vec::new();
-    let mut at = 1;
-    // The values of a list, which commas hold together.
-    let list = |at: &mut usize, list: &mut Vec<String>| {
-        while let Some(word) = words.get(*at) {
-            list.push(word.clone());
-            *at += 1;
-            let more =
-                word.ends_with(',') || words.get(*at).is_some_and(|next| next.starts_with(','));
-            if !more {
-                break;
-            }
-        }
-    };
-    while let Some(word) = words.get(at) {
-        at += 1;
-        let Some(name) = parameter(word) else {
+    while let Some(word) = words.next() {
+        let Some(name) = parameter(&word) else {
             if program.is_none() {
-                program = Some(word.clone());
+                program = Some(word);
             } else {
-                at -= 1;
-                list(&mut at, &mut arguments);
+                list(word, &mut words, &mut arguments);
             }
             continue;
         };
         let is = |full: &str| full.starts_with(&name);
         if is("filepath") || name == "path" {
-            program = words.get(at).cloned();
-            at += 1;
+            program = words.next();
         } else if is("argumentlist") || name == "args" {
-            list(&mut at, &mut arguments);
+            if let Some(first) = words.next() {
+                list(first, &mut words, &mut arguments);
+            }
         } else if is("workingdirectory") {
             inner.moved = true;
-            at += 1;
+            words.next();
         } else if [
             "verb",
             "windowstyle",
@@ -138,7 +133,7 @@ fn start_process(inner: &mut Inner) {
         .iter()
         .any(|full| is(full))
         {
-            at += 1;
+            words.next();
         }
     }
     inner.process = true;
@@ -169,6 +164,22 @@ fn start_process(inner: &mut Inner) {
     } else {
         inner.words.push(program);
         inner.more = true;
+    }
+}
+
+/// Adds the values of a list, which commas hold together, from `word` on.
+fn list(
+    mut word: String,
+    rest: &mut Peekable<impl Iterator<Item = String>>,
+    list: &mut Vec<String>,
+) {
+    loop {
+        let more = word.ends_with(',') || rest.peek().is_some_and(|next| next.starts_with(','));
+        list.push(word);
+        match rest.next_if(|_| more) {
+            Some(next) => word = next,
+            None => break,
+        }
     }
 }
 
@@ -238,30 +249,34 @@ fn unix(inner: &mut Inner, name: &str) -> bool {
         },
         _ => return false,
     };
-    let mut at = 1;
-    while let Some(word) = inner.words.get(at) {
+    let mut words = std::mem::take(&mut inner.words)
+        .into_iter()
+        .skip(1)
+        .peekable();
+    while let Some(word) = words.peek() {
         // `command -v x` only says where x is.
         if name == "command" && matches!(word.as_str(), "-v" | "-V") {
-            inner.words.clear();
             return false;
         }
         if options.moving.contains(&word.as_str()) {
             inner.moved = true;
             // `sudo -i` takes no value.
-            at += if word == "-i" { 1 } else { 2 };
+            if word != "-i" {
+                words.next();
+            }
         } else if options.valued.contains(&word.as_str()) {
-            at += 2;
-        } else if word.starts_with('-') || (matches!(name, "env" | "sudo") && word.contains('=')) {
-            at += 1;
-        } else {
+            words.next();
+        } else if !(word.starts_with('-') || (matches!(name, "env" | "sudo") && word.contains('=')))
+        {
             break;
         }
+        words.next();
     }
     // How long it may take comes before the command.
     if name == "timeout" {
-        at += 1;
+        words.next();
     }
-    inner.words.drain(..at.min(inner.words.len()));
+    inner.words = words.collect();
     inner.process = true;
     inner.more |= name == "xargs";
     true
@@ -275,10 +290,12 @@ pub(crate) fn condition(words: &[String]) -> usize {
             .get(at)
             .is_some_and(|word| wanted.iter().any(|w| word.eq_ignore_ascii_case(w)))
     };
-    let mut at = 1;
-    while is(at, &["/i", "not"]) {
-        at += 1;
-    }
+    let switches = words
+        .iter()
+        .skip(1)
+        .take_while(|word| word.eq_ignore_ascii_case("/i") || word.eq_ignore_ascii_case("not"))
+        .count();
+    let at = 1 + switches;
     let taken = if is(at, &["errorlevel", "exist", "defined", "cmdextversion"]) {
         2
     } else {
@@ -286,12 +303,9 @@ pub(crate) fn condition(words: &[String]) -> usize {
             .get(at)
             .and_then(|word| Some((word, word.find("==")?)))
         {
-            // `a== b`
-            Some((word, from)) if from > 0 && from + 2 == word.len() => 2,
-            // `a==b`
-            Some((_, from)) if from > 0 => 1,
-            // `== b`, after a left side that was lost.
-            Some((word, _)) => 1 + usize::from(word == "=="),
+            // `a==b` is one word. `a== b`, and `== b` after a left side that
+            // was lost, are two.
+            Some((word, from)) => 1 + usize::from(from + 2 == word.len()),
             None if words.get(at + 1).is_some_and(|w| w == "==") => 3,
             None if words.get(at + 1).is_some_and(|w| w.starts_with("==")) => 2,
             None if is(at + 1, &["equ", "neq", "lss", "leq", "gtr", "geq"]) => 3,
@@ -363,6 +377,151 @@ mod tests {
             ("if exist", 2),
         ] {
             assert_eq!(condition(&words(line)), taken, "{line}");
+        }
+    }
+
+    #[test]
+    fn tells_apart_every_way_to_write_a_condition() {
+        for (line, taken) in [
+            ("if /I not exist x a", 5),
+            ("if cmdextversion 2 a", 3),
+            ("if a==b c", 2),
+            ("if a== b c", 3),
+            ("if == b c", 3),
+            ("if ==b c", 2),
+            ("if a == b c", 4),
+            ("if a ==b c", 3),
+            ("if not a == b c", 5),
+            ("if not a ==b c", 4),
+            ("if not a neq b c", 5),
+            ("if a b c", 2),
+        ] {
+            assert_eq!(condition(&words(line)), taken, "{line}");
+        }
+    }
+
+    /// The command left, then which of `moved`, `process`, `more` and
+    /// `elsewhere` hold.
+    fn told(line: &str, dialect: Dialect) -> (String, [bool; 4]) {
+        let inner = inner(&words(line), dialect);
+        assert_eq!(inner.hidden, None, "{line}");
+        let flags = [inner.moved, inner.process, inner.more, inner.elsewhere];
+        (inner.words.join(" "), flags)
+    }
+
+    const NO: bool = false;
+    const YES: bool = true;
+
+    #[test]
+    fn says_how_a_wrapper_runs_its_command() {
+        use Dialect::{Cmd, PowerShell, Sh};
+        for (dialect, line, left, flags) in [
+            (Sh, "a b", "a b", [NO, NO, NO, NO]),
+            (Sh, "nohup a", "a", [NO, YES, NO, NO]),
+            (Sh, "xargs a", "a", [NO, YES, YES, NO]),
+            (Sh, "xargs nohup a", "a", [NO, YES, YES, NO]),
+            (Sh, "xargs -I x --max-args 1 a", "a", [NO, YES, YES, NO]),
+            (Sh, "command -V a", "", [NO, NO, NO, NO]),
+            (Sh, "env -v a", "a", [NO, YES, NO, NO]),
+            (Sh, "env -u X -S Y a", "a", [NO, YES, NO, NO]),
+            (Sh, "env -C d a", "a", [YES, YES, NO, NO]),
+            (Sh, "sudo -i a", "a", [YES, YES, NO, NO]),
+            (Sh, "sudo -D d X=1 a b", "a b", [YES, YES, NO, NO]),
+            (Sh, "nohup X=1 a", "X=1 a", [NO, YES, NO, NO]),
+            (Cmd, "@START \"\" /b /D d a /x", "a /x", [YES, YES, NO, NO]),
+            (Cmd, "start /wait", "", [NO, YES, NO, NO]),
+            (PowerShell, "start a b c", "a b c", [NO, YES, NO, NO]),
+            (PowerShell, "start a b, c -Wait", "a b c", [NO, YES, NO, NO]),
+            (PowerShell, "start a b ,c", "a b c", [NO, YES, NO, NO]),
+            (
+                PowerShell,
+                "start -Path a -Args b, c",
+                "a b c",
+                [NO, YES, NO, NO],
+            ),
+            (
+                PowerShell,
+                "start -Fi a -Arg b -Wait c",
+                "a b c",
+                [NO, YES, NO, NO],
+            ),
+            (
+                PowerShell,
+                "start -WorkingDirectory d a",
+                "a",
+                [YES, YES, NO, NO],
+            ),
+            (
+                PowerShell,
+                "start -WindowStyle Hidden a",
+                "a",
+                [NO, YES, NO, NO],
+            ),
+            (
+                PowerShell,
+                "start a -ArgumentList $x",
+                "a",
+                [NO, YES, YES, NO],
+            ),
+            // Each of these would read the same by position alone, were the
+            // parameter or the comma missed, so the order is turned around.
+            (PowerShell, "start x -Path a", "a", [NO, YES, NO, NO]),
+            (PowerShell, "start -Args b a", "a b", [NO, YES, NO, NO]),
+            (
+                PowerShell,
+                "start a -Args -x, -y",
+                "a -x -y",
+                [NO, YES, NO, NO],
+            ),
+            (
+                PowerShell,
+                "start a -Args -x ,-y",
+                "a -x -y",
+                [NO, YES, NO, NO],
+            ),
+            (PowerShell, "start -Wait", "", [NO, YES, NO, NO]),
+            (
+                PowerShell,
+                "icm -ScriptBlock x -File a.ps1",
+                "a.ps1",
+                [NO, NO, NO, YES],
+            ),
+            (
+                PowerShell,
+                "Invoke-Command -fi a.ps1",
+                "a.ps1",
+                [NO, NO, NO, YES],
+            ),
+            (PowerShell, "icm -f a.ps1", "icm -f a.ps1", [NO, NO, NO, NO]),
+            (
+                PowerShell,
+                "icm -Session s",
+                "icm -Session s",
+                [NO, NO, NO, NO],
+            ),
+            (
+                PowerShell,
+                "icm -FilePath",
+                "icm -FilePath",
+                [NO, NO, NO, NO],
+            ),
+        ] {
+            assert_eq!(told(line, dialect), (left.to_string(), flags), "{line}");
+        }
+    }
+
+    #[test]
+    fn says_what_was_started_when_a_script_is_given_unread_arguments() {
+        for (line, hidden) in [
+            ("start cmd -ArgumentList $x", Some("Start-Process cmd")),
+            ("start a.cmd -Args @", None),
+            (
+                "start C:\\py\\Python3.exe -Args @",
+                Some("Start-Process C:\\py\\Python3.exe"),
+            ),
+        ] {
+            let inner = inner(&words(line), Dialect::PowerShell);
+            assert_eq!(inner.hidden.as_deref(), hidden, "{line}");
         }
     }
 }
@@ -455,7 +614,36 @@ mod properties {
         proptest::collection::vec(word, 0..12)
     }
 
+    /// Wrappers of `sh`, each with options of its own.
+    const WRAPPERS: &[&str] = &[
+        "nohup",
+        "/usr/bin/time -p",
+        "command -p",
+        "env -C d X=1",
+        "timeout -k 5 60",
+        "sudo -u me -i",
+        "nice -n 5",
+        "xargs -n 1",
+    ];
+
     proptest! {
+        #[test]
+        fn any_stack_of_wrappers_leaves_the_command_it_wraps(
+            wrappers in proptest::collection::vec(select(WRAPPERS), 0..6),
+        ) {
+            let line: Vec<String> = wrappers
+                .iter()
+                .copied()
+                .chain(["cargo build --release"])
+                .flat_map(|part| part.split(' '))
+                .map(str::to_string)
+                .collect();
+            let inner = inner(&line, Dialect::Sh);
+            prop_assert_eq!(inner.words.join(" "), "cargo build --release");
+            prop_assert_eq!(inner.process, !wrappers.is_empty());
+            prop_assert_eq!(inner.more, wrappers.contains(&"xargs -n 1"));
+        }
+
         #[test]
         fn any_words_are_peeled_in_every_dialect(words in words(WORDS)) {
             for dialect in [Dialect::Direct, Dialect::Cmd, Dialect::PowerShell, Dialect::Sh] {

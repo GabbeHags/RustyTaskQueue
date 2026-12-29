@@ -406,7 +406,8 @@ pub(crate) fn command(mut words: Vec<String>, dialect: Dialect) -> Vec<String> {
             "if" | "then" | "do" | "else" | "elif" | "while" | "until" | "!" | "{" | "}" => 1,
             _ => break,
         };
-        words.drain(..taken);
+        // At least one word goes, so this ends.
+        words.drain(..taken.max(1));
     }
     words
 }
