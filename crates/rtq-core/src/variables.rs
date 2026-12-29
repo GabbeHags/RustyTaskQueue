@@ -126,7 +126,7 @@ impl Scripts {
             if at == Some(i)
                 && let Some(script) = script.take()
             {
-                self.read(script, runs_apart(part, &script.path));
+                self.read(script, runs_apart(part, &script.path, SHELL_DIALECT));
             }
         }
         if let Some(script) = script {
@@ -209,13 +209,13 @@ fn runner(commands: &[&str], path: &str) -> Option<usize> {
 }
 
 /// Whether a command of a `--shell` line gives the script a process of its own.
-fn runs_apart(command: &str, path: &str) -> bool {
-    let statements = calls::statements(command, SHELL_DIALECT);
+fn runs_apart(command: &str, path: &str, dialect: Dialect) -> bool {
+    let statements = calls::statements(command, dialect);
     let Some(words) = statements.first() else {
         return false;
     };
     let first = words[0].trim_start_matches('@').to_ascii_lowercase();
-    if SHELL_DIALECT == Dialect::Sh {
+    if dialect == Dialect::Sh {
         return !matches!(first.as_str(), "." | "source");
     }
     // Without `call` too, a batch file runs in the `cmd` that runs the line.
@@ -986,6 +986,170 @@ mod tests {
             .map(|v| v.name)
             .collect();
         assert_eq!(names, ["HOME", "LATER"]);
+    }
+
+    #[test]
+    fn each_kind_of_script_is_read_in_its_own_language() {
+        for (path, text) in [
+            ("a.cmd", "set ONE=1"),
+            ("a.BAT", "set ONE=1"),
+            ("a.sh", "export ONE=1"),
+            ("a.bash", "export ONE=1"),
+            ("a.ps1", "$env:ONE = 1"),
+            ("a.py", "os.environ['ONE'] = '1'"),
+            ("a.js", "process.env.ONE = 1"),
+        ] {
+            let mut scripts = Scripts::default();
+            scripts.read(&script(path, text, Vec::new()), false);
+            let names: Vec<&str> = scripts.changes.iter().map(|c| c.0.as_str()).collect();
+            assert_eq!(names, ["ONE"], "{path}");
+        }
+    }
+
+    #[test]
+    fn a_called_script_is_read_at_the_line_that_calls_it() {
+        let mut called = script("b.cmd", "set B=1", Vec::new());
+        called.line = Some(3);
+        // Kept before the line of a call was recorded.
+        let mut unplaced = script("c.cmd", "set C=1", Vec::new());
+        unplaced.own_process = true;
+        let root = script(
+            "a.cmd",
+            "set FIRST=1\nset SECOND=1\ncall b.cmd\nset LAST=1",
+            vec![unplaced, called],
+        );
+        let mut scripts = Scripts::default();
+        scripts.read(&root, false);
+        let read: Vec<(&str, bool)> = scripts
+            .changes
+            .iter()
+            .map(|(name, change, _)| (name.as_str(), change.own_process))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("FIRST", false),
+                ("SECOND", false),
+                ("B", false),
+                ("LAST", false),
+                ("C", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_command_that_names_a_script_is_the_one_that_runs_it() {
+        let commands = ["echo a", "echo b", "call \"dir\\Build.cmd\" x"];
+        assert_eq!(runner(&commands, "p/build.cmd"), Some(2));
+        assert_eq!(runner(&["echo a", "build"], "build.cmd"), Some(1));
+        assert_eq!(runner(&["build.cmd", "b"], "build.cmd"), Some(0));
+        assert_eq!(runner(&commands, "other.cmd"), None);
+    }
+
+    #[test]
+    fn a_script_runs_apart_unless_its_shell_reads_it() {
+        for (command, path, dialect, apart) in [
+            ("build.cmd x", "build.cmd", Dialect::Cmd, false),
+            ("@call tools\\other.cmd", "build.cmd", Dialect::Cmd, false),
+            ("cmd /c build.cmd", "build.cmd", Dialect::Cmd, true),
+            ("call build.ps1", "build.ps1", Dialect::Cmd, true),
+            (". ./build.sh", "build.sh", Dialect::Sh, false),
+            ("source build.sh", "build.sh", Dialect::Sh, false),
+            ("./build.sh", "build.sh", Dialect::Sh, true),
+        ] {
+            assert_eq!(runs_apart(command, path, dialect), apart, "{command}");
+        }
+    }
+
+    #[test]
+    fn what_rtq_took_over_is_listed_unless_an_option_names_it() {
+        let spec = Spec {
+            prepended: [("PATH".into(), "bin".into()), ("LIB".into(), "lib".into())].into(),
+            rtq_options: Some(vec![("env".into(), "LIB=new".into())]),
+            resubmit_of: Some(7),
+            ..Spec::default()
+        };
+        let listed: Vec<String> = variables(&spec, None, None).iter().map(shown).collect();
+        assert_eq!(
+            listed,
+            ["LIB: Set new @ --env", "PATH: Prepend bin @ from task #7"]
+        );
+    }
+
+    #[test]
+    fn a_value_hidden_once_is_hidden_in_every_change() {
+        let spec = Spec {
+            set_env: [("KEPT".into(), HIDDEN.into())].into(),
+            rtq_options: Some(vec![("env".into(), "KEPT=plain".into())]),
+            ..Spec::default()
+        };
+        let listed: Vec<String> = variables(&spec, None, None).iter().map(shown).collect();
+        assert_eq!(listed, ["KEPT: Set **** @ --env"]);
+    }
+
+    #[test]
+    fn a_line_is_split_only_where_a_mark_is_neither_escaped_nor_enclosed() {
+        for (line, mark, parts) in [
+            (r"a\;b;c", ';', &[r"a\;b", "c"][..]),
+            // Nothing is escaped between single quotes.
+            (r"'a\';b", ';', &[r"'a\'", "b"]),
+            // A backslash before an argument's comma is part of a path.
+            (r"a\,b", ',', &[r"a\", "b"]),
+            ("(a);b", ';', &["(a)", "b"]),
+        ] {
+            assert_eq!(split_outside(line, &[mark]), parts, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_batch_line_is_split_where_a_command_could_start() {
+        for (line, commands) in [
+            ("a^&b", &["a^&b"][..]),
+            ("(a)", &["", "a", ""]),
+            ("else (a)", &["else ", "a", ""]),
+            ("if x==y (a)", &["if x==y ", "a", ""]),
+            ("for %i in %x% do (a)", &["for %i in %x% do ", "a", ""]),
+            ("echo (a)", &["echo (a)"]),
+            ("log in (a)", &["log in (a)"]),
+        ] {
+            assert_eq!(cmd_commands(line), commands, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_set_is_read_after_a_condition_and_only_with_a_plain_name() {
+        assert_eq!(
+            changes(
+                Syntax::Cmd,
+                "if x==y set A=1\nfor %%i in %x% do set B=2\nset /a C=3\nset %D%=4"
+            ),
+            ["A Set 1", "B Set 2", "C Set 3"]
+        );
+    }
+
+    #[test]
+    fn a_name_of_sh_is_not_empty_and_starts_with_no_digit() {
+        assert!(changes(Syntax::Sh, "1A=2\n=3").is_empty());
+    }
+
+    #[test]
+    fn unsetting_a_variable_of_the_shell_alone_is_not_listed() {
+        let root = script("a.sh", "unset GONE", Vec::new());
+        assert!(variables(&Spec::default(), None, Some(&root)).is_empty());
+    }
+
+    #[test]
+    fn finds_a_name_that_follows_a_test_or_a_call() {
+        for (syntax, text) in [
+            (Syntax::Cmd, "if defined NAME echo"),
+            (Syntax::Sh, "echo $NAME"),
+            (
+                Syntax::PowerShell,
+                "[Environment]::GetEnvironmentVariable('NAME')",
+            ),
+        ] {
+            assert_eq!(names_in(text, syntax), ["NAME"], "{text}");
+        }
     }
 }
 
