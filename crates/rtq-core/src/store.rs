@@ -905,6 +905,7 @@ pub fn write_replace(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{Spec, State};
 
     #[test]
     fn every_setting_is_listed_and_its_value_can_be_set() {
@@ -1148,6 +1149,320 @@ mod tests {
         assert_eq!(store.last_id(), 7);
         fs::remove_dir_all(store.home).unwrap();
     }
+
+    fn finished(id: u64, after: Option<u64>) -> Task {
+        let mut task = Task::new(
+            id,
+            Spec {
+                after,
+                ..Spec::default()
+            },
+        );
+        task.state = State::Succeeded;
+        task.finished_ms = Some(id);
+        task
+    }
+
+    #[test]
+    fn each_setting_shows_the_value_it_was_given() {
+        let store = scratch("shown-values");
+        let file = store.home.join("some.env").display().to_string();
+        for (key, value) in [
+            ("order", "fifo"),
+            ("order", "shortest"),
+            ("aging", "2.5"),
+            ("web_port", "81"),
+            ("web_refresh_secs", "7"),
+            ("web_log_mb", "3"),
+            ("keep_logs_gb", "4"),
+            ("keep_history", "5"),
+            ("env_file", file.as_str()),
+            ("deny_file", file.as_str()),
+            ("rtq_log_mb", "6"),
+            ("rtq_log_keep", "8"),
+        ] {
+            store.set_config(key, value).unwrap();
+            let settings = store.config().unwrap().settings();
+            let shown = settings.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(shown.value, value, "{key}");
+        }
+        for setting in Config::default().settings() {
+            let choices: &[(&str, &str)] = if setting.key == "order" { ORDERS } else { &[] };
+            assert_eq!(setting.choices, choices, "{}", setting.key);
+        }
+        fs::remove_dir_all(store.home).unwrap();
+    }
+
+    #[test]
+    fn a_setting_takes_only_values_that_make_sense() {
+        let store = scratch("bad-values");
+        for key in ["aging", "web_log_mb", "keep_logs_gb", "rtq_log_mb"] {
+            for bad in ["-1", "inf", "NaN"] {
+                assert!(store.set_config(key, bad).is_err(), "{key} {bad}");
+            }
+            store.set_config(key, "0").unwrap();
+        }
+        for key in ["env_file", "deny_file"] {
+            assert!(store.set_config(key, "relative.txt").is_err(), "{key}");
+            store.set_config(key, "").unwrap();
+        }
+        fs::remove_dir_all(store.home).unwrap();
+    }
+
+    #[test]
+    fn a_config_file_that_cannot_be_read_is_an_error() {
+        let store = scratch("unreadable-config");
+        fs::create_dir(store.config_file()).unwrap();
+        let error = format!("{:#}", store.config().unwrap_err());
+        assert!(error.contains("cannot read"), "{error}");
+        fs::remove_dir_all(store.home).unwrap();
+    }
+
+    #[test]
+    fn a_limit_on_logs_is_in_bytes_and_zero_is_none() {
+        assert_eq!(limit_bytes(0.0), None);
+        assert_eq!(limit_bytes(-1.0), None);
+        assert_eq!(limit_bytes(2.0), Some(2 << 30));
+        assert_eq!(limit_bytes(0.5), Some(1 << 29));
+    }
+
+    #[test]
+    fn a_size_is_said_in_the_largest_unit_it_fills() {
+        for (bytes, said) in [
+            (0, "0 bytes"),
+            (1023, "1023 bytes"),
+            (1 << 10, "1.0 KB"),
+            (3 << 19, "1.5 MB"),
+            (1 << 20, "1.0 MB"),
+            (5 << 30, "5.0 GB"),
+        ] {
+            assert_eq!(size(bytes), said);
+        }
+    }
+
+    #[test]
+    fn the_log_of_rtq_is_rotated_at_the_size_that_is_set() {
+        let limits = |rtq_log_mb| {
+            Config {
+                rtq_log_mb,
+                rtq_log_keep: 3,
+                ..Config::default()
+            }
+            .log_limits()
+        };
+        assert_eq!(limits(2.0).bytes, Some(2 << 20));
+        assert_eq!(limits(0.5).bytes, Some(1 << 19));
+        assert_eq!(limits(0.0).bytes, None);
+        assert_eq!(limits(-1.0).bytes, None);
+        assert_eq!(limits(2.0).keep, 3);
+    }
+
+    #[test]
+    fn a_setting_about_files_says_which_they_are() {
+        let store = Store {
+            home: PathBuf::from("home"),
+        };
+        let home = &store.home;
+        for (key, paths) in [
+            ("web_log_mb", vec![home.join("tasks/<id>/output.log")]),
+            ("keep_logs_gb", vec![home.join("tasks")]),
+            (
+                "keep_history",
+                vec![home.join("history.jsonl"), home.join("parts.jsonl")],
+            ),
+            ("rtq_log_mb", vec![home.join("logs")]),
+            ("rtq_log_keep", vec![home.join("logs")]),
+            ("aging", vec![]),
+        ] {
+            assert_eq!(store.setting_paths(key), paths, "{key}");
+        }
+    }
+
+    #[test]
+    fn what_is_kept_of_a_task_is_read_back_from_its_folder() {
+        let store = scratch("kept");
+        fs::create_dir_all(store.task_dir(1)).unwrap();
+        assert_eq!(store.load_script(1), None);
+        assert_eq!(store.load_env_file(1), None);
+        assert_eq!(store.load_refusal(1), None);
+        assert_eq!(store.load_processes(1), None);
+        assert_eq!(store.load_usage(1), None);
+
+        let script = Script {
+            path: "a.sh".into(),
+            text: Some("echo".into()),
+            note: None,
+            as_now: false,
+            calls: Vec::new(),
+            line: None,
+            own_process: false,
+        };
+        let file = FileCopy {
+            path: "a.env".into(),
+            text: "A=1".into(),
+        };
+        let refusal = Refusal {
+            path: "a.deny".into(),
+            text: None,
+            forced: true,
+            matched: Some(3),
+        };
+        let tree = Tree {
+            unread: 2,
+            ..Tree::default()
+        };
+        let mut usage = Usage::default();
+        usage.cores = 4;
+        store.save_script(1, &script).unwrap();
+        store.save_env_file(1, &file).unwrap();
+        store.save_refusal(1, &refusal).unwrap();
+        store.save_processes(1, &tree).unwrap();
+        store.save_usage(1, &usage).unwrap();
+
+        assert_eq!(store.load_script(1), Some(script));
+        assert_eq!(store.load_env_file(1), Some(file));
+        assert_eq!(store.load_refusal(1), Some(refusal));
+        assert_eq!(store.load_processes(1), Some(tree));
+        assert_eq!(store.load_usage(1), Some(usage));
+        for name in [
+            "script.json",
+            "env_file.json",
+            "refusal.json",
+            "processes.json",
+            "usage.json",
+        ] {
+            assert!(store.task_dir(1).join(name).is_file(), "{name}");
+        }
+        fs::remove_dir_all(store.home).unwrap();
+    }
+
+    #[test]
+    fn the_files_of_the_background_process_are_in_the_home_folder() {
+        let store = Store {
+            home: PathBuf::from("home"),
+        };
+        assert_eq!(store.daemon_file(), store.home.join("daemon.json"));
+        assert_eq!(store.daemon_lock(), store.home.join("daemon.lock"));
+    }
+
+    #[test]
+    fn saved_tasks_are_read_in_the_order_of_their_ids() {
+        let store = scratch("tasks");
+        assert!(store.load_tasks().is_empty());
+        for id in [10, 2] {
+            store.save_task(&finished(id, None)).unwrap();
+        }
+        assert_eq!(store.load_task(2).map(|t| t.id), Some(2));
+        let ids: Vec<u64> = store.load_tasks().iter().map(|t| t.id).collect();
+        assert_eq!(ids, [2, 10]);
+        fs::remove_dir_all(store.home).unwrap();
+    }
+
+    #[test]
+    fn a_task_takes_as_much_disk_as_its_files() {
+        let store = scratch("task-bytes");
+        assert_eq!(store.task_bytes(1), 0);
+        fs::create_dir_all(store.task_dir(1)).unwrap();
+        fs::write(store.log_path(1), [0; 30]).unwrap();
+        fs::write(store.task_dir(1).join("other"), [0; 12]).unwrap();
+        assert_eq!(store.task_bytes(1), 42);
+        fs::remove_dir_all(store.home).unwrap();
+    }
+
+    #[test]
+    fn removing_an_older_task_leaves_the_highest_removed_id_alone() {
+        let store = scratch("last-id");
+        // Written by hand, so that writing it again would show.
+        fs::write(store.home.join("last_id"), "7\n").unwrap();
+        for id in [7, 3] {
+            fs::create_dir_all(store.task_dir(id)).unwrap();
+            store.remove_task(id).unwrap();
+            assert_eq!(read(&store, "last_id"), "7\n");
+        }
+        fs::remove_dir_all(store.home).unwrap();
+    }
+
+    #[test]
+    fn a_lower_limit_on_logs_warns_of_the_finished_tasks_it_deletes() {
+        let store = scratch("log-warning");
+        // The first is kept for the task that waits for it, the other two go.
+        let mut waiting = Task::new(
+            3,
+            Spec {
+                after: Some(1),
+                ..Spec::default()
+            },
+        );
+        waiting.state = State::Queued;
+        for task in [finished(1, None), finished(2, None), waiting] {
+            store.save_task(&task).unwrap();
+            fs::write(store.log_path(task.id), [0; 4096]).unwrap();
+        }
+        let tiny = "0.000001";
+        let bytes = size(store.task_bytes(2));
+        assert_eq!(
+            store.deletion_warning("keep_logs_gb", tiny).unwrap(),
+            Some(format!(
+                "1 finished task and its log, {bytes} in all, will be deleted for good."
+            ))
+        );
+        store.save_task(&finished(4, None)).unwrap();
+        fs::write(store.log_path(4), [0; 4096]).unwrap();
+        let both = size(store.task_bytes(2) + store.task_bytes(4));
+        assert_eq!(
+            store.deletion_warning("keep_logs_gb", tiny).unwrap(),
+            Some(format!(
+                "2 finished tasks and their logs, {both} in all, will be deleted for good."
+            ))
+        );
+        // Nothing more goes than with the setting as it is.
+        assert_eq!(store.deletion_warning("keep_logs_gb", "0").unwrap(), None);
+        store.set_config("keep_logs_gb", tiny).unwrap();
+        for value in [tiny, "1", "0"] {
+            assert_eq!(store.deletion_warning("keep_logs_gb", value).unwrap(), None);
+        }
+        fs::remove_dir_all(store.home).unwrap();
+    }
+
+    #[test]
+    fn keeping_fewer_logs_of_rtq_warns_of_those_it_deletes() {
+        let store = scratch("rtq-log-warning");
+        fs::create_dir_all(store.log_dir()).unwrap();
+        for name in ["rtq.1.log", "rtq.2.log", "rtq.3.log", "rtq.log"] {
+            fs::write(store.log_dir().join(name), "line\n").unwrap();
+        }
+        let warned = |value| store.deletion_warning("rtq_log_keep", value).unwrap();
+        assert_eq!(
+            warned("2").as_deref(),
+            Some("1 older log of rtq will be deleted for good.")
+        );
+        assert_eq!(
+            warned("1").as_deref(),
+            Some("2 older logs of rtq will be deleted for good.")
+        );
+        assert_eq!(warned("3"), None);
+        assert_eq!(warned("0"), None);
+        fs::remove_dir_all(store.home).unwrap();
+    }
+
+    #[test]
+    fn run_times_of_scripts_are_kept_apart_and_counted_once_each() {
+        let store = scratch("parts");
+        assert!(store.history().is_empty());
+        assert_eq!(store.parts().kinds(), 0);
+        let parts = [("a", 3), ("a\truns", 2), ("b", 9)].map(|(k, v)| (k.to_string(), v));
+        store.record_parts(&parts, 1).unwrap();
+        let kept = store.parts();
+        assert!(!kept.is_empty());
+        assert_eq!(kept.len(), 3);
+        assert_eq!(kept.kinds(), 2);
+        assert_eq!(kept.estimate("a"), Some(3));
+        assert_eq!(kept.estimate("a\truns"), Some(2));
+        assert!(store.history().is_empty());
+        assert_eq!(kind_of("a\truns"), "a");
+        assert_eq!(kind_of("b"), "b");
+        fs::remove_dir_all(store.home).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -1158,6 +1473,7 @@ mod properties {
     use proptest::sample::select;
 
     use super::{History, kind_of, tests::scratch};
+    use crate::model::{Spec, Task};
 
     /// What the lines of a file should be after trimming: all those of the
     /// `keep` kinds found first from the end, in the order they were written.
@@ -1244,6 +1560,67 @@ mod properties {
                 Some(secs) => prop_assert!(last.contains(&secs), "{} of {:?}", secs, last),
                 None => prop_assert!(runs.is_empty()),
             }
+        }
+    }
+
+    // These write files too.
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn saved_tasks_are_listed_until_removed_and_no_id_comes_back(
+            ids in proptest::collection::btree_set(1..40u64, 1..10),
+            removed in proptest::collection::vec(any::<proptest::sample::Index>(), 0..10),
+        ) {
+            let store = scratch("task-properties");
+            let mut left: Vec<u64> = ids.iter().copied().collect();
+            for &id in &left {
+                store.save_task(&Task::new(id, Spec::default())).unwrap();
+            }
+            let highest = *left.last().unwrap();
+            for index in removed {
+                if left.is_empty() {
+                    break;
+                }
+                let id = left.remove(index.index(left.len()));
+                store.remove_task(id).unwrap();
+                prop_assert_eq!(store.task_bytes(id), 0);
+            }
+            let listed: Vec<u64> = store.load_tasks().iter().map(|t| t.id).collect();
+            prop_assert_eq!(listed, left);
+            prop_assert_eq!(store.last_id(), highest);
+            fs::remove_dir_all(store.home).unwrap();
+        }
+
+        #[test]
+        fn saving_one_setting_changes_that_one_only(
+            saved in proptest::collection::vec(
+                prop_oneof![
+                    select(&["shortest", "fifo"][..]).prop_map(|v| ("order", v.to_string())),
+                    (0..100u32).prop_map(|v| ("aging", v.to_string())),
+                    any::<u16>().prop_map(|v| ("web_port", v.to_string())),
+                    (2..100u64).prop_map(|v| ("web_refresh_secs", v.to_string())),
+                    (0..100u32).prop_map(|v| ("web_log_mb", v.to_string())),
+                    (0..100u32).prop_map(|v| ("keep_logs_gb", v.to_string())),
+                    any::<u32>().prop_map(|v| ("keep_history", v.to_string())),
+                    (0..100u32).prop_map(|v| ("rtq_log_mb", v.to_string())),
+                    any::<u32>().prop_map(|v| ("rtq_log_keep", v.to_string())),
+                ],
+                1..8,
+            ),
+        ) {
+            let store = scratch("setting-properties");
+            let values = || -> Vec<(&str, String)> {
+                let settings = store.config().unwrap().settings();
+                settings.into_iter().map(|s| (s.key, s.value)).collect()
+            };
+            let mut expected = values();
+            for (key, value) in saved {
+                store.set_config(key, &value).unwrap();
+                expected.iter_mut().find(|(k, _)| *k == key).unwrap().1 = value;
+                prop_assert_eq!(values(), expected.clone());
+            }
+            fs::remove_dir_all(store.home).unwrap();
         }
     }
 }
