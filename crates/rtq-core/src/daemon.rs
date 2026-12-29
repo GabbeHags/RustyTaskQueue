@@ -27,6 +27,7 @@ use crate::processes::{Ask, Tracker, Tree, View};
 use crate::sched::{self, Snapshot};
 use crate::script::{self, Script};
 use crate::store::{self, Config, DaemonInfo, History, Store, write_replace};
+use crate::update;
 use crate::usage::{self, Usage};
 use crate::variables::{self, Variable};
 use rtq_sys::{Change, ProcessTree};
@@ -176,6 +177,73 @@ impl Core {
         let idle = self.running.is_empty() && self.starting.is_none();
         self.stopping.filter(|_| idle && self.unanswered == 0)
     }
+}
+
+/// What a new task brings that is kept in a file of its own.
+pub(crate) struct Kept {
+    env_file: Option<FileCopy>,
+    refusal: Option<Refusal>,
+    estimator_script: Option<Script>,
+}
+
+impl Kept {
+    pub(crate) fn take(spec: &mut Spec) -> Kept {
+        Kept {
+            env_file: spec.env_file.take(),
+            refusal: spec.refusal.take(),
+            estimator_script: spec.estimator_script.take(),
+        }
+    }
+
+    /// Saves what there is. A task is added even if this fails, so that is
+    /// only warned of.
+    pub(crate) fn save(self, store: &Store, id: u64, warn: impl Fn(String)) {
+        if let Some(file) = self.env_file
+            && let Err(e) = store.save_env_file(id, &file)
+        {
+            warn(format!("cannot keep the env file of task {id}: {e:#}"));
+        }
+        if let Some(script) = self.estimator_script
+            && let Err(e) = store.save_estimator_script(id, &script)
+        {
+            warn(format!(
+                "cannot keep the estimator script of task {id}: {e:#}"
+            ));
+        }
+        if let Some(refusal) = self.refusal
+            && let Err(e) = store.save_refusal(id, &refusal)
+        {
+            warn(format!("cannot keep the refusal file of task {id}: {e:#}"));
+        }
+    }
+}
+
+/// The task that is added under `id`, with what rtq expects of it. `script` is
+/// what it runs, as read now.
+pub(crate) fn new_task(
+    id: u64,
+    spec: Spec,
+    script: Option<Script>,
+    history: &History,
+    parts: &History,
+) -> Task {
+    let mut task = Task::new(id, spec);
+    if let Some(script) = script {
+        task.script_estimates = estimate::scripts(&script, &task.spec, parts);
+    }
+    // The first is the task's own script. Nothing at all is no estimate.
+    let sum = task.script_estimates.first().filter(|e| e.ms > 0);
+    let secs = |complete: bool| {
+        sum.filter(|e| e.complete == complete)
+            .map(|e| e.ms.div_ceil(1000))
+    };
+    task.own_estimates = Some(OwnEstimates {
+        estimator_secs: task.spec.estimator_secs.take(),
+        history_secs: history.estimate(&task.spec.key),
+        scripts_secs: secs(true),
+        scripts_at_least_secs: secs(false),
+    });
+    task
 }
 
 /// Keeps rtq from ending until whoever asked it to stop has the answer.
@@ -527,60 +595,24 @@ impl Daemon {
     }
 
     fn submit(&self, mut spec: Spec) -> Result<u64> {
-        let env_file = spec.env_file.take();
-        let refusal = spec.refusal.take();
-        let estimator_script = spec.estimator_script.take();
+        let kept = Kept::take(&mut spec);
         // Read before the queue is locked, as it may be slow.
         let script = script::read(&spec, false);
         let mut core = self.core();
+        // Saved now, it would not be run by this process, and whoever sent it
+        // would not hear of it.
+        if core.ending {
+            bail!(ipc::ENDING);
+        }
         if let Some(after) = spec.after
             && !core.tasks.contains_key(&after)
         {
             bail!("there is no task {after} to wait for");
         }
-        let mut task = Task::new(core.next_id, spec);
-        if let Some(script) = script {
-            task.script_estimates = estimate::scripts(&script, &task.spec, &core.parts);
-        }
-        // The first is the task's own script. Nothing at all is no estimate.
-        let sum = task.script_estimates.first().filter(|e| e.ms > 0);
-        let secs = |complete: bool| {
-            sum.filter(|e| e.complete == complete)
-                .map(|e| e.ms.div_ceil(1000))
-        };
-        task.own_estimates = Some(OwnEstimates {
-            estimator_secs: task.spec.estimator_secs.take(),
-            history_secs: core.history.estimate(&task.spec.key),
-            scripts_secs: secs(true),
-            scripts_at_least_secs: secs(false),
-        });
+        let task = new_task(core.next_id, spec, script, &core.history, &core.parts);
         self.store.save_task(&task)?;
-        // Only for reading, so the task is added even if this fails.
-        if let Some(file) = env_file
-            && let Err(e) = self.store.save_env_file(task.id, &file)
-        {
-            self.warn(&format!(
-                "cannot keep the env file of task {}: {e:#}",
-                task.id
-            ));
-        }
-        if let Some(script) = estimator_script
-            && let Err(e) = self.store.save_estimator_script(task.id, &script)
-        {
-            self.warn(&format!(
-                "cannot keep the estimator script of task {}: {e:#}",
-                task.id
-            ));
-        }
         // Only for reading later, so a task is not turned away over it.
-        if let Some(refusal) = refusal
-            && let Err(e) = self.store.save_refusal(task.id, &refusal)
-        {
-            self.warn(&format!(
-                "cannot keep the refusal file of task {}: {e:#}",
-                task.id
-            ));
-        }
+        kept.save(&self.store, task.id, |warning| self.warn(&warning));
         core.next_id += 1;
         let id = task.id;
         core.tasks.insert(id, task);
@@ -589,6 +621,12 @@ impl Daemon {
         self.end_blocked(&mut core);
         self.changed.notify_all();
         Ok(id)
+    }
+
+    /// Keeps rtq from ending until the value is dropped.
+    fn hold(&self) -> Answering<'_> {
+        self.core().unanswered += 1;
+        Answering(self)
     }
 
     fn cancel(&self, id: u64) -> Result<String> {
@@ -821,6 +859,12 @@ impl Daemon {
     /// task and puts it back at the top of the queue, and `clear` removes the
     /// waiting tasks. It happens once the returned value is dropped.
     pub fn stop(&self, then: Stopping, force: bool, clear: bool) -> Answering<'_> {
+        // One that restarted would not be let start, so it only stops.
+        let then = if update::recorded(&self.store) {
+            Stopping::Stop
+        } else {
+            then
+        };
         let mut core = self.core();
         core.unanswered += 1;
         core.stopping = Some(then);
@@ -909,6 +953,13 @@ impl Daemon {
             Stopping::Restart => ("rtq is restarting", Kind::RtqRestarting),
         };
         self.info(said);
+        // An update is given up some time after rtq stopped, however long the
+        // running task took.
+        if update::recorded(&self.store)
+            && let Err(e) = update::record(&self.store, now_ms())
+        {
+            self.warn(&format!("cannot keep the record of the update: {e:#}"));
+        }
         self.events.send(Event::new(event));
         let _ = std::fs::remove_file(self.store.daemon_file());
         self.events.close(LAST_EVENTS);
@@ -1173,13 +1224,18 @@ fn serve(daemon: Arc<Daemon>, listener: TcpListener, token: String) {
             let Ok(request) = ipc::receive(&stream, &token) else {
                 return;
             };
+            // What keeps rtq from ending before the answer is sent.
             let mut stopping = None;
             let response = match request {
                 Request::Events { since_ms } => return stream_events(&daemon, &stream, since_ms),
                 Request::Ping => Response::Ok,
-                Request::Submit(spec) | Request::SubmitAfter(spec) => daemon
-                    .submit(*spec)
-                    .map_or_else(|e| Response::Error(format!("{e:#}")), Response::Submitted),
+                Request::Submit(spec) | Request::SubmitAfter(spec) => {
+                    // So that a task that is saved is also said to be.
+                    stopping = Some(daemon.hold());
+                    daemon
+                        .submit(*spec)
+                        .map_or_else(|e| Response::Error(format!("{e:#}")), Response::Submitted)
+                }
                 Request::Cancel(id) => daemon
                     .cancel(id)
                     .map_or_else(|e| Response::Error(format!("{e:#}")), Response::Cancelled),
@@ -1268,6 +1324,13 @@ pub fn run(
         std::thread::sleep(Duration::from_millis(50));
     }
     log_panics(&store);
+    // Asked with the lock held, so that what records an update and then finds
+    // the lock free knows that none will start.
+    if update::recent(&store, now_ms()) {
+        bail!(update::NOT_STARTED);
+    }
+    // A forgotten one, which would otherwise count again once rtq stops.
+    update::remove(&store)?;
     // In the background nobody else hears why rtq did not start.
     let logged = Journal::new(store.log_dir());
     let limits = store.config().unwrap_or_default().log_limits();
@@ -2600,6 +2663,45 @@ mod tests {
         let store = home.store();
         std::thread::spawn(move || answer.send(run(store, false, no_web, |_, _| {}).unwrap()));
         assert_eq!(answered.recv_timeout(Duration::from_secs(5)), Ok(false));
+    }
+
+    #[test]
+    fn rtq_does_not_start_during_an_update() {
+        let home = Home::new();
+        update::record(&home.store(), now_ms()).unwrap();
+        let error = run(home.store(), false, no_web, |_, _| {}).unwrap_err();
+        assert_eq!(error.to_string(), update::NOT_STARTED);
+        assert!(!home.store().daemon_file().exists());
+    }
+
+    #[test]
+    fn a_restart_during_an_update_only_stops() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        update::record(&home.store(), now_ms()).unwrap();
+        let answering = daemon.stop(Stopping::Restart, false, false);
+        assert_eq!(daemon.core().stopping, Some(Stopping::Stop));
+        drop(answering);
+    }
+
+    #[test]
+    fn rtq_is_kept_from_ending_while_an_answer_is_held() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        let (first, second) = (daemon.hold(), daemon.hold());
+        assert_eq!(daemon.core().unanswered, 2);
+        drop((first, second));
+        assert_eq!(daemon.core().unanswered, 0);
+    }
+
+    #[test]
+    fn an_ending_rtq_takes_no_task() {
+        let home = Home::new();
+        let daemon = home.daemon();
+        daemon.core().ending = true;
+        let error = daemon.submit(Spec::default()).unwrap_err();
+        assert_eq!(error.to_string(), ipc::ENDING);
+        assert!(home.store().load_tasks().is_empty());
     }
 
     #[test]

@@ -498,6 +498,17 @@ impl Store {
         self.home.join("daemon.lock")
     }
 
+    /// The record that rtq is being updated; see `update`.
+    pub(crate) fn update_file(&self) -> PathBuf {
+        self.home.join("update.json")
+    }
+
+    /// Locked by every command that runs for a while, so that an update can
+    /// tell that none does.
+    pub(crate) fn in_use_lock(&self) -> PathBuf {
+        self.home.join("in_use.lock")
+    }
+
     pub fn save_task(&self, task: &Task) -> Result<()> {
         let dir = self.task_dir(task.id);
         fs::create_dir_all(&dir)?;

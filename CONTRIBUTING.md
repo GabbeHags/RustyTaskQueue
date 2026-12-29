@@ -94,7 +94,8 @@ unless you are testing the tray icon. Run `rtq stop` in that folder when you are
 done.
 
 A running `rtq` locks its program file. Before `cargo install --path .`, run
-`rtq stop`, which waits for the running task and keeps the waiting ones.
+`rtq stop --for-update`, which waits for the running task, keeps the waiting ones
+and keeps `rtq` stopped. Run `rtq start --end-update` afterwards.
 
 ### Mutation testing
 

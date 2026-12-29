@@ -9,10 +9,10 @@ mod report;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::parser::ValueSource;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
-use rtq_core::client::{self, Stopped, SubmitOptions};
+use rtq_core::client::{self, Listened, Stopped, SubmitOptions};
 use rtq_core::daemon;
 use rtq_core::model::{
     HIDDEN, Priority, Resource, State, Stopping, is_secret_name, parse_duration,
@@ -197,7 +197,10 @@ enum Commands {
     },
     /// Print a line of JSON for each thing that happens to the queue, until
     /// stopped
-    #[command(after_help = "Does not start rtq: while it is not running, this waits for it.")]
+    #[command(
+        after_help = "Does not start rtq: while it is not running, this waits for it, unless \
+                      rtq is being updated."
+    )]
     Events,
     /// Open the web page
     Web {
@@ -206,7 +209,11 @@ enum Commands {
         print: bool,
     },
     /// Start the background process (submitting a task also does)
-    Start,
+    Start {
+        /// Say that the update is done or given up, which lets rtq start again
+        #[arg(long)]
+        end_update: bool,
+    },
     /// Stop the background process once the running task has ended
     Stop {
         /// Stop at once: the running task is killed, and runs again first
@@ -218,6 +225,10 @@ enum Commands {
         /// Do not ask before --clear removes tasks
         #[arg(short, long)]
         yes: bool,
+        /// Keep it stopped, for replacing the program: tasks are still added,
+        /// and nothing starts rtq until `rtq start --end-update`
+        #[arg(long)]
+        for_update: bool,
     },
     /// Show the settings, or change one
     Config {
@@ -407,16 +418,67 @@ fn waiting_to_stop(ids: &[u64]) {
     );
 }
 
+/// What `submit`, `run` and `resubmit` say while rtq is being updated.
+fn say_updating(store: &Store, ids: &[u64]) {
+    if client::updating(store) {
+        let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
+        tell!(
+            "rtq: rtq is being updated; task {} runs after the update",
+            ids.join(", ")
+        );
+    }
+}
+
+/// Stops rtq for an update: it stays stopped until `rtq start --end-update`.
+fn stop(store: &Store, force: bool, clear: bool, for_update: bool) -> Result<i32> {
+    if for_update {
+        client::begin_update(store)?;
+    }
+    let stopped = client::stop(store, force, clear, waiting_to_stop);
+    // Nothing is left to update around if it could not be asked to stop.
+    if stopped.is_err() && for_update {
+        client::end_update(store)?;
+    }
+    match stopped? {
+        Stopped::Stopped => say!("rtq stopped"),
+        Stopped::NotRunning => say!("rtq was not running"),
+        Stopped::TakenBack => {
+            tell!("rtq: not stopped; the stop was taken back");
+            return Ok(exit::RTQ);
+        }
+    }
+    if for_update {
+        if !client::wait_for_others(store)? {
+            tell!(
+                "rtq: another rtq command is still running, so the program file may be \
+                 locked until it ends"
+            );
+        }
+        tell!("rtq: `rtq start --end-update` starts it once the update is done");
+    }
+    Ok(0)
+}
+
 fn execute(command: Commands) -> Result<i32> {
     let store = Store::open()?;
+    // Those that stop or start rtq are part of an update; the others are waited
+    // for by it, as they run the program file.
+    match command {
+        Commands::Start { .. } | Commands::Stop { .. } | Commands::Daemon { .. } => {}
+        // Never closed, so that it is held until the process is gone.
+        _ => std::mem::forget(client::in_use(&store)?),
+    }
     match command {
         Commands::Submit { task } => {
-            say!("{}", client::submit(&store, options(task))?);
+            let id = client::submit(&store, options(task))?;
+            say_updating(&store, &[id]);
+            say!("{id}");
         }
         Commands::Run { task, wait } => {
             let id = client::submit(&store, options(task))?;
             // Said first, so the id is known even if the wait is cut off.
             tell!("rtq: added task {id} (`rtq wait {id}` resumes the wait)");
+            say_updating(&store, &[id]);
             return report::wait(&store, &[id], wait_options(wait));
         }
         Commands::Resubmit { id, task } => {
@@ -440,6 +502,7 @@ fn execute(command: Commands) -> Result<i32> {
                     pairs.join(", ")
                 );
             }
+            say_updating(&store, &[done.id]);
             say!("{}", done.id);
         }
         Commands::Wait { ids, any, wait } => {
@@ -486,7 +549,11 @@ fn execute(command: Commands) -> Result<i32> {
             if !snapshot.daemon_running {
                 say!("rtq is not running.");
             }
-            if let Some(stopping) = snapshot.stopping {
+            let updating = client::updating(&store);
+            if updating {
+                say!("rtq is being updated; `rtq start --end-update` ends that.");
+            }
+            if let Some(stopping) = snapshot.stopping.filter(|_| !updating) {
                 let then = match stopping {
                     Stopping::Stop => "stops",
                     Stopping::Restart => "restarts",
@@ -533,10 +600,17 @@ fn execute(command: Commands) -> Result<i32> {
             if !client::is_running(&store) {
                 tell!("rtq: not running; waiting for it");
             }
-            client::events(&store, |event| {
+            let listened = client::events(&store, |event| {
                 say!("{event}");
                 !out::closed()
             })?;
+            if listened == Listened::Updating {
+                tell!(
+                    "rtq: rtq is being updated, so this stops listening; run `rtq events` \
+                     again after the update"
+                );
+                return Ok(exit::RTQ);
+            }
         }
         Commands::Web { print } => {
             let url = client::web_url(&store)?;
@@ -545,8 +619,18 @@ fn execute(command: Commands) -> Result<i32> {
                 client::open_url(&url)?;
             }
         }
-        Commands::Start => {
+        Commands::Start { end_update } => {
+            if end_update {
+                client::end_update(&store)?;
+            }
             if client::is_running(&store) {
+                // A stop that waits for an update is not taken back by the way.
+                if client::updating(&store) {
+                    bail!(
+                        "rtq is being updated and stops once the running task has ended; \
+                         `rtq start --end-update` takes that back"
+                    );
+                }
                 if client::resume(&store)? {
                     say!("rtq goes on; the stop was taken back");
                     return Ok(0);
@@ -559,7 +643,12 @@ fn execute(command: Commands) -> Result<i32> {
                 client::web_url(&store)?
             );
         }
-        Commands::Stop { force, clear, yes } => {
+        Commands::Stop {
+            force,
+            clear,
+            yes,
+            for_update,
+        } => {
             if clear
                 && !force
                 && !yes
@@ -567,14 +656,7 @@ fn execute(command: Commands) -> Result<i32> {
             {
                 return Ok(code);
             }
-            match client::stop(&store, force, clear, waiting_to_stop)? {
-                Stopped::Stopped => say!("rtq stopped"),
-                Stopped::NotRunning => say!("rtq was not running"),
-                Stopped::TakenBack => {
-                    tell!("rtq: not stopped; the stop was taken back");
-                    return Ok(exit::RTQ);
-                }
-            }
+            return stop(&store, force, clear, for_update);
         }
         Commands::Config { action } => {
             if let Some(ConfigAction::Set { key, value, yes }) = action {
