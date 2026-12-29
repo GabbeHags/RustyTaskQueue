@@ -1377,6 +1377,30 @@ mod tests {
     }
 
     #[test]
+    fn the_graph_of_a_chain_keeps_the_scripts_as_they_were() {
+        let home = Home::new();
+        std::fs::write(home.0.join("a.sh"), "make").unwrap();
+        let daemon = home.daemon();
+        let chain = |line: &str| Spec {
+            command: vec!["sh".into(), "-c".into(), line.into()],
+            cwd: home.0.display().to_string(),
+            ..Spec::default()
+        };
+        let spec = chain("sh a.sh && make");
+        add(&daemon, 1, State::Succeeded, spec.clone());
+        daemon.keep_script(1, &spec);
+        std::fs::remove_file(home.0.join("a.sh")).unwrap();
+        let graph = daemon.graph(1).unwrap();
+        assert_eq!(graph.programs.last().unwrap().written, "make");
+        assert!(graph.programs.iter().any(|p| p.script == 1));
+        add(&daemon, 2, State::Queued, chain("a || b"));
+        let refused = daemon.graph(2).unwrap();
+        assert!(refused.note.is_some() && refused.nodes.is_empty());
+        add(&daemon, 3, State::Queued, home.spec("make"));
+        assert!(daemon.graph(3).is_none());
+    }
+
+    #[test]
     fn looks_are_spaced_further_apart_up_to_the_longest() {
         let start = Instant::now();
         let mut pace = Pace::new(start);
