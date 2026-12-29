@@ -179,6 +179,8 @@ pub(crate) fn learned(script: Option<&Script>, tree: &Tree, task: &Task) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::State;
+    use crate::processes::Entry;
 
     fn script(path: &str, text: &str, calls: Vec<Script>) -> Script {
         Script {
@@ -263,6 +265,32 @@ mod tests {
     }
 
     #[test]
+    fn each_script_keeps_its_own_number_of_runs() {
+        let job = job("w/a.cmd");
+        let keys = Keys::new(&spec());
+        let [a, b] =
+            [&job.calls[0], &job.calls[1]].map(|s| keys.script(&s.path, s.text.as_deref()));
+        let times = history(&[
+            (a.clone(), 100),
+            (b.clone(), 10),
+            (runs_of(&a), 3),
+            (runs_of(&b), 0),
+            (program("lint"), 5),
+        ]);
+        assert_eq!(scripts(&job, &spec(), &times)[0].ms, 305);
+    }
+
+    #[test]
+    fn a_program_counts_once_for_each_line_that_runs_it() {
+        let found = scripts(
+            &script("w/job.cmd", "lint\nlint\nlint", Vec::new()),
+            &spec(),
+            &history(&[(program("lint"), 5)]),
+        );
+        assert_eq!(shown(&found), [(15, true)]);
+    }
+
+    #[test]
     fn what_cannot_be_read_off_a_script_leaves_it_unknown() {
         for line in ["for %%f in (*) do cargo test", "start x", "cargo %FLAGS%"] {
             let found = scripts(
@@ -274,6 +302,84 @@ mod tests {
         }
         let labels = script("w/job.cmd", ":again\nset X=%Y%\ngoto :eof", Vec::new());
         assert!(scripts(&labels, &spec(), &History::default())[0].complete);
+    }
+
+    /// Each process as parent, command, start and end. The first is the task.
+    fn tree(processes: &[(Option<usize>, &str, u64, u64)]) -> Tree {
+        let processes = processes
+            .iter()
+            .map(|&(parent, command, started_ms, ended_ms)| Entry {
+                pid: 1,
+                parent,
+                name: graph::program(command.split(' ').next().unwrap()),
+                command: command.into(),
+                started_ms,
+                ended_ms: Some(ended_ms),
+                left_running: false,
+            })
+            .collect();
+        Tree {
+            processes,
+            ..Tree::default()
+        }
+    }
+
+    #[test]
+    fn a_task_teaches_the_times_of_its_programs_and_scripts() {
+        let tool = script("w/tool.ps1", "cargo doc", Vec::new());
+        let job = script(
+            "w/job.cmd",
+            "call build.cmd\ncall test.cmd\ncall never.cmd",
+            vec![
+                script("w/build.cmd", "cargo build", Vec::new()),
+                // Seen only through what it calls, so its runs cannot be told.
+                script("w/test.cmd", "powershell -File tool.ps1", vec![tool]),
+                script("w/never.cmd", "cargo clippy", Vec::new()),
+            ],
+        );
+        let tree = tree(&[
+            (None, "cmd /c job.cmd", 0, 100),
+            (Some(0), "cargo build", 10, 30),
+            (Some(0), "cargo build", 40, 60),
+            (Some(0), "powershell -File tool.ps1", 60, 90),
+            (Some(3), "cargo doc", 70, 80),
+        ]);
+        let mut task = Task::new(1, spec());
+        task.state = State::Succeeded;
+        task.started_ms = Some(0);
+        task.finished_ms = Some(100);
+
+        let keys = Keys::new(&spec());
+        let of = |s: &Script| keys.script(&s.path, s.text.as_deref());
+        let [build, test, never] = [&job.calls[0], &job.calls[1], &job.calls[2]];
+        let tool = &test.calls[0];
+        let programs = [
+            (program("cargo build"), 20),
+            (program("cargo build"), 20),
+            (program("cargo doc"), 10),
+        ];
+        let expected = [
+            // The task's own script has no number of runs.
+            (of(&job), 100),
+            (runs_of(&of(build)), 2),
+            (of(build), 20),
+            (runs_of(&of(tool)), 1),
+            (of(tool), 30),
+            (runs_of(&of(never)), 0),
+        ];
+        assert_eq!(
+            learned(Some(&job), &tree, &task),
+            [&programs[..], &expected[..]].concat()
+        );
+        assert_eq!(learned(None, &tree, &task), programs);
+    }
+
+    /// The hashes are saved, so these are the published values of FNV-1a.
+    #[test]
+    fn a_hash_stays_what_it_was() {
+        assert_eq!(hash(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(hash("a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(hash("foobar"), 0x8594_4171_f739_67e8);
     }
 
     #[test]
