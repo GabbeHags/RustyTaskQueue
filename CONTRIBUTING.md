@@ -156,7 +156,7 @@ to code that one system compiles (`unix.rs`, `unix/`, `windows.rs`, `windows/`),
 with or without documentation, is built on both systems and tested on that one
 alone.
 
-When `main` changes the workflows, `.github/scripts/`, `scripts/`, `.cargo/`, a `Cargo.toml` or
+When `main` changes the workflows, `.github/actions/`, `.github/scripts/`, `scripts/`, `.cargo/`, a `Cargo.toml` or
 `Cargo.lock`, the runs
 going on for open pull requests into it are cancelled, and `checks` is run again
 where it had passed and fails. Rebase on `main` to test it with the new files.

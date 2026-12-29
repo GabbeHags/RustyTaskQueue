@@ -1,0 +1,38 @@
+# Installs the newest stable Rust, with clippy and rustfmt. The machines of
+# GitHub often hold an older one for some days after a release, and every job
+# would download the new one: it is cached for that time. When the machine holds
+# the newest, there is nothing to download, and nothing is cached.
+name: install Rust
+inputs:
+  save:
+    description: Whether to save the toolchain when it was not in the cache.
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - name: which Rust is needed?
+      id: rust
+      shell: bash
+      run: .github/scripts/rust-version.sh
+    - name: restore the toolchain
+      id: cache
+      if: steps.rust.outputs.cached == 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ${{ steps.rust.outputs.home }}/toolchains/${{ steps.rust.outputs.toolchain }}-*
+          ${{ steps.rust.outputs.home }}/update-hashes/${{ steps.rust.outputs.toolchain }}-*
+        key: rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.toolchain }}
+    - name: install Rust
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+      with:
+        toolchain: ${{ steps.rust.outputs.toolchain }}
+        components: clippy,rustfmt
+    - name: save the toolchain
+      if: inputs.save == 'true' && steps.rust.outputs.cached == 'true' && steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          ${{ steps.rust.outputs.home }}/toolchains/${{ steps.rust.outputs.toolchain }}-*
+          ${{ steps.rust.outputs.home }}/update-hashes/${{ steps.rust.outputs.toolchain }}-*
+        key: rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.toolchain }}
