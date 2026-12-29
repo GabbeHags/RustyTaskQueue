@@ -59,3 +59,6 @@ pub(crate) fn with_native_separators(line: &str) -> String {
 pub(crate) fn keep_private(folder: &Path) -> io::Result<()> {
     fs::set_permissions(folder, fs::Permissions::from_mode(0o700))
 }
+
+#[cfg(test)]
+mod tests;

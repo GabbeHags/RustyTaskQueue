@@ -2736,3 +2736,50 @@ fn the_web_page_follows_rtqs_own_log_over_rotations() {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn the_queue_folder_is_closed_to_other_users() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let rtq = Rtq::new("private");
+    std::fs::set_permissions(&rtq.home, std::fs::Permissions::from_mode(0o755)).unwrap();
+    rtq.ok(&["run", "--shell", "echo secret"]);
+    let mode = std::fs::metadata(&rtq.home).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+}
+
+/// Ctrl-C and a closing terminal signal a whole process group, which must not
+/// take the background process or its tasks with it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_task_keeps_running_when_the_group_of_its_submitter_is_killed() {
+    use std::os::unix::process::CommandExt;
+
+    let rtq = Rtq::new("group");
+    let mut submit = Command::new("sh");
+    // The shell stays in its group until the whole group is killed.
+    submit
+        .args(["-c", "\"$0\" submit --shell 'sleep 30'; sleep 30"])
+        .arg(env!("CARGO_BIN_EXE_rtq"))
+        .current_dir(&rtq.home)
+        .env("RTQ_HOME", &rtq.home)
+        .env("RTQ_NO_TRAY", "1")
+        .stdout(Stdio::piped())
+        .process_group(0);
+    let mut shell = submit.spawn().unwrap();
+    let mut id = String::new();
+    BufReader::new(shell.stdout.take().unwrap())
+        .read_line(&mut id)
+        .unwrap();
+    let id = id.trim();
+    rtq.until(id, "running");
+
+    let kill = format!("kill -KILL -{}", shell.id());
+    let killed = Command::new("sh").args(["-c", &kill]).status().unwrap();
+    assert!(killed.success());
+    shell.wait().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(rtq.state(id), "running");
+    rtq.ok(&["cancel", id]);
+}
