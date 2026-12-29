@@ -184,6 +184,21 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Find tasks, finished ones too, by words that may be misspelled
+    #[command(
+        after_help = "Every word has to be in the name, command, branch or folder of a task. \
+                      The closest matches come first. Put a word that starts with a dash after `--`."
+    )]
+    Search {
+        /// What to look for
+        #[arg(required = true)]
+        words: Vec<String>,
+        /// The most tasks to show
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// Print a task's output
     Logs {
         id: u64,
@@ -616,6 +631,25 @@ fn execute(command: Commands) -> Result<i32> {
                 .filter(|v| v.state != State::Queued)
             {
                 say!("{}", report::list_line(view, None));
+            }
+        }
+        Commands::Search { words, limit, json } => {
+            let query = words.join(" ");
+            let (snapshot, ids) = client::search(&store, &query, limit)?;
+            let found = ids.iter().filter_map(|&id| snapshot.find(id));
+            if json {
+                say!(
+                    "{}",
+                    serde_json::to_string_pretty(&found.collect::<Vec<_>>())?
+                );
+                return Ok(0);
+            }
+            if ids.is_empty() {
+                say!("No task matches {query:?}.");
+            }
+            for view in found {
+                let place = client::position(&snapshot, view.id);
+                say!("{}", report::list_line(view, place));
             }
         }
         Commands::Logs { id, tail } => {

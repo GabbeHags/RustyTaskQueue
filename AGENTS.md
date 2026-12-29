@@ -70,6 +70,7 @@ run the real program are in `tests/cli.rs`.
 | `calls.rs` | The scripts that a script calls |
 | `wrappers.rs` | What `start`, `nohup` and the like run, and where an `if` ends |
 | `processes.rs` | The tree of processes a task has started |
+| `search.rs` | Finding tasks by words that may be misspelled. No side effects |
 | `variables.rs` | Which variables `rtq` and a task's scripts change or use. No side effects |
 | `usage.rs` | What a task used of the CPU, memory and GPUs over time |
 | `graph.rs` | How far a task has got through its scripts. No side effects |

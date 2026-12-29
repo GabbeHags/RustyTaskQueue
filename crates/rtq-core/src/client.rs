@@ -24,6 +24,7 @@ use crate::platform::{PATH_LIST_SEPARATOR, same_name, url_opener};
 use crate::project;
 use crate::sched::{self, Snapshot};
 use crate::script;
+use crate::search;
 use crate::store::{CONFIG_VERSION, DaemonInfo, Store};
 use crate::update;
 
@@ -907,6 +908,19 @@ pub fn snapshot(store: &Store, ids: &[u64], finished: usize) -> Result<Snapshot>
     Ok(sched::snapshot(
         &tasks, &history, &config, log_of, now, finished, ids,
     ))
+}
+
+/// The tasks that match `query`, the closest first and at most `limit` of them,
+/// with the queue they are in. The matching is done here, on the task files, so
+/// that a long history does not have to be sent over at once.
+pub fn search(store: &Store, query: &str, limit: usize) -> Result<(Snapshot, Vec<u64>)> {
+    let tasks = store.load_tasks();
+    let mut ids = search::find(query, &tasks);
+    ids.truncate(limit);
+    let snapshot = snapshot(store, &ids, 0)?;
+    // One may have been deleted in between.
+    ids.retain(|&id| snapshot.find(id).is_some());
+    Ok((snapshot, ids))
 }
 
 fn ask_snapshot(

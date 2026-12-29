@@ -30,6 +30,7 @@ pub mod programs;
 mod project;
 pub mod sched;
 pub mod script;
+mod search;
 pub mod store;
 #[cfg(test)]
 mod testing;
