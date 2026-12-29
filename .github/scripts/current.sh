@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Usage: current.sh <commit> <main>
+#
+# Succeeds when <commit> holds the last change that <main> made to the files
+# that say how a change is built and checked. CI asks it two things: whether a pull request
+# was tested with the checks of today, and whether a push to main changed them.
+set -euo pipefail
+
+# The workflows, what they run, and the settings of cargo: the manifests with
+# the dependencies, lints and build profiles, the lock file and `.cargo/`.
+paths=(.github/workflows .github/scripts scripts .cargo ':(glob)**/Cargo.toml' Cargo.lock)
+
+# Along the first parents, so that a merge commit counts as the change, and not
+# the commits it brought in.
+last=$(git log --first-parent -1 --format=%H "$2" -- "${paths[@]}")
+[ -z "$last" ] || git merge-base --is-ancestor "$last" "$1"

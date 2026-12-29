@@ -2,7 +2,8 @@
 # main requires the job `checks`, so it runs on every pull request. Building and
 # testing are left out when only documentation changed, and after a merge when
 # what landed on main was already tested. When only code for one system changed,
-# both are still built, and only that system runs the tests.
+# both are still built, and only that system runs the tests. When the files of CI
+# or of cargo change on main, the open pull requests have to run it again.
 # Also the text of the badge in the README.
 name: checks
 on:
@@ -184,11 +185,55 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
+      # HEAD is the pull request merged into its base as it was when the run
+      # started, and a re-run keeps it. The history of main is fetched as it is
+      # now.
+      - if: github.event_name == 'pull_request'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - name: tested with the CI and Cargo files of main?
+        if: github.event_name == 'pull_request'
+        run: |
+          .github/scripts/current.sh HEAD origin/main || {
+            echo "::error::The CI or Cargo files on main changed after this run. Rebase on main."
+            exit 1
+          }
       - run: test "$LINUX $WINDOWS" = "success success" || test "$SKIP $LINUX $WINDOWS" = "true skipped skipped"
         env:
           LINUX: ${{ needs.test-linux.result }}
           WINDOWS: ${{ needs.test-windows.result }}
           SKIP: ${{ needs.tested.outputs.skip }}
+
+  # A check that passed stays passed when main moves on, so after a change to the
+  # files of CI or cargo the runs going on are cancelled and it is asked for again, and
+  # then fails: see .github/scripts/recheck.sh.
+  recheck:
+    name: recheck open pull requests
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BEFORE: ${{ github.event.before }}
+        # The push changed them when what main was before it lacks their last
+        # change.
+        run: |
+          if .github/scripts/current.sh "$BEFORE" HEAD; then
+            echo "The CI and Cargo files are as they were."
+          else
+            .github/scripts/recheck.sh
+          fi
 
   # Mutation tests of the lines a pull request changes: see CONTRIBUTING.md. The
   # `mutants` job at the end is their result, apart from `checks` above, so that
