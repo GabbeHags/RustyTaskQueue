@@ -4,8 +4,8 @@
 # Fails, naming each one, when a job that `checks` needs did not pass. A job
 # passes by succeeding, or by being skipped when it was not needed.
 #
-# Needs RESULTS, the `needs` of the job as JSON, and SKIP and ONLY, what the job
-# `tested` said.
+# Needs RESULTS, the `needs` of the job as JSON, and SKIP, ONLY and LICENCES,
+# what the job `tested` said.
 set -euo pipefail
 
 results=$(jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<< "$RESULTS")
@@ -16,6 +16,13 @@ while read -r job result; do
     # Only a pull request has commits to check, and there they must pass.
     "commits skipped")
       [ "$GITHUB_EVENT_NAME" = push ] && continue
+      echo "::error::$job: $result"
+      failed=1
+      continue
+      ;;
+    # Only a pull request that changes what the notices are made from.
+    "licences skipped")
+      [ "$GITHUB_EVENT_NAME" = push ] || [ "$LICENCES" != true ] && continue
       echo "::error::$job: $result"
       failed=1
       continue

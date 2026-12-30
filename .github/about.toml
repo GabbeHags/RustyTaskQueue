@@ -1,0 +1,14 @@
+# What the licence notices of a release are made from, with cargo-about: see
+# .github/scripts/notices.sh. A dependency with a licence that is not here fails
+# CI, so that someone looks at it before it is in a release.
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "ISC",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# The crates of rtq itself, under its own LICENSE.
+private = { ignore = true }
