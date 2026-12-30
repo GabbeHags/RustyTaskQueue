@@ -156,7 +156,7 @@ out of turn, a command fails, `rtq check` finds a problem, or rtq's log has a
 warning or an error.
 
 To run it by hand with any two programs, built from different commits, you need
-bash (Git Bash on Windows), curl and Python 3:
+bash (Git Bash on Windows) and Python 3:
 
 ```sh
 .github/scripts/update-check.sh <old program> <new program>

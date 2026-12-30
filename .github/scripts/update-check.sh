@@ -8,7 +8,7 @@
 # The steps are a fixed set and random ones made from the seed, which is printed.
 # Without a seed, the fixed seeds run and then a new one. Everything is in a
 # temporary folder, so the queue, settings and tray icon of whoever runs it are
-# left alone. Needs curl and Python 3.
+# left alone. Needs Python 3.
 #
 # OLD_RELEASE is the tag of the release that the old program is, if it is one:
 # the faults in ../update-known-faults are for that release.
