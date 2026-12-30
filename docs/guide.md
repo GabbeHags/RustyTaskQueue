@@ -488,6 +488,7 @@ which has all the numbers.
 | `rtq web [--print]` | Open the queue page, or only print its address |
 | `rtq start [--end-update]` | Start the background process |
 | `rtq update [--dev]` | [Install the latest release](#updating-rtq), or the newest code on `main`, once the running task has ended |
+| `rtq check [--json]` | [List what `rtq` cannot read](#checking-the-queue-folder) of its folder |
 | `rtq stop [--force] [--clear] [--yes] [--for-update]` | [Stop the background process](#stopping-restarting-and-crashes) once the running task has ended |
 | `rtq config` | Show the settings, each with a description |
 | `rtq config set <key> <value> [--yes]` | Change a setting |
@@ -1080,10 +1081,13 @@ Both update in the same way:
    [Rust and a linker](install.md#build-from-source) but no copy of the
    repository. The queue keeps running meanwhile, and a build that fails changes
    nothing.
-2. It waits for the running task to finish. No other task starts, and `rtq` then
+2. The new program [checks](#checking-the-queue-folder) a copy of the queue, so
+   that one that cannot read it is refused while `rtq` still runs.
+3. It waits for the running task to finish. No other task starts, and `rtq` then
    stops.
-3. It tries the new program on a copy of the queue, which shows that it starts.
-4. It puts the new program in place of the one you ran, and starts it. Once it
+4. It tries the new program on a copy of the queue, which checks it again and
+   shows that it starts.
+5. It puts the new program in place of the one you ran, and starts it. Once it
    answers as the new version, the waiting tasks run.
 
 When the program is already built from the commit of the release, or with `--dev`
@@ -1091,6 +1095,13 @@ from the newest one, nothing is built. A
 replacement that fails leaves the old version in place and running. The old
 program is left beside the new one, as `rtq.old.exe` on Windows and `rtq.old`
 elsewhere, and the next update removes it.
+
+The new version is not installed when there is something that the old one can
+read and it cannot, such as a task or the run time history. The message names each
+such thing, and the old version stays and runs on. What the old version cannot
+read either does not stop an update, so one damaged file does not block updates
+for good. The settings are the exception: no `rtq` starts with a `config.toml`
+that it cannot read, so fix that first.
 
 While `rtq` waits for the running task, the update is
 [recorded as below](#while-rtq-is-being-updated). To give it up, press Ctrl+C and
@@ -1153,6 +1164,23 @@ While the record stands, from the moment `rtq` is asked to stop:
 If the update fails or you give it up, run `rtq start --end-update` too. A
 forgotten one runs out an hour after `rtq` stopped, and the next command that
 starts `rtq` then does.
+
+## Checking the queue folder
+
+```powershell
+rtq check
+```
+
+`rtq check` reads the settings, every task with the files that belong to it, and
+the run time history. It lists each thing that it cannot read and why, and then
+ends with exit code 121. Elsewhere `rtq` leaves such a thing out and carries on,
+with a warning in [its own log](#rtqs-own-log), so this is how to find out what
+is missing. It changes nothing, starts nothing, works while `rtq` is running, and
+shows no command line, variable or task output. A task's `output.log` is not
+read, as any content is fine for it.
+
+`--json` prints the same as `{"problems":[...]}`, each with its `file` in the
+queue folder, the `line` in a file of one entry a line, and `why`.
 
 ## Logs, history and files
 

@@ -116,6 +116,42 @@ pub enum Unreadable {
     Damaged { path: PathBuf, why: String },
 }
 
+impl Unreadable {
+    /// What is wrong, for where the file is named already.
+    pub(crate) fn why(&self) -> String {
+        match self {
+            Unreadable::Newer {
+                path,
+                version,
+                supported,
+            } => {
+                let supported = versions(*supported);
+                let what = match is_settings(path) {
+                    true => "config version",
+                    false => "format version",
+                };
+                format!(
+                    "{what} {version} is not supported: rtq {} supports {supported}",
+                    crate::VERSION
+                )
+            }
+            Unreadable::Damaged { why, .. } => why.clone(),
+        }
+    }
+}
+
+/// The versions up to `latest`, in words.
+fn versions(latest: u32) -> String {
+    match latest {
+        1 => "version 1".into(),
+        latest => format!("versions 1 to {latest}"),
+    }
+}
+
+fn is_settings(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "config.toml")
+}
+
 impl fmt::Display for Unreadable {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -124,12 +160,8 @@ impl fmt::Display for Unreadable {
                 version,
                 supported,
             } => {
-                let supported = match supported {
-                    1 => "version 1".into(),
-                    latest => format!("versions 1 to {latest}"),
-                };
-                let config = path.file_name().is_some_and(|name| name == "config.toml");
-                let (what, then) = match config {
+                let supported = versions(*supported);
+                let (what, then) = match is_settings(path) {
                     true => ("config version", "Update rtq, or restore a backup."),
                     false => ("format version", "It needs a newer rtq."),
                 };
