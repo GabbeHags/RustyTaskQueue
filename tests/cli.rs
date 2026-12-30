@@ -3186,6 +3186,9 @@ fn whatever_is_done_during_an_update_starts_nothing_and_loses_no_task() {
             // One that waits for a cancelled task is cancelled with it.
             let mut waiting: Vec<(String, Option<String>)> = Vec::new();
             let mut cancelled: Vec<String> = Vec::new();
+            // Those that are part of a chain, also when the rest of it has been
+            // cancelled.
+            let mut chained: Vec<String> = Vec::new();
             let mut next = 2;
             let line = "echo ran";
             for step in steps {
@@ -3218,6 +3221,7 @@ fn whatever_is_done_during_an_update_starts_nothing_and_loses_no_task() {
                             continue;
                         };
                         let id = rtq.ok(&["submit", "--after", &first, "--shell", line]);
+                        chained.extend([first.clone(), id.clone()]);
                         waiting.push((id, Some(first)));
                         next += 1;
                     }
@@ -3236,14 +3240,9 @@ fn whatever_is_done_during_an_update_starts_nothing_and_loses_no_task() {
                     }
                     Do::Resubmit(i) => {
                         // One that is part of a chain brings the rest with it.
-                        let chained = |id: &str| {
-                            waiting.iter().any(|(other, after)| {
-                                after.as_deref() == Some(id) || (other == id && after.is_some())
-                            })
-                        };
                         let alone: Vec<(String, Option<String>)> = waiting
                             .iter()
-                            .filter(|(id, _)| !chained(id))
+                            .filter(|(id, _)| !chained.contains(id))
                             .cloned()
                             .collect();
                         let Some(id) = pick(i, &alone) else {
