@@ -32,7 +32,8 @@ jobs:
   # branch that already contained main does that. Anything less certain than
   # either is tested. It also says when the tests of one system are enough: a
   # file in `unix.rs`, `unix/`, `windows.rs` or `windows/` is compiled for that
-  # system alone.
+  # system alone. A push to main leaves tests out only when `checks` passed on
+  # what main was before it.
   tested:
     name: plan what to test
     if: ${{ !github.event.pull_request.draft }}
@@ -40,6 +41,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       actions: read
+      checks: read
       contents: read
       pull-requests: read
     outputs:
@@ -52,15 +54,26 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 2
+      - name: did the checks pass before this push?
+        id: before
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BEFORE: ${{ github.event.before }}
+        run: .github/scripts/before-passed.sh
+
+      # Saying nothing, as when left out, has everything tested.
       - name: which files changed?
         id: code
+        if: github.event_name != 'push' || steps.before.outputs.passed == 'true'
         env:
           BEFORE: ${{ github.event.before }}
         run: .github/scripts/changed.sh
 
       - name: did the pull request already test this?
         id: find
-        if: github.event_name == 'push' && steps.code.outputs.skip != 'true'
+        if: steps.before.outputs.passed == 'true' && steps.code.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}

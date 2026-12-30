@@ -231,6 +231,10 @@ to code that one system compiles (`unix.rs`, `unix/`, `windows.rs`, `windows/`),
 with or without documentation, is built on both systems and tested on that one
 alone.
 
+A push to `main` leaves tests out only when `checks` passed on what `main` was
+before it. When that commit failed, or is still being tested, the new one is
+tested in full on both systems.
+
 When `main` changes the workflows, `.github/actions/`, `.github/scripts/`, `scripts/`, `.cargo/`, `.config/`, a `Cargo.toml` or
 `Cargo.lock`, the runs
 going on for open pull requests into it are cancelled, and `checks` is run again
