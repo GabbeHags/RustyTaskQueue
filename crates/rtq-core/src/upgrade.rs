@@ -874,6 +874,26 @@ mod tests {
     }
 
     #[test]
+    fn only_the_same_thing_damaged_before_lets_an_update_on() {
+        let at = |file: &str, line, why: &str| Problem {
+            file: file.into(),
+            line,
+            why: why.into(),
+        };
+        let old = [at("history.jsonl", Some(1), "old words")];
+        assert!(refuse(&old, &[at("history.jsonl", Some(1), "new words")]).is_ok());
+        for new in [
+            at("history.jsonl", Some(2), "old words"),
+            at("parts.jsonl", Some(1), "old words"),
+        ] {
+            assert!(refuse(&old, std::slice::from_ref(&new)).is_err(), "{new:?}");
+        }
+        // No rtq starts without its settings, so those stop it all the same.
+        let settings = [at("config.toml", None, "bad")];
+        assert!(refuse(&settings, &settings).is_err());
+    }
+
+    #[test]
     fn only_so_many_of_what_stops_an_update_are_named() {
         let new: Vec<Problem> = (1..=12)
             .map(|line| Problem {
