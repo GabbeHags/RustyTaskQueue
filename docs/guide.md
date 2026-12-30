@@ -248,10 +248,10 @@ start before that one has ended. `list`, `status` and the web page say which tha
 is, also once the task has started or ended.
 
 Tasks tied this way are a chain. On the web page a line beside the cards joins
-them, one color for each chain. Point at a card or a line, or move to it with
-the keyboard, to highlight the whole chain. Each card names the task it comes
-after and those that come after it, and a line to a task that is not on the page
-ends with its number. A narrow window has no lines, only the numbers.
+those that are running or waiting, one color for each chain. No line goes to a
+finished task. Point at a card or a line, or move to it with the keyboard, to
+highlight the whole chain. Each card names the task it comes after and those
+that come after it. A narrow window has no lines, only the numbers.
 
 When the task it waits for fails, is cancelled or is interrupted, the waiting task
 ends as `cancelled` without running, and so do those that wait for it. Its note
