@@ -34,7 +34,6 @@
   #ties path { fill: none; stroke: var(--chain); stroke-width: 2; }
   /* Wider than it looks, so that it is easy to point at. */
   #ties path.hit { stroke: transparent; stroke-width: 10; }
-  #ties text { fill: var(--chain); font-size: .75rem; pointer-events: auto; }
   #ties g.lit path:not(.hit) { stroke-width: 4; }
   #ties g:focus { outline: none; }
   #ties g:focus-visible path:not(.hit) { stroke-width: 5; }
@@ -336,12 +335,13 @@ $('page-queue').addEventListener('focusout', event => { focused = chainOf(event.
 // changes, or the one with the focus would lose it every second.
 let tied = '';
 
-// Joins each card to the one it waits for. A task of a chain that has no card
-// is a line that ends with its number.
+// Joins each running or waiting card to the one it waits for. No line goes into
+// the finished list: the numbers on the cards say what ran before.
 function tie() {
   const page = $('page-queue');
   if (page.hidden) return;
   const cards = new Map();
+  const chained = new Set();
   // Search results are in another order, so lines between them would cross
   // without telling anything.
   for (const c of $('results').hidden ? $('lists').querySelectorAll('.card') : []) {
@@ -351,7 +351,9 @@ function tie() {
       c.classList.remove('lit');
       continue;
     }
-    cards.set(t.id, c);
+    // A finished card is still lit with the rest of its chain.
+    chained.add(t.chain);
+    if (!c.closest('#finished')) cards.set(t.id, c);
     c.dataset.chain = t.chain;
     c.style.setProperty('--chain', color(t.chain));
   }
@@ -360,27 +362,20 @@ function tie() {
   const middle = c => Math.round(c.getBoundingClientRect().top - origin.top + 18);
   for (const [id, c] of cards) {
     const t = ties.get(id);
-    if (!chains.has(t.chain)) chains.set(t.chain, { ids: [], lines: [], stubs: [] });
+    if (!cards.has(t.after)) continue;
+    if (!chains.has(t.chain)) chains.set(t.chain, { ids: new Set(), lines: [] });
     const chain = chains.get(t.chain);
-    const y = middle(c);
-    chain.ids.push(id);
-    // An older task is further down among the finished ones, a newer one up.
-    if (t.after !== null) {
-      if (cards.has(t.after)) chain.lines.push([middle(cards.get(t.after)), y]);
-      else chain.stubs.push({ id: t.after, from: y, to: y + 22 });
-    }
-    for (const later of t.followers) {
-      if (!cards.has(later)) chain.stubs.push({ id: later, from: y, to: y - 14 });
-    }
+    chain.ids.add(t.after).add(id);
+    chain.lines.push([middle(cards.get(t.after)), middle(c)]);
   }
-  for (const id of colors.keys()) if (!chains.has(id)) colors.delete(id);
+  for (const id of colors.keys()) if (!chained.has(id)) colors.delete(id);
 
   // Each chain keeps its own distance from the cards wherever it runs beside
   // another, so that lines which cross can be told apart.
   const spans = [...chains].map(([id, chain]) => {
-    const ys = [...chain.lines.flat(), ...chain.stubs.flatMap(s => [s.from, s.to])];
+    const ys = chain.lines.flat();
     return { id, chain, top: Math.min(...ys), bottom: Math.max(...ys) };
-  }).filter(s => s.chain.lines.length || s.chain.stubs.length).sort((a, b) => a.top - b.top);
+  }).sort((a, b) => a.top - b.top);
   const lanes = [];
   for (const s of spans) {
     let lane = lanes.findIndex(bottom => bottom + 8 < s.top);
@@ -389,10 +384,10 @@ function tie() {
     s.lane = lane;
   }
   const step = Math.min(12, 96 / Math.max(1, lanes.length));
-  const width = spans.length ? Math.round(16 + lanes.length * step + (spans.some(s => s.chain.stubs.length) ? 34 : 0)) : 0;
+  const width = spans.length ? Math.round(16 + lanes.length * step) : 0;
   page.style.setProperty('--gutter', width ? width + 'px' : '0px');
 
-  const drawn = JSON.stringify([width, spans.map(s => [s.id, s.lane, s.chain])]);
+  const drawn = JSON.stringify([width, spans.map(s => [s.id, s.lane, [...s.chain.ids], s.chain.lines])]);
   if (drawn === tied) return light();
   tied = drawn;
   const layer = $('ties');
@@ -400,7 +395,7 @@ function tie() {
   layer.setAttribute('width', width);
   layer.setAttribute('height', Math.max(0, ...spans.map(s => s.bottom + 8)));
   layer.replaceChildren(...spans.map(({ id, chain, lane }) => {
-    const names = 'Chain of tasks ' + [...new Set(chain.ids.concat(chain.stubs.map(s => s.id)))]
+    const names = 'Chain of tasks ' + [...chain.ids]
       .sort((a, b) => a - b).map(n => '#' + n).join(', ');
     const group = svg('g', { 'data-chain': id, tabindex: 0, role: 'img', 'aria-label': names });
     group.style.setProperty('--chain', color(id));
@@ -410,12 +405,6 @@ function tie() {
     const bend = out / 0.75;
     const line = d => group.append(svg('path', { d }), svg('path', { d, class: 'hit' }));
     for (const [a, b] of chain.lines) line(`M0 ${a} C${bend} ${a} ${bend} ${b} 0 ${b}`);
-    for (const { id: other, from, to } of chain.stubs) {
-      line(`M0 ${from} C${out} ${from} ${out} ${from} ${out} ${to}`);
-      const number = svg('a', { href: '#task/' + other });
-      number.append(svg('text', { x: out - 6, y: to > from ? to + 11 : to - 3 }, '#' + other));
-      group.append(number);
-    }
     return group;
   }));
   if (had) layer.querySelector('[data-chain="' + had + '"]')?.focus();
@@ -466,7 +455,7 @@ async function fillFinished(q) {
     fill('finished', q.finished, 'Nothing has finished yet.');
     return tie();
   }
-  // A task added after a finished one ties that one too.
+  // A task added after a finished one changes the note on that one too.
   const key = [q.finished_total, q.finished[0]?.id, ...q.running.concat(q.waiting).map(t => t.after)].join();
   if (key === allShown) return;
   const all = await (await fetch('/api/finished', { cache: 'no-store' })).json();
