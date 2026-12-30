@@ -2696,8 +2696,9 @@ fn an_unsupported_config_version_leaves_a_way_out() {
     let shown = rtq.ok(&["config"]);
     assert!(shown.lines().any(|line| line == "version = 1"), "{shown}");
 
-    let id = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
-    let waiting = rtq.ok(&["submit", "--shell", &sleep_command(30)]);
+    // `rtq stop` below waits for this one to end.
+    let id = rtq.ok(&["submit", "--shell", &sleep_command(10)]);
+    let waiting = rtq.ok(&["submit", "--shell", &sleep_command(10)]);
     rtq.until(&id, "running");
     let newer = "version = 2\nweb_port = 0\n";
     std::fs::write(&config, newer).unwrap();
