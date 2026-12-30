@@ -4,13 +4,18 @@
 # Fails, naming each one, when a job that `checks` needs did not pass. A job
 # passes by succeeding, or by being skipped when it was not needed.
 #
-# Needs RESULTS, the `needs` of the job as JSON, and SKIP and LICENCES, what
-# the job `tested` said.
+# Needs RESULTS, the `needs` of the job as JSON, and SKIP, ONLY and LICENCES,
+# what the job `tested` said.
 set -euo pipefail
 
 results=$(jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<< "$RESULTS")
 failed=0
 while read -r job result; do
+  # When only code for one system changed, the other is not built or updated.
+  case "$job $result $ONLY" in
+    "release-build-linux skipped Windows" | "update-linux skipped Windows") continue ;;
+    "release-build-windows skipped Linux" | "update-windows skipped Linux") continue ;;
+  esac
   case "$job $result" in
     "tested "*) continue ;;
     # Only a pull request has a title to check, and there it must pass.
