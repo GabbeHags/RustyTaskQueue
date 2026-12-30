@@ -121,6 +121,22 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all --check
 
+  # Every commit lands on main as it is, and says what the next version is. So
+  # this runs also when only documentation changed.
+  commits:
+    name: commit messages
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    steps:
+      # HEAD is the pull request merged into its base. Its first parent is the
+      # base and its second the pull request.
+      - name: check out
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: check the commit messages
+        run: .github/scripts/commits.sh HEAD^1 HEAD^2
+
   clippy-linux:
     name: clippy (linux)
     needs: tested
@@ -202,7 +218,7 @@ jobs:
   # change without changing the ruleset.
   checks:
     name: checks
-    needs: [tested, format, clippy-linux, clippy-windows, release-build-linux, release-build-windows, test-linux, test-windows]
+    needs: [tested, commits, format, clippy-linux, clippy-windows, release-build-linux, release-build-windows, test-linux, test-windows]
     # A skipped job would count as passed, so this one runs even after a failure.
     if: always()
     runs-on: ubuntu-latest

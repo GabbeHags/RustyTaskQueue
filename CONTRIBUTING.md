@@ -61,6 +61,52 @@ it to `main`.
    Put a system call there behind a function that is safe to call, with a
    `SAFETY:` comment on each unsafe block that says why it holds.
 
+## Commits
+
+Every commit follows [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/),
+and versions follow [Semantic Versioning 2.0.0](https://semver.org/). The type
+says which number of the version a commit raises:
+
+```text
+<type>(<scope>): <what the commit does>
+```
+
+| Type | For | Raises |
+| --- | --- | --- |
+| `feat` | something new for whoever uses rtq | minor |
+| `fix` | something that was wrong | patch |
+| `perf` | the same, but faster or with less memory | patch |
+| `refactor` | code that is written differently and does the same | patch |
+| `build` | dependencies, Cargo files and build profiles | patch |
+| `revert` | taking back a commit, named in a `Refs:` footer | patch |
+| `docs` | documentation alone | nothing |
+| `test` | tests alone | nothing |
+| `ci` | workflows and their scripts | nothing |
+| `style` | formatting alone | nothing |
+| `chore` | anything else that is not in the program | nothing |
+
+- No other type is allowed. Types are written in lower case.
+- The scope may be left out. Else it is `core`, `cli`, `web`, `tray`, `sys` or
+  `deps`.
+- A commit that makes something that worked stop working has `!` before the
+  colon, whatever its type, or a `BREAKING CHANGE:` footer that says what to do
+  about it. It raises the major number, or the minor one before 1.0.
+- A commit with two types is split in two.
+
+```text
+feat(cli): search tasks by words that may be misspelled
+fix(core): go back to the old version when the new one fails to start
+feat(cli)!: let rtq stop finish the running task
+```
+
+What can break is: commands, options and exit codes; output made for programs,
+such as `rtq events`; settings and the format of the config file; and what is
+stored in the queue folder. The text that people read, the look of the web page
+and the Rust code of the crates are not part of it.
+
+CI reads every commit of a pull request, and says which one is wrong and why.
+GitHub's "Revert" button writes a message without a type, so change it.
+
 ## Check it
 
 Builds and tests are heavy tasks. If you have `rtq` installed, run them through
@@ -144,14 +190,15 @@ Link the issue with `Closes #<number>`. The
 [pull request template](.github/pull_request_template.md) has a place for each.
 
 `main` takes changes through pull requests only. The same checks run on each
-one and must pass, and it needs the repository owner's approval. The owner cannot
-approve their own pull requests, so they may merge those without one.
+one and must pass, among them that every commit follows the rules above, and it
+needs the repository owner's approval. The owner cannot approve their own pull
+requests, so they may merge those without one.
 
 A draft is not tested: `checks` and `mutants` fail on it without running
 anything. Marking it ready for review starts the tests.
 
 A change to documentation alone (Markdown files, `LICENSE`, `.gitignore` and
-`CODEOWNERS`) is not tested: `checks` passes without running them. A change only
+`CODEOWNERS`) is not tested: `checks` passes once its commits do. A change only
 to code that one system compiles (`unix.rs`, `unix/`, `windows.rs`, `windows/`),
 with or without documentation, is built on both systems and tested on that one
 alone.
@@ -170,8 +217,9 @@ branch is deleted after the merge. Do not force-push `main`.
 Only the repository owner publishes releases, and agents only when the owner
 asks. `rtq update` installs the latest one.
 
-1. Set `version` in `Cargo.toml` to the new number, run `cargo build` so that
-   `Cargo.lock` follows, and merge that into `main`. The first release is the
+1. Set `version` in `Cargo.toml` to the new number, which the biggest change in
+   the commits since the latest release decides (see [Commits](#commits)), run
+   `cargo build` so that `Cargo.lock` follows, and merge that into `main`. The first release is the
    version that is there.
 2. When the checks on `main` are done, publish the release on its newest commit,
    with the version after a `v` as its tag:

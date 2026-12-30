@@ -13,6 +13,13 @@ failed=0
 while read -r job result; do
   case "$job $result" in
     "tested "*) continue ;;
+    # Only a pull request has commits to check, and there they must pass.
+    "commits skipped")
+      [ "$GITHUB_EVENT_NAME" = push ] && continue
+      echo "::error::$job: $result"
+      failed=1
+      continue
+      ;;
     *" success") continue ;;
     *" skipped")
       [ "$SKIP" = true ] && continue
