@@ -11,7 +11,7 @@
 name: CI
 # A run that tests a pull request on a newer main: retest-result.sh finds it by
 # this name. Every other run keeps the usual name.
-run-name: ${{ inputs.pr && format('Retest #{0} at {1} on {2}', inputs.pr, inputs.head, inputs.main) || '' }}
+run-name: "${{ inputs.pr && format('Retest #{0} at {1} on {2}', inputs.pr, inputs.head, inputs.main) || '' }}"
 on:
   pull_request:
     # The usual three, and the two that make a pull request a draft or ready.
