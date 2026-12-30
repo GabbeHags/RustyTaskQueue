@@ -246,42 +246,30 @@ asks. `rtq update` installs the latest one.
 
 1. Set `version` in `Cargo.toml` to the new number, which the biggest change in
    the commits since the latest release decides (see [Commits](#commits)), run
-   `cargo build` so that `Cargo.lock` follows, and merge that into `main`. The first release is the
-   version that is there.
-2. When the checks on `main` are done, build the two programs from its newest
-   commit, each on its own system. `rtq update` downloads them, so a release
-   without them cannot be installed. On Windows:
+   `cargo build` so that `Cargo.lock` follows, and merge that into `main`. The
+   first release is the version that is there.
+2. When the checks on `main` are done, start the workflow "Release", with the
+   "Run workflow" button under Actions or with:
 
    ```powershell
-   $env:RUSTFLAGS = "-C target-feature=+crt-static"
-   cargo build --release --locked
-   Copy-Item target/release/rtq.exe rtq-x86_64-windows.exe
-   $sum = (Get-FileHash rtq-x86_64-windows.exe).Hash.ToLower()
-   Set-Content rtq-x86_64-windows.exe.sha256 "$sum  rtq-x86_64-windows.exe"
+   gh workflow run release.yml
    ```
 
-   The flag lets it start without the Visual C++ redistributable. On Ubuntu
-   24.04, so that it also runs on that and newer systems:
-
-   ```sh
-   cargo build --release --locked
-   cp target/release/rtq rtq-x86_64-linux
-   sha256sum rtq-x86_64-linux > rtq-x86_64-linux.sha256
-   ```
-
-3. Attach all four files to a draft, and publish it when they are there, with the
-   version after a `v` as its tag. A published release cannot be changed:
-
-   ```powershell
-   gh release create v0.1.0 --draft --target main --title v0.1.0 --generate-notes rtq-x86_64-windows.exe rtq-x86_64-windows.exe.sha256 rtq-x86_64-linux rtq-x86_64-linux.sha256
-   ```
-
-   ```powershell
-   gh release edit v0.1.0 --draft=false
-   ```
-
-4. Check that `rtq update` installs it: `rtq --version` shows the commit of the
+3. Check that `rtq update` installs it: `rtq --version` shows the commit of the
    tag.
+
+The workflow is the only way a release is made. It releases the newest commit of
+`main`, and only when the checks on `main` passed for it and its version is
+higher than every version that has a tag. It runs no tests of its own: what a
+release needs tested, `main` needs too.
+
+It builds the program for each system and attaches them, their checksums and
+`LICENSE`, and makes the tag `v<version>` last. A run that fails leaves no tag,
+draft or release.
+
+If a bad release gets out anyway, mark the one before it as the latest, as
+`rtq update` installs what GitHub calls the latest, also when that is older. Then
+release a fix with a higher version. A tag is never moved.
 
 A tag alone is not a release, and neither is a draft or a prerelease.
 
