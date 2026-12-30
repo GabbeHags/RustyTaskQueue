@@ -143,6 +143,33 @@ A running `rtq` locks its program file. Before `cargo install --path .`, run
 `rtq stop --for-update`, which waits for the running task, keeps the waiting ones
 and keeps `rtq` stopped. Run `rtq start --end-update` afterwards.
 
+### The update from the latest release
+
+On every pull request CI updates the latest release to the program of the pull
+request, on Windows and Linux, and `checks` needs it. The old program is used,
+updated with its own `rtq update`, and the new one used, while the check keeps
+its own record of which tasks should run, in which order and with what result.
+It fails when a task or setting is lost or changed, a task runs twice, never or
+out of turn, a command fails, `rtq check` finds a problem, or rtq's log has a
+warning or an error. While there is no release, the old program is built from
+`main`.
+
+To run it by hand with any two programs, built from different commits, you need
+bash (Git Bash on Windows), curl and Python 3:
+
+```sh
+.github/scripts/update-check.sh <old program> <new program>
+```
+
+It works in a temporary folder of its own, with no tray icon, and leaves your
+queue and settings alone. Some steps are always the same and the rest are made
+from a seed, which it prints. Give the seed as a third argument to run the same
+steps again. Add a seed that found a bug to `fixed_seeds` in the script, with
+the fix.
+
+A fault of the latest release, which a pull request cannot fix, goes in
+[.github/update-known-faults](.github/update-known-faults).
+
 ### Mutation testing
 
 [cargo-mutants](https://mutants.rs/) changes the code on purpose, one place at a

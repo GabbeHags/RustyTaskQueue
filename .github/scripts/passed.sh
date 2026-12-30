@@ -20,6 +20,13 @@ while read -r job result; do
       failed=1
       continue
       ;;
+    # Only a pull request has a program to update to.
+    "update-linux skipped" | "update-windows skipped")
+      [ "$GITHUB_EVENT_NAME" = push ] || [ "$SKIP" = true ] && continue
+      echo "::error::$job: $result"
+      failed=1
+      continue
+      ;;
     *" success") continue ;;
     *" skipped")
       [ "$SKIP" = true ] && continue

@@ -1,0 +1,7 @@
+# Faults of the latest release, which a pull request cannot fix, so the check of
+# the update does not count them: see .github/scripts/update-check.sh.
+#
+# A `release` line names the release, such as `release v0.1.0`. Each line after
+# it is one fault: a line of rtq's log without its date and time, or a step as
+# the check prints it, without the leading dash. Say why in a comment above it.
+# The check fails when the latest release is another one: empty the list then.
