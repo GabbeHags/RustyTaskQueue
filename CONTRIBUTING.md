@@ -230,10 +230,15 @@ to code that one system compiles (`unix.rs`, `unix/`, `windows.rs`, `windows/`),
 with or without documentation, is built on both systems and tested on that one
 alone.
 
-When `main` changes the workflows, `.github/actions/`, `.github/scripts/`, `scripts/`, `.cargo/`, a `Cargo.toml` or
-`Cargo.lock`, the runs
-going on for open pull requests into it are cancelled, and `checks` is run again
-where it had passed and fails. Rebase on `main` to test it with the new files.
+When `main` changes the workflows, `.github/actions/`, `.github/scripts/`, `scripts/`,
+`.cargo/`, a `Cargo.toml` or `Cargo.lock`, CI tests the open pull requests into it
+again, rebased on the new `main`. Nothing is pushed to their branches. This is
+done for those whose checks passed or are running, and the run going on is
+cancelled. `checks` and `mutants` run again, wait for the new run and take its
+result, and their logs link to it. A pull request with a failed job is left
+alone, and `checks` fails on it until it is rebased. So it does when the rebase
+has a conflict, and on a pull request that changes `.github/workflows/`, as the
+new run would use the workflows of `main`.
 
 The repository owner reviews and decides. Changes are merged by rebase, so each commit
 lands on `main` as it is: keep them few, with subjects that say what they do. The

@@ -4,10 +4,14 @@
 # what landed on main was already tested. A draft pull request is not tested
 # until it is marked ready. When only code for one system changed,
 # both are still built, and only that system runs the tests. When the files of CI
-# or of cargo change on main, the open pull requests have to run it again.
+# or of cargo change on main, the open pull requests are tested again, rebased on
+# it, in runs that this workflow starts for them: see .github/scripts/recheck.sh.
 # Each check has a job of its own, so that the name of a failed one says what
 # failed. The name of the workflow is also the text of the badge in the README.
 name: CI
+# A run that tests a pull request on a newer main: retest-result.sh finds it by
+# this name. Every other run keeps the usual name.
+run-name: ${{ inputs.pr && format('Retest #{0} at {1} on {2}', inputs.pr, inputs.head, inputs.main) || '' }}
 on:
   pull_request:
     # The usual three, and the two that make a pull request a draft or ready.
@@ -15,15 +19,35 @@ on:
     types: [opened, synchronize, reopened, converted_to_draft, ready_for_review]
   push:
     branches: [main]
+  # Only recheck.sh starts these: the pull request `pr` at `head`, rebased on the
+  # commit `main`. Nothing is pushed.
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: The number of the pull request.
+        required: true
+      head:
+        description: The commit of the pull request.
+        required: true
+      main:
+        description: The commit of main to rebase it on.
+        required: true
 
 permissions:
   contents: read
 
 # A new push to a pull request makes the run for the old one useless, so cancel
-# it. Each push to main has a group of its own and is never cancelled.
+# it. Each push to main has a group of its own and is never cancelled. The runs
+# that test a pull request on a newer main have a group apart from its own, whose
+# run waits for them.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: ${{ github.workflow }}-${{ inputs.pr && format('retest-{0}', inputs.pr) || github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
+
+# A run that tests a pull request on a newer main runs its code as a run of main.
+# So no job may save a cache, which main would then use, but the one that is
+# there for it.
+cache-mode: read
 
 jobs:
   # Says when the tests can be left out: only documentation changed, or a push to
@@ -49,7 +73,16 @@ jobs:
       - name: check out
         uses: actions/checkout@v7
         with:
-          fetch-depth: 2
+          ref: ${{ inputs.main }}
+          fetch-depth: ${{ inputs.pr && '0' || '2' }}
+      - &rebase
+        name: rebase the pull request on main
+        if: inputs.pr
+        shell: bash
+        env:
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ inputs.head }}
+        run: .github/scripts/rebase.sh "$PR" "$HEAD_SHA"
       - name: which files changed?
         id: code
         env:
@@ -75,6 +108,7 @@ jobs:
     # written when the job is skipped.
     name: save caches
     if: github.event_name == 'push'
+    cache-mode: write
     strategy:
       fail-fast: false
       matrix:
@@ -84,6 +118,10 @@ jobs:
       - &checkout
         name: check out
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.main }}
+          fetch-depth: ${{ inputs.pr && '0' || '1' }}
+      - *rebase
       - name: install Rust
         uses: ./.github/actions/rust
         with:
@@ -117,6 +155,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - *checkout
+      - *rebase
       - name: install Rust
         uses: ./.github/actions/rust
       - name: cargo fmt
@@ -126,20 +165,21 @@ jobs:
   # next version is. So this runs also when only documentation changed.
   title:
     name: pr-title
-    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
+    if: ${{ github.event_name != 'push' && !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: read
     steps:
       - *checkout
+      - *rebase
       # Asked for now, not taken from the event, so that running the job again
       # after the title is changed checks the new one.
       - name: check the title
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          NUMBER: ${{ github.event.pull_request.number }}
+          NUMBER: ${{ github.event.pull_request.number || inputs.pr }}
         run: .github/scripts/title.sh "$(gh api "repos/$REPO/pulls/$NUMBER" --jq .title)"
 
   clippy-linux:
@@ -149,6 +189,7 @@ jobs:
     runs-on: ubuntu-latest
     steps: &clippy-steps
       - *checkout
+      - *rebase
       - name: install Rust
         uses: ./.github/actions/rust
       - &restore-cache
@@ -174,6 +215,7 @@ jobs:
     runs-on: ubuntu-latest
     steps: &release-steps
       - *checkout
+      - *rebase
       - &install-rust
         name: install Rust
         uses: ./.github/actions/rust
@@ -194,10 +236,11 @@ jobs:
   licences:
     name: licence notices
     needs: tested
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && !github.event.pull_request.draft && (needs.tested.outputs.licences == 'true' || needs.tested.result != 'success') }}
+    if: ${{ !cancelled() && github.event_name != 'push' && !github.event.pull_request.draft && (needs.tested.outputs.licences == 'true' || needs.tested.result != 'success') }}
     runs-on: ubuntu-latest
     steps:
       - *checkout
+      - *rebase
       - *install-rust
       - *restore-cache
       - name: install cargo-about
@@ -217,6 +260,7 @@ jobs:
     runs-on: ubuntu-latest
     steps: &test-steps
       - *checkout
+      - *rebase
       - *install-rust
       - *restore-cache
       - &nextest
@@ -244,11 +288,12 @@ jobs:
   update-linux:
     name: update from the latest release (linux)
     needs: tested
-    if: &if-update ${{ !cancelled() && github.event_name == 'pull_request' && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' }}
+    if: &if-update ${{ !cancelled() && github.event_name != 'push' && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps: &update-steps
       - *checkout
+      - *rebase
       - *install-rust
       - *restore-cache
       - name: get the old program
@@ -277,14 +322,28 @@ jobs:
     timeout-minutes: 30
     steps: *update-steps
 
+  # `checks` and `mutants` need it and nothing else does, so running it again
+  # runs those two again and no other job: see .github/scripts/recheck.sh.
+  rerun-point:
+    name: rerun point
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "The checks can be run again from here."
+
   # The one check the ruleset on main requires, so that the jobs above can
   # change without changing the ruleset.
   checks:
-    name: checks
-    needs: [tested, title, format, clippy-linux, clippy-windows, release-build-linux, release-build-windows, licences, test-linux, test-windows, update-linux, update-windows]
+    # The other name is for a run that tests a pull request on a newer main. It
+    # is a run of main, where a release looks for `checks`.
+    name: ${{ inputs.pr && 'retest checks' || 'checks' }}
+    needs: [rerun-point, tested, title, format, clippy-linux, clippy-windows, release-build-linux, release-build-windows, licences, test-linux, test-windows, update-linux, update-windows]
     # A skipped job would count as passed, so this one runs even after a failure.
     if: always()
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     steps:
       # A draft fails here rather than skipping the job: a skipped job counts as
       # passed, and would still count just after the draft is marked ready, until
@@ -298,19 +357,30 @@ jobs:
       # HEAD is the pull request merged into its base as it was when the run
       # started, and a re-run keeps it. The history of main is fetched as it is
       # now.
-      - name: check out with history
+      - &checkout-history
+        name: check out with history
         uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.main }}
           fetch-depth: 0
-          filter: blob:none
+      - *rebase
+      # When this run was not made with the CI and Cargo files that main has now,
+      # its jobs do not count, and the run on the new main does.
       - name: tested with the CI and Cargo files of main?
-        if: github.event_name == 'pull_request'
+        id: retest
+        # Not while the run is being cancelled, as the wait would hold it up.
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          .github/scripts/current.sh HEAD origin/main || {
-            echo "::error::The CI or Cargo files on main changed after this run. Rebase on main."
-            exit 1
-          }
+          .github/scripts/current.sh HEAD origin/main && exit 0
+          .github/scripts/retest-result.sh checks
+          echo "taken=true" >> "$GITHUB_OUTPUT"
       - name: did every job pass?
+        if: steps.retest.outputs.taken != 'true'
         env:
           RESULTS: ${{ toJSON(needs) }}
           SKIP: ${{ needs.tested.outputs.skip }}
@@ -319,8 +389,8 @@ jobs:
         run: .github/scripts/passed.sh
 
   # A check that passed stays passed when main moves on, so after a change to the
-  # files of CI or cargo the runs going on are cancelled and it is asked for again, and
-  # then fails: see .github/scripts/recheck.sh.
+  # files of CI or cargo the pull requests are tested again on the new main, and
+  # their checks are asked for again: see .github/scripts/recheck.sh.
   recheck:
     name: recheck open pull requests
     if: github.event_name == 'push'
@@ -354,7 +424,7 @@ jobs:
   # a maintainer can merge without it.
   mutants-plan:
     name: plan mutation tests
-    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    if: github.event_name != 'push' && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     outputs:
       count: ${{ steps.plan.outputs.count }}
@@ -368,7 +438,9 @@ jobs:
         name: check out
         uses: actions/checkout@v7
         with:
-          fetch-depth: 2
+          ref: ${{ inputs.main }}
+          fetch-depth: ${{ inputs.pr && '0' || '2' }}
+      - *rebase
       - *install-rust
       - name: install cargo-mutants
         uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
@@ -393,6 +465,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - *checkout-merge
+      - *rebase
       - *install-rust
       - *restore-cache
       - name: install cargo-mutants and nextest
@@ -426,6 +499,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - *checkout-merge
+      - *rebase
       - *install-rust
       - *restore-cache
       - name: install cargo-mutants and nextest
@@ -449,15 +523,38 @@ jobs:
 
   # One check for `main` to require, however many shards there were.
   mutants:
-    name: mutants
-    needs: [mutants-plan, mutants-linux, mutants-windows]
+    name: ${{ inputs.pr && 'retest mutants' || 'mutants' }}
+    needs: [rerun-point, mutants-plan, mutants-linux, mutants-windows]
     # A skipped job would count as passed, so this one runs even after a failure.
-    if: ${{ always() && github.event_name == 'pull_request' }}
+    if: ${{ always() && github.event_name != 'push' }}
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     steps:
       - *not-a-draft
+      - *checkout-history
+      # As in `checks`. Without a run on the new main, the shards of this run
+      # still say what they said.
+      - name: tested with the CI and Cargo files of main?
+        id: retest
+        # Not while the run is being cancelled, as the wait would hold it up.
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          .github/scripts/current.sh HEAD origin/main && exit 0
+          code=0
+          .github/scripts/retest-result.sh mutants || code=$?
+          [ "$code" != 3 ] || exit 0
+          [ "$code" = 0 ] || exit "$code"
+          echo "taken=true" >> "$GITHUB_OUTPUT"
       # Skipped shards pass only when there was nothing for them to try.
       - name: did every shard pass?
+        if: steps.retest.outputs.taken != 'true'
         run: |
           test "$PLAN" = success
           test "$LINUX" = success || test "$LINUX_COUNT $LINUX" = "0 skipped"

@@ -12,7 +12,7 @@ results=$(jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<< "$RESULTS")
 failed=0
 while read -r job result; do
   case "$job $result" in
-    "tested "*) continue ;;
+    "tested "* | "rerun-point "*) continue ;;
     # Only a pull request has a title to check, and there it must pass.
     "title skipped")
       [ "$GITHUB_EVENT_NAME" = push ] && continue
