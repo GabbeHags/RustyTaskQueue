@@ -4,7 +4,9 @@
 # Says in the outputs of its step when the tests can be left out, as only
 # documentation changed (`skip`), or when those of one system are enough
 # (`only`): a file in `unix.rs`, `unix/`, `windows.rs` or `windows/` is compiled
-# for that system alone. Anything less certain than either is tested.
+# for that system alone. Anything less certain than either is tested. Also says
+# when the licence notices of the dependencies could come out otherwise
+# (`licences`).
 #
 # Needs BEFORE, what a branch was before the push to it, and a checkout that
 # holds the parent of HEAD.
@@ -21,6 +23,11 @@ fi
 # --no-renames also names the old path, so that code renamed to a
 # document, or moved between systems, still counts.
 files=$(git diff --name-only --no-renames "$base" HEAD)
+# The dependencies and their features, what the notices are made from, and the
+# workflow that says which cargo-about makes them.
+if grep -qE '(^|/)Cargo\.(toml|lock)$|^\.github/(about\.(toml|hbs)|scripts/notices\.sh|workflows/ci\.yml)$' <<< "$files"; then
+  echo "licences=true" >> "$GITHUB_OUTPUT"
+fi
 linux=
 windows=
 while IFS= read -r file; do

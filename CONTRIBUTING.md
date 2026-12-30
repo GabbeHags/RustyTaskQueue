@@ -263,9 +263,10 @@ The workflow is the only way a release is made. It releases the newest commit of
 higher than every version that has a tag. It runs no tests of its own: what a
 release needs tested, `main` needs too.
 
-It builds the program for each system and attaches them, their checksums and
-`LICENSE`, and makes the tag `v<version>` last. A run that fails leaves no tag,
-draft or release.
+It builds the program for each system and attaches them, their checksums,
+`LICENSE` and `THIRD-PARTY-LICENSES.txt`, the licence notices of the
+dependencies, and makes the tag `v<version>` last. A run that fails leaves no
+tag, draft or release.
 
 If a bad release gets out anyway, mark the one before it as the latest, as
 `rtq update` installs what GitHub calls the latest, also when that is older. Then
@@ -295,4 +296,7 @@ Everyone who takes part follows the [code of conduct](CODE_OF_CONDUCT.md).
 ## License
 
 Contributions are under the [GPL-3.0](LICENSE), the license of the project. Add
-only dependencies whose licenses allow that.
+only dependencies whose licenses allow that. A license that is new here goes in
+`.github/about.toml`, or the check "licence notices" fails; the notices of a
+release are made from it. It runs on a pull request that changes a `Cargo.toml`,
+`Cargo.lock` or what the notices are made with.

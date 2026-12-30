@@ -44,6 +44,7 @@ jobs:
       skip: ${{ steps.code.outputs.skip || steps.find.outputs.skip }}
       # The one system whose tests are needed, or nothing when both are.
       only: ${{ steps.code.outputs.only }}
+      licences: ${{ steps.code.outputs.licences }}
     steps:
       - name: check out
         uses: actions/checkout@v7
@@ -183,6 +184,25 @@ jobs:
     runs-on: windows-latest
     steps: *release-steps
 
+  # A release attaches the licence notices of the dependencies, so what would
+  # stop them shows here. Only when a pull request changes what they are made
+  # from, or when the job `tested` could not tell. One run covers both systems.
+  licences:
+    name: licence notices
+    needs: tested
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && !github.event.pull_request.draft && (needs.tested.outputs.licences == 'true' || needs.tested.result != 'success') }}
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *install-rust
+      - *restore-cache
+      - name: install cargo-about
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: cargo-about@0.9.3
+      - name: can the licence notices be written?
+        run: .github/scripts/notices.sh "$RUNNER_TEMP/THIRD-PARTY-LICENSES.txt"
+
   # One job for each system rather than a matrix, so that the mutation tests of a
   # system wait for its own tests only. Skipped when only code for the other
   # system changed.
@@ -264,7 +284,7 @@ jobs:
   # change without changing the ruleset.
   checks:
     name: checks
-    needs: [tested, commits, format, clippy-linux, clippy-windows, release-build-linux, release-build-windows, test-linux, test-windows, update-linux, update-windows]
+    needs: [tested, commits, format, clippy-linux, clippy-windows, release-build-linux, release-build-windows, licences, test-linux, test-windows, update-linux, update-windows]
     # A skipped job would count as passed, so this one runs even after a failure.
     if: always()
     runs-on: ubuntu-latest
@@ -298,6 +318,7 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
           SKIP: ${{ needs.tested.outputs.skip }}
           ONLY: ${{ needs.tested.outputs.only }}
+          LICENCES: ${{ needs.tested.outputs.licences }}
         run: .github/scripts/passed.sh
 
   # A check that passed stays passed when main moves on, so after a change to the
