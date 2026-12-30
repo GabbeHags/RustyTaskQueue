@@ -132,8 +132,9 @@ cargo test
 ```
 
 CI runs the tests with [cargo-nextest](https://nexte.st/), which is faster and
-runs each test in a process of its own. `cargo test` is enough before you open a
-pull request.
+runs each test in a process of its own. It ends a test that has run for 3
+minutes and names it: see [.config/nextest.toml](.config/nextest.toml). `cargo
+test` is enough before you open a pull request.
 
 To try a change by hand, never use the queue you work with. Point `RTQ_HOME` at a
 temporary folder, set a different `web_port` there, and set `RTQ_NO_TRAY=1`
@@ -230,7 +231,7 @@ to code that one system compiles (`unix.rs`, `unix/`, `windows.rs`, `windows/`),
 with or without documentation, is built on both systems and tested on that one
 alone.
 
-When `main` changes the workflows, `.github/actions/`, `.github/scripts/`, `scripts/`, `.cargo/`, a `Cargo.toml` or
+When `main` changes the workflows, `.github/actions/`, `.github/scripts/`, `scripts/`, `.cargo/`, `.config/`, a `Cargo.toml` or
 `Cargo.lock`, the runs
 going on for open pull requests into it are cancelled, and `checks` is run again
 where it had passed and fails. Rebase on `main` to test it with the new files.

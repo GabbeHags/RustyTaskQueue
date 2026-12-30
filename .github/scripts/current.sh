@@ -7,8 +7,9 @@
 set -euo pipefail
 
 # The workflows, what they run, and the settings of cargo: the manifests with
-# the dependencies, lints and build profiles, the lock file and `.cargo/`.
-paths=(.github/workflows .github/actions .github/scripts scripts .cargo ':(glob)**/Cargo.toml' Cargo.lock)
+# the dependencies, lints and build profiles, the lock file and `.cargo/`; and
+# those of nextest in `.config/`.
+paths=(.github/workflows .github/actions .github/scripts scripts .cargo .config ':(glob)**/Cargo.toml' Cargo.lock)
 
 # Along the first parents, so that a merge commit counts as the change, and not
 # the commits it brought in.

@@ -7,6 +7,7 @@
 # or of cargo change on main, the open pull requests have to run it again.
 # Each check has a job of its own, so that the name of a failed one says what
 # failed. The name of the workflow is also the text of the badge in the README.
+# Each job has a time limit, as the one GitHub sets by itself is 6 hours.
 name: CI
 on:
   pull_request:
@@ -36,6 +37,7 @@ jobs:
     name: plan what to test
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       actions: read
       contents: read
@@ -80,6 +82,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - &checkout
         name: check out
@@ -115,6 +118,7 @@ jobs:
     # draft, where that job does not run.
     if: &if-needed ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - *checkout
       - name: install Rust
@@ -128,6 +132,7 @@ jobs:
     name: pr-title
     if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -147,6 +152,7 @@ jobs:
     needs: tested
     if: *if-needed
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps: &clippy-steps
       - *checkout
       - name: install Rust
@@ -165,6 +171,7 @@ jobs:
     needs: tested
     if: *if-needed
     runs-on: windows-latest
+    timeout-minutes: 15
     steps: *clippy-steps
 
   release-build-linux:
@@ -172,6 +179,7 @@ jobs:
     needs: tested
     if: *if-needed
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps: &release-steps
       - *checkout
       - &install-rust
@@ -186,6 +194,7 @@ jobs:
     needs: tested
     if: *if-needed
     runs-on: windows-latest
+    timeout-minutes: 15
     steps: *release-steps
 
   # A release attaches the licence notices of the dependencies, so what would
@@ -196,6 +205,7 @@ jobs:
     needs: tested
     if: ${{ !cancelled() && github.event_name == 'pull_request' && !github.event.pull_request.draft && (needs.tested.outputs.licences == 'true' || needs.tested.result != 'success') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - *checkout
       - *install-rust
@@ -215,6 +225,7 @@ jobs:
     needs: tested
     if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' && needs.tested.outputs.only != 'Windows' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps: &test-steps
       - *checkout
       - *install-rust
@@ -236,6 +247,7 @@ jobs:
     needs: tested
     if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' && needs.tested.outputs.only != 'Linux' }}
     runs-on: windows-latest
+    timeout-minutes: 20
     steps: *test-steps
 
   # Updates the latest release to the program of the pull request with its own
@@ -285,6 +297,7 @@ jobs:
     # A skipped job would count as passed, so this one runs even after a failure.
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       # A draft fails here rather than skipping the job: a skipped job counts as
       # passed, and would still count just after the draft is marked ready, until
@@ -325,6 +338,7 @@ jobs:
     name: recheck open pull requests
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       actions: write
       contents: read
@@ -356,6 +370,7 @@ jobs:
     name: plan mutation tests
     if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       count: ${{ steps.plan.outputs.count }}
       shards: ${{ steps.plan.outputs.shards }}
@@ -391,6 +406,7 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.mutants-plan.outputs.shards) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - *checkout-merge
       - *install-rust
@@ -424,6 +440,7 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.mutants-plan.outputs.windows-shards) }}
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - *checkout-merge
       - *install-rust
@@ -454,6 +471,7 @@ jobs:
     # A skipped job would count as passed, so this one runs even after a failure.
     if: ${{ always() && github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - *not-a-draft
       # Skipped shards pass only when there was nothing for them to try.

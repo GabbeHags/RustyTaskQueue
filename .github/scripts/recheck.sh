@@ -22,9 +22,17 @@ while read -r number head; do
     echo "#$number: cancelling its run."
     # It may have ended since it was asked.
     gh api --silent --method POST "repos/$REPO/actions/runs/$run/cancel" || true
-    # A job can be run again only once its run has ended.
+    # A job can be run again only once its run has ended. One that does not end is
+    # given up on, so that the other pull requests are still looked at.
+    waited=0
     while [ "$(gh api "repos/$REPO/actions/runs/$run" --jq .status)" != completed ]; do
+      if [ "$waited" -ge 300 ]; then
+        echo "::error::#$number: its cancelled run has not ended. Rebase it."
+        failed=1
+        continue 2
+      fi
       sleep 10
+      waited=$((waited + 10))
     done
   fi
   # Only a check that passed lets a pull request merge.
