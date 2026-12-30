@@ -151,8 +151,7 @@ updated with its own `rtq update`, and the new one used, while the check keeps
 its own record of which tasks should run, in which order and with what result.
 It fails when a task or setting is lost or changed, a task runs twice, never or
 out of turn, a command fails, `rtq check` finds a problem, or rtq's log has a
-warning or an error. While there is no release, the old program is built from
-`main`.
+warning or an error.
 
 To run it by hand with any two programs, built from different commits, you need
 bash (Git Bash on Windows), curl and Python 3:

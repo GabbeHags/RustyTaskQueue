@@ -3,10 +3,10 @@
 #
 # Puts in the folder, as `rtq` (`rtq.exe` on Windows), the program that the
 # update of a pull request is tested from: that of the latest release, checked
-# against its checksum. While there is no release it is built from BASE, what is
-# on main. Says the tag of the release, if any, in the output `release`.
+# against its checksum. Fails when there is none. Says the tag of the release in
+# the output `release`.
 #
-# Needs REPO, GH_TOKEN and BASE.
+# Needs REPO and GH_TOKEN.
 set -euo pipefail
 
 folder=$1
@@ -38,15 +38,6 @@ case $status in
     (cd "$folder" && sha256sum --check "$asset.sha256")
     mv "$folder/$asset" "$folder/rtq$suffix"
     chmod +x "$folder/rtq$suffix"
-    ;;
-  404)
-    echo "There is no release yet, so the old program is built from what is on main."
-    git worktree add --detach "$folder/source" "$BASE"
-    # A target folder of its own: Cargo would take the files of this older
-    # checkout for those of the pull request.
-    (cd "$folder/source" &&
-      CARGO_TARGET_DIR="$folder/target" cargo build --locked --profile ci-release)
-    cp "$folder/target/ci-release/rtq$suffix" "$folder/rtq$suffix"
     ;;
   *)
     echo "::error::GitHub answered $status when asked for the latest release"
