@@ -36,7 +36,8 @@ jobs:
   # less certain than either is tested. It also says when the tests of one system
   # are enough: a file in `unix.rs`, `unix/`, `windows.rs` or `windows/` is
   # compiled for that system alone. A push to main leaves tests out only when
-  # `checks` passed on what main was before it.
+  # `checks` passed on what main was before it. It also says whether Rust code
+  # changed, without which there is nothing to mutate.
   tested:
     name: plan what to test
     if: ${{ !github.event.pull_request.draft }}
@@ -52,6 +53,7 @@ jobs:
       # The one system whose tests are needed, or nothing when both are.
       only: ${{ steps.code.outputs.only }}
       licences: ${{ steps.code.outputs.licences }}
+      rust: ${{ steps.code.outputs.rust }}
     steps:
       - name: check out
         uses: actions/checkout@v7
@@ -371,10 +373,15 @@ jobs:
 
   # Mutation tests of the lines a pull request changes: see CONTRIBUTING.md. The
   # `mutants` job at the end is their result, apart from `checks` above, so that
-  # a maintainer can merge without it.
+  # a maintainer can merge without it. Planned after the tests, as no shard of a
+  # system can start when its tests fail, and only when there is Rust code to
+  # mutate, or when the job `tested` could not tell.
   mutants-plan:
     name: plan mutation tests
-    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    needs: [tested, test-linux, test-windows]
+    # One system that passed is enough, and a job is otherwise skipped when any
+    # job it needs did not succeed.
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && !github.event.pull_request.draft && (needs.tested.outputs.rust == 'true' || needs.tested.result != 'success') && (needs.test-linux.result == 'success' || needs.test-windows.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -473,20 +480,26 @@ jobs:
   # One check for `main` to require, however many shards there were.
   mutants:
     name: mutants
-    needs: [mutants-plan, mutants-linux, mutants-windows]
+    needs: [tested, mutants-plan, mutants-linux, mutants-windows]
     # A skipped job would count as passed, so this one runs even after a failure.
     if: ${{ always() && github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - *not-a-draft
-      # Skipped shards pass only when there was nothing for them to try.
+      # A skipped plan or shard passes only when there was nothing to try.
       - name: did every shard pass?
         run: |
+          if [ "$TESTED $RUST" = "success " ]; then
+            echo "No Rust code changed, so there is nothing to mutate."
+            exit 0
+          fi
           test "$PLAN" = success
           test "$LINUX" = success || test "$LINUX_COUNT $LINUX" = "0 skipped"
           test "$WINDOWS" = success || test "$WINDOWS_COUNT $WINDOWS" = "0 skipped"
         env:
+          TESTED: ${{ needs.tested.result }}
+          RUST: ${{ needs.tested.outputs.rust }}
           PLAN: ${{ needs.mutants-plan.result }}
           LINUX: ${{ needs.mutants-linux.result }}
           LINUX_COUNT: ${{ needs.mutants-plan.outputs.count }}

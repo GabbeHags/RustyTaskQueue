@@ -7,7 +7,7 @@
 # (`only`): a file in `unix.rs`, `unix/`, `windows.rs` or `windows/` is compiled
 # for that system alone. Anything less certain than either is tested. Also says
 # when the licence notices of the dependencies could come out otherwise
-# (`licences`).
+# (`licences`), and whether there is Rust code to mutate (`rust`).
 #
 # Needs BEFORE, what a branch was before the push to it, and a checkout that
 # holds the parent of HEAD.
@@ -30,6 +30,10 @@ files=$(git diff --name-only --no-renames "$base" HEAD)
 # workflow that says which cargo-about makes them.
 if grep -qE '(^|/)Cargo\.(toml|lock)$|^\.github/(about\.(toml|hbs)|scripts/notices\.sh|workflows/ci\.yml)$' <<< "$files"; then
   echo "licences=true" >> "$GITHUB_OUTPUT"
+fi
+# git puts quotes around a name with unusual characters.
+if grep -qE '\.rs"?$' <<< "$files"; then
+  echo "rust=true" >> "$GITHUB_OUTPUT"
 fi
 linux=
 windows=
