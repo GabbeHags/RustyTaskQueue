@@ -2,7 +2,8 @@
 # Usage: changed.sh
 #
 # Says in the outputs of its step when the tests can be left out, as only
-# documentation changed (`skip`), or when those of one system are enough
+# documentation or files of a release changed (`skip`), or when those of one
+# system are enough
 # (`only`): a file in `unix.rs`, `unix/`, `windows.rs` or `windows/` is compiled
 # for that system alone. Anything less certain than either is tested. Also says
 # when the licence notices of the dependencies could come out otherwise
@@ -35,6 +36,10 @@ windows=
 while IFS= read -r file; do
   case $file in
     '' | *.md | LICENSE | .gitignore | .github/CODEOWNERS) ;;
+    # No build or test uses these. The jobs that try the title script and the
+    # licence notices do not depend on `skip`.
+    .github/workflows/release.yml | .github/scripts/release-version.sh) ;;
+    .github/scripts/title.sh | .github/about.*) ;;
     crates/*/unix.rs | crates/*/unix/*) linux=true ;;
     crates/*/windows.rs | crates/*/windows/*) windows=true ;;
     *) echo "$file is for both systems."; exit 0 ;;
@@ -45,5 +50,5 @@ case "$linux $windows" in
   "true true") echo "Code for each system changed." ;;
   "true ") echo "Only Unix code changed."; echo "only=Linux" >> "$GITHUB_OUTPUT" ;;
   " true") echo "Only Windows code changed."; echo "only=Windows" >> "$GITHUB_OUTPUT" ;;
-  *) echo "Only documentation changed."; echo "skip=true" >> "$GITHUB_OUTPUT" ;;
+  *) echo "Only documentation or files of a release changed."; echo "skip=true" >> "$GITHUB_OUTPUT" ;;
 esac
