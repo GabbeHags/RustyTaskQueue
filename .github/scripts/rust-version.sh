@@ -8,9 +8,14 @@
 # the machine.
 set -euo pipefail
 
-newest=$(curl --proto '=https' --tlsv1.2 --retry 5 --silent --show-error --fail \
-  https://static.rust-lang.org/dist/channel-rust-stable.toml |
-  sed -n '/^\[pkg\.rust\]$/,/^version/s/^version = "\([0-9.]*\) .*/\1/p')
+# To a file: a retry after half an answer would add to what a pipe already holds.
+# All errors, as `--retry` alone leaves out network faults such as a failed TLS
+# handshake.
+channel=$(mktemp)
+trap 'rm -f "$channel"' EXIT
+curl --proto '=https' --tlsv1.2 --retry 3 --retry-all-errors --silent --show-error --fail \
+  --output "$channel" https://static.rust-lang.org/dist/channel-rust-stable.toml
+newest=$(sed -n '/^\[pkg\.rust\]$/,/^version/s/^version = "\([0-9.]*\) .*/\1/p' "$channel")
 [ -n "$newest" ] || { echo "::error::Could not tell the newest Rust."; exit 1; }
 # With forward slashes, which bash and the cache take on Windows too.
 home=$(rustup show home | tr '\\' '/')
