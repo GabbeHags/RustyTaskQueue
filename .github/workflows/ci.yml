@@ -219,6 +219,10 @@ jobs:
     if: &if-needed ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # Most tests wait for tasks rather than use the CPU, so more run at once than
+    # nextest would by itself. Not on Windows, where some then fail now and then.
+    env:
+      NEXTEST_TEST_THREADS: 16
     steps: &test-steps
       - *checkout
       - *install-rust
@@ -413,6 +417,9 @@ jobs:
         shard: ${{ fromJSON(needs.mutants-plan.outputs.shards) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Some unit tests wait too: see `test-linux`.
+    env:
+      NEXTEST_TEST_THREADS: 16
     steps:
       - *checkout-merge
       - *install-rust
