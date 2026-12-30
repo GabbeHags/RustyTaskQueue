@@ -1,0 +1,12 @@
+version = 1
+order = "fifo"
+aging = 2.0
+web_port = 8000
+web_refresh_secs = 10
+web_log_mb = 1.5
+keep_logs_gb = 2.0
+keep_history = 100
+env_file = "/work/.rtq.env"
+deny_file = "/work/.rtq-deny"
+rtq_log_mb = 2.0
+rtq_log_keep = 3

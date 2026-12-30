@@ -1,0 +1,6 @@
+{
+  "path": "/work/.rtq-deny",
+  "text": "rm -rf\n",
+  "forced": true,
+  "matched": 1
+}

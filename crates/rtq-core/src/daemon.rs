@@ -16,6 +16,7 @@ use crate::compare::{self, Comparison};
 use crate::deny::Refusal;
 use crate::estimate;
 use crate::events::{Event, Events, Kind, Next, Subscription};
+use crate::formats;
 use crate::found;
 use crate::graph::{self, Graph};
 use crate::ipc::{self, Request, Response};
@@ -146,6 +147,9 @@ struct Core {
     /// Started by an update that has not said yet that this program works: no
     /// task starts, and no file of the queue is changed.
     unconfirmed: bool,
+    /// The tasks that were changed while unconfirmed, to be saved after: the
+    /// old program may not read what this one writes.
+    unsaved: Vec<u64>,
     seen: Seen,
 }
 
@@ -391,6 +395,11 @@ impl Daemon {
     /// The settings of `config` that wait for a restart.
     pub fn restart_pending(&self, config: &Config) -> Vec<&'static str> {
         config.restart_pending(&self.in_use)
+    }
+
+    /// What to say of a task that is not in the queue.
+    pub fn no_task(&self, id: u64) -> String {
+        self.store.no_task(id)
     }
 
     /// What happens to the queue from now on. See `Events::subscribe` for
@@ -668,7 +677,7 @@ impl Daemon {
         if let Some(after) = spec.after
             && !core.tasks.contains_key(&after)
         {
-            bail!("there is no task {after} to wait for");
+            bail!("{} to wait for", self.store.no_task(after));
         }
         let task = new_task(core.next_id, spec, script, &core.history, &core.parts);
         self.store.save_task(&task)?;
@@ -692,11 +701,18 @@ impl Daemon {
 
     fn cancel(&self, id: u64) -> Result<String> {
         let mut core = self.core();
+        // A change now would be written by a program that may be taken back.
+        while core.unconfirmed {
+            if core.stopping.is_some() {
+                bail!("the update did not confirm this new rtq; try again");
+            }
+            core = self.changed.wait(core).unwrap_or_else(|e| e.into_inner());
+        }
         let core = &mut *core;
         let task = core
             .tasks
             .get_mut(&id)
-            .with_context(|| format!("there is no task {id}"))?;
+            .with_context(|| self.store.no_task(id))?;
         match task.state {
             State::Queued => {
                 finish(task, State::Cancelled, None);
@@ -1385,11 +1401,18 @@ impl Daemon {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        // Only now: the old program may not read the newer file.
+        // Only now: the old program may not read the newer files.
         if let Err(e) = self.store.migrate_config() {
             self.warn(&format!("cannot bring the settings up to date: {e:#}"));
         }
-        self.core().unconfirmed = false;
+        let mut core = self.core();
+        for id in std::mem::take(&mut core.unsaved) {
+            if let Some(task) = core.tasks.get(&id) {
+                self.save(task);
+            }
+        }
+        core.unconfirmed = false;
+        drop(core);
         self.changed.notify_all();
     }
 }
@@ -1483,20 +1506,26 @@ fn start_daemon(
     store.migrate_config_unless(unconfirmed)?;
 
     let mut tasks = BTreeMap::new();
+    let mut changed = Vec::new();
     let mut startup = vec![Event::new(Kind::RtqStarted)];
     for mut task in store.load_tasks() {
         // Left over from a run that ended without cleaning up.
         if task.state == State::Running {
             finish(&mut task, State::Interrupted, None);
             task.note = Some("rtq ended while the task ran".into());
-            store.save_task(&task)?;
+            changed.push(task.id);
             startup.push(Event::task(Kind::Interrupted, task.id, task.state));
         }
         tasks.insert(task.id, task);
     }
     for id in end_blocked(&mut tasks) {
-        store.save_task(&tasks[&id])?;
+        changed.push(id);
         startup.push(Event::task(Kind::Cancelled, id, State::Cancelled));
+    }
+    if !unconfirmed {
+        for id in std::mem::take(&mut changed) {
+            store.save_task(&tasks[&id])?;
+        }
     }
     let mut core = Core {
         history: store.history(),
@@ -1512,6 +1541,7 @@ fn start_daemon(
         unanswered: 0,
         ending: false,
         unconfirmed,
+        unsaved: changed,
         seen: Seen::default(),
     };
     core.seen.settings = settings_text(&config);
@@ -1552,7 +1582,8 @@ fn start_daemon(
         version: crate::VERSION.to_string(),
         token: secret.iter().map(|b| format!("{b:02x}")).collect(),
     };
-    write_replace(&daemon.store.daemon_file(), &serde_json::to_vec(&info)?)?;
+    let bytes = formats::encode(&formats::DAEMON, &info)?;
+    write_replace(&daemon.store.daemon_file(), &bytes)?;
     daemon.info(&format!(
         "rtq started, with its web page on port {web_port}"
     ));
@@ -1625,6 +1656,7 @@ mod tests {
                     unanswered: 0,
                     ending: false,
                     unconfirmed: false,
+                    unsaved: Vec::new(),
                     seen: Seen::default(),
                 }),
                 changed: Condvar::new(),
@@ -2442,6 +2474,60 @@ mod tests {
     }
 
     #[test]
+    fn a_cancel_is_saved_only_once_the_update_confirms_the_new_rtq() {
+        let _limit = crate::testing::time_limit();
+        let home = Home::new();
+        let daemon = home.daemon();
+        update::record(&daemon.store, now_ms()).unwrap();
+        add(&daemon, 1, State::Queued, Spec::default());
+        daemon.core().unconfirmed = true;
+        let asked = daemon.clone();
+        let cancels = std::thread::spawn(move || asked.cancel(1));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!cancels.is_finished());
+        assert_eq!(daemon.core().tasks[&1].state, State::Queued);
+        update::remove(&daemon.store).unwrap();
+        daemon.await_confirmation(UNCONFIRMED_FOR);
+        cancels.join().unwrap().unwrap();
+        assert_eq!(daemon.store.load_task(1).unwrap().state, State::Cancelled);
+    }
+
+    #[test]
+    fn a_cancel_fails_when_the_new_rtq_is_not_confirmed() {
+        let _limit = crate::testing::time_limit();
+        let home = Home::new();
+        let daemon = home.daemon();
+        update::record(&daemon.store, now_ms()).unwrap();
+        add(&daemon, 1, State::Queued, Spec::default());
+        daemon.core().unconfirmed = true;
+        let asked = daemon.clone();
+        let cancels = std::thread::spawn(move || asked.cancel(1));
+        std::thread::sleep(Duration::from_millis(200));
+        daemon.await_confirmation(Duration::from_millis(100));
+        let said = cancels.join().unwrap().unwrap_err().to_string();
+        assert!(said.contains("did not confirm"), "{said}");
+    }
+
+    #[test]
+    fn what_was_changed_while_unconfirmed_is_saved_once_confirmed() {
+        let _limit = crate::testing::time_limit();
+        let home = Home::new();
+        let daemon = home.daemon();
+        add(&daemon, 1, State::Queued, Spec::default());
+        finish(
+            daemon.core().tasks.get_mut(&1).unwrap(),
+            State::Interrupted,
+            None,
+        );
+        daemon.core().unconfirmed = true;
+        daemon.core().unsaved = vec![1];
+        assert_eq!(daemon.store.load_task(1).unwrap().state, State::Queued);
+        daemon.await_confirmation(UNCONFIRMED_FOR);
+        assert_eq!(daemon.store.load_task(1).unwrap().state, State::Interrupted);
+        assert!(daemon.core().unsaved.is_empty());
+    }
+
+    #[test]
     fn nothing_runs_until_the_update_confirms_the_new_rtq() {
         let _limit = crate::testing::time_limit();
         let home = Home::new();
@@ -2832,6 +2918,31 @@ mod tests {
     }
 
     #[test]
+    fn a_new_rtq_changes_no_task_file_until_it_is_confirmed() {
+        let _limit = crate::testing::time_limit();
+        let home = Home::new();
+        let store = home.store();
+        let mut cut_off = Task::new(1, home.spec("a"));
+        cut_off.state = State::Running;
+        store.save_task(&cut_off).unwrap();
+        update::record(&store, now_ms()).unwrap();
+
+        let (daemon, _, _) = start_daemon(store, true, no_web).unwrap();
+        assert_eq!(state(&daemon, 1), State::Interrupted);
+        let saved = || daemon.store.load_task(1).unwrap().state;
+        assert_eq!(saved(), State::Running);
+        update::remove(&daemon.store).unwrap();
+        assert!(until(|| saved() == State::Interrupted));
+    }
+
+    #[test]
+    fn why_a_task_is_not_there_is_passed_on() {
+        let daemon = Home::new();
+        let daemon = daemon.daemon();
+        assert_eq!(daemon.no_task(7), "there is no task 7");
+    }
+
+    #[test]
     fn starting_says_the_queue_is_empty_only_after_cutting_tasks_off() {
         for waiting in [false, true] {
             let home = Home::new();
@@ -2972,6 +3083,7 @@ mod tests {
                 unanswered: 0,
                 ending: false,
                 unconfirmed: false,
+                unsaved: Vec::new(),
                 seen: Seen::default(),
             }),
             changed: Condvar::new(),

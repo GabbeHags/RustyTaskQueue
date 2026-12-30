@@ -14,6 +14,7 @@ use crate::daemon;
 use crate::deny::{self, Refusal};
 use crate::envfile::{self, Change};
 use crate::estimator;
+use crate::formats;
 use crate::ipc::{self, Request, Response};
 use crate::journal::{Journal, Level};
 use crate::lookup::{self, FileCopy};
@@ -29,8 +30,9 @@ use crate::store::{CONFIG_VERSION, DaemonInfo, Store};
 use crate::update;
 
 fn running_daemon(store: &Store) -> Option<DaemonInfo> {
-    let bytes = std::fs::read(store.daemon_file()).ok()?;
-    let info: DaemonInfo = serde_json::from_slice(&bytes).ok()?;
+    let path = store.daemon_file();
+    let bytes = std::fs::read(&path).ok()?;
+    let info: DaemonInfo = formats::decode(&formats::DAEMON, &path, &bytes).ok()?;
     ipc::call(&info, Request::Ping).ok()?;
     Some(info)
 }
@@ -750,7 +752,7 @@ fn add_stopped(store: &Store, mut spec: Spec) -> Result<u64> {
     if let Some(after) = spec.after
         && !tasks.contains_key(&after)
     {
-        bail!("there is no task {after} to wait for");
+        bail!("{} to wait for", store.no_task(after));
     }
     let id = store.last_id() + 1;
     let task = daemon::new_task(id, spec, script, &store.history(), &store.parts());
@@ -1049,9 +1051,7 @@ pub fn cancel(store: &Store, id: u64) -> Result<String> {
 fn cancel_stopped(store: &Store, id: u64) -> Result<String> {
     let mut tasks: BTreeMap<u64, Task> =
         store.load_tasks().into_iter().map(|t| (t.id, t)).collect();
-    let task = tasks
-        .get_mut(&id)
-        .with_context(|| format!("there is no task {id}"))?;
+    let task = tasks.get_mut(&id).with_context(|| store.no_task(id))?;
     if task.state != State::Queued {
         return Ok(format!("task {id} is not waiting or running"));
     }

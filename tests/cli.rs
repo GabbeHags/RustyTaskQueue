@@ -3972,3 +3972,137 @@ fn one_command_and_a_pipeline_have_boxes() {
         }
     }
 }
+
+/// Every file under `folder`, with its path from `home`.
+fn files_of(home: &Path, folder: &Path, found: &mut Vec<String>) {
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files_of(home, &path, found);
+        } else {
+            let name = path.strip_prefix(home).unwrap();
+            found.push(name.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+/// A file that rtq stores information in has a version, or older ones of it
+/// cannot be converted. A new kind of file belongs in `formats.rs`.
+#[test]
+fn every_file_that_rtq_stores_has_a_version() {
+    let rtq = Rtq::new("versions");
+    rtq.ok(&["config", "set", "aging", "2"]);
+    let write = |name: &str, text: &str| std::fs::write(rtq.home.join(name), text).unwrap();
+    write("build.env", "A=b\n");
+    write("deny", "never this\n");
+    write("estimate.cmd", "echo 5\n");
+    std::fs::create_dir_all(rtq.home.join("sub")).unwrap();
+    // A script whose file only the processes can tell, for `found.json`.
+    let (job, inner, lines, line) = if cfg!(windows) {
+        (
+            "job.cmd",
+            "sub/inner.cmd",
+            // With `.\`, as not every system looks for a command where it is.
+            "@cd sub\r\n@cmd /c .\\inner.cmd\r\n",
+            ".\\job.cmd && echo done",
+        )
+    } else {
+        (
+            "job.sh",
+            "sub/inner.sh",
+            "cd sub\nsh inner.sh\n",
+            "sh job.sh && echo done",
+        )
+    };
+    write(job, lines);
+    write(inner, "echo inner\n");
+    let estimator = if cfg!(windows) {
+        "estimate.cmd"
+    } else {
+        "sh estimate.cmd"
+    };
+    let id = rtq.ok(&[
+        "submit",
+        "--env-file",
+        "build.env",
+        "--deny-file",
+        "deny",
+        "--estimator-shell",
+        estimator,
+        "--shell",
+        line,
+    ]);
+    rtq.until(&id, "succeeded");
+
+    // While it runs, so that `daemon.json` is there.
+    let mut stored = Vec::new();
+    files_of(&rtq.home, &rtq.home, &mut stored);
+    let written = [
+        "daemon.json",
+        "history.jsonl",
+        "task.json",
+        "script.json",
+        "estimator_script.json",
+        "env_file.json",
+        "refusal.json",
+        "processes.json",
+        "usage.json",
+    ];
+    for name in written {
+        assert!(
+            stored.iter().any(|file| file.ends_with(name)),
+            "{name} is not among {stored:?}"
+        );
+    }
+    // What the test wrote itself, a number, empty locks and plain text.
+    let ours = ["build.env", "deny", "estimate.cmd", job, inner, "last_id"];
+    for file in &stored {
+        if ours.contains(&file.as_str()) || file.ends_with(".lock") || file.ends_with(".log") {
+            continue;
+        }
+        let text = std::fs::read_to_string(rtq.home.join(file)).unwrap();
+        if file == "config.toml" {
+            assert!(text.starts_with("version = 1\n"), "{text}");
+            continue;
+        }
+        assert!(
+            file.ends_with(".json") || file.ends_with(".jsonl"),
+            "a new kind of file is stored: {file}"
+        );
+        let first = if file.ends_with(".jsonl") {
+            text.lines().next().unwrap()
+        } else {
+            &text
+        };
+        let json: serde_json::Value = serde_json::from_str(first).unwrap();
+        assert_eq!(json["format_version"], 1, "{file}: {text}");
+    }
+}
+
+/// An older queue is read, and what a newer rtq wrote is named and left alone.
+#[test]
+fn a_task_of_a_newer_rtq_is_named_and_left_as_it_is() {
+    let rtq = Rtq::new("newer-task");
+    let file = rtq.home.join("tasks/1/task.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let newer = r#"{"format_version":2,"id":1}"#;
+    std::fs::write(&file, newer).unwrap();
+    let id = rtq.ok(&["submit", "--shell", "echo hi"]);
+    assert_eq!(id, "2");
+    rtq.until(&id, "succeeded");
+    for command in ["status", "logs", "wait", "cancel", "resubmit"] {
+        let out = rtq.run(&[command, "1"]);
+        assert!(!out.status.success(), "{command}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("task 1 cannot be read"), "{command}: {said}");
+        assert!(said.contains("It needs a newer rtq"), "{command}: {said}");
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
+    let mut logs = Vec::new();
+    files_of(&rtq.home, &rtq.home.join("logs"), &mut logs);
+    let said: String = logs
+        .iter()
+        .map(|file| std::fs::read_to_string(rtq.home.join(file)).unwrap())
+        .collect();
+    assert!(said.contains("left out:"), "{said}");
+}

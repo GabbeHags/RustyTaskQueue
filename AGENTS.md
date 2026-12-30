@@ -61,7 +61,8 @@ run the real program are in `tests/cli.rs`.
 | `upgrade.rs` | `rtq update`: the build, trying the new program, putting it in place of the installed one and going back |
 | `sched.rs` | Which task goes next, and the queue as shown. No side effects |
 | `store.rs` | Files under `~/.rtq`, settings and run time history |
-| `config_version.rs` | The version of the config file's format, migration and backup |
+| `config_version.rs` | Reading a config file of an older version, and its backup |
+| `formats.rs` | The version of each stored file, the steps between versions and why one cannot be read |
 | `lookup.rs` | Which env file or other such file a task takes |
 | `estimator.rs` | Asking the line given with `--estimator-shell` |
 | `launch.rs` | Starting a task or an estimator: the one way to run what the user named |
@@ -113,7 +114,9 @@ run the real program are in `tests/cli.rs`.
   command lines of a task's processes.
 - rtq's own log holds task ids and settings, and no command line, variable or
   task output. Lines about an update also quote versions, commits, the program's
-  path and error messages. Say what a new line in it may quote before adding it.
+  path and error messages. A line about a stored file that is left out quotes its
+  path, its version and the system's error, and nothing that the file holds. Say
+  what a new line in it may quote before adding it.
 - Logs and run times are deleted only over a limit the user set, both unlimited by
   default. So are the older logs of rtq itself. A change that deletes anything needs a yes first.
 - `unsafe` lives only in `crates/rtq-sys`, which offers safe functions. The rest
@@ -124,6 +127,28 @@ run the real program are in `tests/cli.rs`.
   share. In `rtq-core` that is `platform.rs`.
 - There is one lock for the whole machine. Tasks already say what they need, so
   that separate CPU, GPU and disk locks can come later.
+
+## Stored files have versions
+
+Every file that rtq stores information in has a version, kept in `formats.rs`.
+The logs, the lock files and `last_id` have none. A new file or kind of line
+goes through `formats.rs` too.
+
+- Raise the version of a file when older ones need converting, or when an older
+  rtq would misread the new ones: a field that is renamed, removed or means
+  something else, a new field without a default, or a new value of a stored
+  enum. A new field with a default needs no new version.
+- With a new version comes one step from the version before it, in `formats.rs`
+  (for `config.toml`, in `config_version.rs`). A file goes through each step in
+  turn, as people can skip releases.
+- `crates/rtq-core/stored-files/` holds an example of each file, as released
+  versions of rtq wrote it. Never change one to make a test pass. When a release
+  adds a version or a field, add a folder of examples for that release.
+- `daemon.json`, `update.json` and the messages in `ipc.rs` are read by the old
+  program during an update. What an update uses in them may be added to but
+  never removed or changed.
+- A file of a newer rtq is never written over or deleted. Its version is read
+  from its start, so `format_version` stays the first key.
 
 ## Style
 

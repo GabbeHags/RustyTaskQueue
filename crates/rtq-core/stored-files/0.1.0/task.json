@@ -1,0 +1,74 @@
+{
+  "format_version": 1,
+  "id": 3,
+  "spec": {
+    "command": [
+      "cargo",
+      "test"
+    ],
+    "shell": true,
+    "cwd": "/work",
+    "name": "tests",
+    "needs": [
+      "cpu",
+      "gpu",
+      "disk"
+    ],
+    "estimate_secs": 60,
+    "estimator_shell": "./estimate.sh",
+    "priority": "low",
+    "key": "tests",
+    "worktree": "/work",
+    "branch": "main",
+    "env": {
+      "PATH": "/usr/bin"
+    },
+    "set_env": {
+      "TOKEN": "****"
+    },
+    "prepended": [
+      [
+        "PATH",
+        "/opt/bin"
+      ]
+    ],
+    "env_names": [
+      "PATH"
+    ],
+    "rtq_command": "rtq run -- cargo test",
+    "rtq_options": [
+      [
+        "--name",
+        "tests"
+      ]
+    ],
+    "resubmit_of": 1,
+    "changed_secrets": [
+      "TOKEN"
+    ],
+    "after": 2
+  },
+  "state": "failed",
+  "submitted_ms": 1000,
+  "started_ms": 2000,
+  "finished_ms": 3000,
+  "added_at": "2026-01-31 23:59:57",
+  "started_at": "2026-01-31 23:59:58",
+  "finished_at": "2026-01-31 23:59:59",
+  "exit_code": 1,
+  "note": "it failed",
+  "first": true,
+  "own_estimates": {
+    "history_secs": 61,
+    "estimator_secs": 62,
+    "scripts_secs": 63,
+    "scripts_at_least_secs": 64
+  },
+  "script_estimates": [
+    {
+      "path": "/work/build.sh",
+      "ms": 1500,
+      "complete": true
+    }
+  ]
+}

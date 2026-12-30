@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::formats::Unreadable;
 use crate::store::Config;
 
 /// Changes the settings of one version into those of the next.
@@ -16,8 +17,7 @@ pub(crate) type Step = fn(&mut toml::Table);
 /// version 1 until the first proper release.
 pub(crate) const STEPS: &[Step] = &[];
 
-/// The newest version, which is the one written.
-pub const CONFIG_VERSION: u32 = latest(STEPS);
+pub use crate::formats::CONFIG_VERSION;
 
 pub(crate) const fn latest(steps: &[Step]) -> u32 {
     steps.len() as u32 + 1
@@ -40,16 +40,11 @@ pub(crate) fn parse(path: &Path, text: &str, steps: &[Step]) -> Result<Parsed> {
     let version = match table.remove("version") {
         None => 1,
         Some(toml::Value::Integer(version)) if version > i64::from(latest) => {
-            let supported = match latest {
-                1 => "version 1".into(),
-                latest => format!("versions 1 to {latest}"),
-            };
-            bail!(
-                "config version {version} of {} is not supported: rtq {} supports {supported}. \
-                 Update rtq, or restore a backup.",
-                path.display(),
-                crate::VERSION
-            );
+            bail!(Unreadable::Newer {
+                path: path.to_path_buf(),
+                version: version.unsigned_abs(),
+                supported: latest,
+            });
         }
         Some(toml::Value::Integer(version)) if version >= 1 => version as u32,
         Some(other) => {

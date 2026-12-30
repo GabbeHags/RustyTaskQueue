@@ -1,18 +1,21 @@
 //! Everything rtq keeps on disk, under `~/.rtq` (or `RTQ_HOME`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub use crate::config_version::CONFIG_VERSION;
 use crate::config_version::{self, Parsed, Step};
 use crate::deny::Refusal;
+use crate::formats::{self, Format, Unreadable};
 use crate::found::{self, Found};
-use crate::journal::{Journal, Limits};
+use crate::journal::{Journal, Level, Limits};
 use crate::lookup::FileCopy;
 use crate::model::Task;
 use crate::platform;
@@ -302,8 +305,14 @@ pub struct DaemonInfo {
     pub version: String,
 }
 
+/// What `found.json` holds.
 #[derive(Serialize, Deserialize)]
-struct PartEntry {
+pub(crate) struct FoundFile<F> {
+    pub calls: F,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PartEntry {
     key: String,
     /// Milliseconds, or how many times a script ran in one task.
     value: u64,
@@ -311,7 +320,7 @@ struct PartEntry {
 }
 
 #[derive(Serialize, Deserialize)]
-struct HistoryEntry {
+pub(crate) struct HistoryEntry {
     key: String,
     secs: u64,
     at_ms: u64,
@@ -381,12 +390,11 @@ impl Store {
     /// Keeps the script as a task ran it. It is in the task's folder, so it
     /// counts toward `keep_logs_gb` and is removed with the task.
     pub fn save_script(&self, id: u64, script: &Script) -> Result<()> {
-        write_replace(&self.script_path(id), &serde_json::to_vec(script)?)
+        self.save(&formats::SCRIPT, &self.script_path(id), script)
     }
 
     pub fn load_script(&self, id: u64) -> Option<Script> {
-        let bytes = fs::read(self.script_path(id)).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        self.load(&formats::SCRIPT, &self.script_path(id))
     }
 
     fn found_path(&self, id: u64) -> PathBuf {
@@ -396,13 +404,13 @@ impl Store {
     /// Keeps the scripts that only the processes of a task could name. Apart
     /// from the script, which stays as it was when the task started.
     pub(crate) fn save_found(&self, id: u64, found: &Found) -> Result<()> {
-        write_replace(&self.found_path(id), &serde_json::to_vec(found)?)
+        let file = FoundFile { calls: found };
+        self.save(&formats::FOUND, &self.found_path(id), &file)
     }
 
     pub(crate) fn load_found(&self, id: u64) -> Found {
-        let bytes = fs::read(self.found_path(id)).ok();
-        let found = bytes.and_then(|bytes| serde_json::from_slice(&bytes).ok());
-        found.unwrap_or_default()
+        let file: Option<FoundFile<Found>> = self.load(&formats::FOUND, &self.found_path(id));
+        file.map(|file| file.calls).unwrap_or_default()
     }
 
     fn estimator_script_path(&self, id: u64) -> PathBuf {
@@ -411,15 +419,12 @@ impl Store {
 
     /// Keeps the script of a task's estimator, in its folder like the script.
     pub fn save_estimator_script(&self, id: u64, script: &Script) -> Result<()> {
-        write_replace(
-            &self.estimator_script_path(id),
-            &serde_json::to_vec(script)?,
-        )
+        let path = self.estimator_script_path(id);
+        self.save(&formats::ESTIMATOR_SCRIPT, &path, script)
     }
 
     pub fn load_estimator_script(&self, id: u64) -> Option<Script> {
-        let bytes = fs::read(self.estimator_script_path(id)).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        self.load(&formats::ESTIMATOR_SCRIPT, &self.estimator_script_path(id))
     }
 
     fn chain_path(&self, id: u64) -> PathBuf {
@@ -428,12 +433,11 @@ impl Store {
 
     /// Keeps the scripts that the commands of a chain call, as they were.
     pub fn save_chain(&self, id: u64, script: &Script) -> Result<()> {
-        write_replace(&self.chain_path(id), &serde_json::to_vec(script)?)
+        self.save(&formats::CHAIN, &self.chain_path(id), script)
     }
 
     pub fn load_chain(&self, id: u64) -> Option<Script> {
-        let bytes = fs::read(self.chain_path(id)).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        self.load(&formats::CHAIN, &self.chain_path(id))
     }
 
     fn env_file_path(&self, id: u64) -> PathBuf {
@@ -442,12 +446,11 @@ impl Store {
 
     /// Keeps the env file of a task. Like the script, it is in the task's folder.
     pub fn save_env_file(&self, id: u64, file: &FileCopy) -> Result<()> {
-        write_replace(&self.env_file_path(id), &serde_json::to_vec(file)?)
+        self.save(&formats::ENV_FILE, &self.env_file_path(id), file)
     }
 
     pub fn load_env_file(&self, id: u64) -> Option<FileCopy> {
-        let bytes = fs::read(self.env_file_path(id)).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        self.load(&formats::ENV_FILE, &self.env_file_path(id))
     }
 
     fn refusal_path(&self, id: u64) -> PathBuf {
@@ -457,12 +460,11 @@ impl Store {
     /// Keeps the refusal file that a task was checked against. Like the script,
     /// it counts toward `keep_logs_gb` and is removed with the task.
     pub fn save_refusal(&self, id: u64, refusal: &Refusal) -> Result<()> {
-        write_replace(&self.refusal_path(id), &serde_json::to_vec(refusal)?)
+        self.save(&formats::REFUSAL, &self.refusal_path(id), refusal)
     }
 
     pub fn load_refusal(&self, id: u64) -> Option<Refusal> {
-        let bytes = fs::read(self.refusal_path(id)).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        self.load(&formats::REFUSAL, &self.refusal_path(id))
     }
 
     /// The text of what is kept of a task beside the task itself, for a search:
@@ -499,12 +501,11 @@ impl Store {
 
     /// Keeps the processes a task started, in its folder like the script.
     pub fn save_processes(&self, id: u64, tree: &Tree) -> Result<()> {
-        write_replace(&self.processes_path(id), &serde_json::to_vec(tree)?)
+        self.save(&formats::PROCESSES, &self.processes_path(id), tree)
     }
 
     pub fn load_processes(&self, id: u64) -> Option<Tree> {
-        let bytes = fs::read(self.processes_path(id)).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        self.load(&formats::PROCESSES, &self.processes_path(id))
     }
 
     fn usage_path(&self, id: u64) -> PathBuf {
@@ -513,12 +514,11 @@ impl Store {
 
     /// Keeps what a task used, in its folder like the script.
     pub fn save_usage(&self, id: u64, usage: &Usage) -> Result<()> {
-        write_replace(&self.usage_path(id), &serde_json::to_vec(usage)?)
+        self.save(&formats::USAGE, &self.usage_path(id), usage)
     }
 
     pub fn load_usage(&self, id: u64) -> Option<Usage> {
-        let bytes = fs::read(self.usage_path(id)).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        self.load(&formats::USAGE, &self.usage_path(id))
     }
 
     pub fn daemon_file(&self) -> PathBuf {
@@ -541,14 +541,75 @@ impl Store {
     }
 
     pub fn save_task(&self, task: &Task) -> Result<()> {
-        let dir = self.task_dir(task.id);
-        fs::create_dir_all(&dir)?;
-        write_replace(&dir.join("task.json"), &serde_json::to_vec_pretty(task)?)
+        fs::create_dir_all(self.task_dir(task.id))?;
+        let path = self.task_file(task.id);
+        refuse_newer(&formats::TASK, &path)?;
+        write_replace(&path, &formats::encode_pretty(&formats::TASK, task)?)
+    }
+
+    fn task_file(&self, id: u64) -> PathBuf {
+        self.task_dir(id).join(formats::TASK.file)
     }
 
     pub fn load_task(&self, id: u64) -> Option<Task> {
-        let bytes = fs::read(self.task_dir(id).join("task.json")).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        self.load(&formats::TASK, &self.task_file(id))
+    }
+
+    /// What to say of a task that is not in the queue: that there is none, or
+    /// why its file cannot be read.
+    pub fn no_task(&self, id: u64) -> String {
+        match self.read::<Task>(&formats::TASK, &self.task_file(id)) {
+            Err(why) => format!("task {id} cannot be read: {why}"),
+            Ok(_) => format!("there is no task {id}"),
+        }
+    }
+
+    /// Reads one file of the queue; `None` when it is not there.
+    fn read<T: DeserializeOwned>(
+        &self,
+        format: &Format,
+        path: &Path,
+    ) -> Result<Option<T>, Unreadable> {
+        match fs::read(path) {
+            Ok(bytes) => formats::decode(format, path, &bytes).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Unreadable::Damaged {
+                path: path.to_path_buf(),
+                why: format!("it cannot be opened: {e}"),
+            }),
+        }
+    }
+
+    /// The same, with a warning in rtq's log for one that cannot be read.
+    fn load<T: DeserializeOwned>(&self, format: &Format, path: &Path) -> Option<T> {
+        self.read(format, path).unwrap_or_else(|why| {
+            self.warn_once(path, &why);
+            None
+        })
+    }
+
+    /// Says in rtq's log that a file is left out. Once for each file, as it is
+    /// read again and again.
+    fn warn_once(&self, path: &Path, why: &Unreadable) {
+        static SAID: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.insert(path.to_path_buf()) {
+            return;
+        }
+        let limits = self.config().unwrap_or_default().log_limits();
+        let message = format!("left out: {why}");
+        // A log that cannot be written has nowhere else to say so.
+        let _ = Journal::new(self.log_dir()).write(
+            Level::Warning,
+            &message,
+            limits,
+            crate::model::now_ms(),
+        );
+    }
+
+    fn save<T: Serialize>(&self, format: &Format, path: &Path, content: &T) -> Result<()> {
+        refuse_newer(format, path)?;
+        write_replace(path, &formats::encode(format, content)?)
     }
 
     pub fn load_tasks(&self) -> Vec<Task> {
@@ -579,6 +640,10 @@ impl Store {
             write_replace(&self.home.join("last_id"), id.to_string().as_bytes())?;
         }
         let dir = self.task_dir(id);
+        // What a newer rtq wrote is not deleted.
+        for format in &formats::OF_A_TASK {
+            refuse_newer(format, &dir.join(format.file))?;
+        }
         fs::remove_dir_all(&dir).with_context(|| format!("cannot remove {}", dir.display()))
     }
 
@@ -845,15 +910,38 @@ impl Store {
             .create(true)
             .append(true)
             .open(self.history_file())?;
-        writeln!(file, "{}", serde_json::to_string(&entry)?)?;
+        let mut line = formats::encode(&formats::HISTORY, &entry)?;
+        line.push(b'\n');
+        file.write_all(&line)?;
         Ok(())
     }
 
+    /// The lines of a file of one entry a line that can be read, and whether a
+    /// newer rtq wrote any of the others.
+    fn lines<T: DeserializeOwned>(&self, format: &Format, path: &Path) -> (Vec<T>, bool) {
+        let text = fs::read(path).unwrap_or_default();
+        let mut newer = false;
+        let mut entries = Vec::new();
+        for (number, line) in (1..).zip(text.split(|&b| b == b'\n')) {
+            if line.is_empty() {
+                continue;
+            }
+            match formats::decode(format, path, line) {
+                Ok(entry) => entries.push(entry),
+                Err(mut why) => {
+                    newer |= matches!(why, Unreadable::Newer { .. });
+                    if let Unreadable::Damaged { why, .. } = &mut why {
+                        *why = format!("line {number}: {why}");
+                    }
+                    self.warn_once(path, &why);
+                }
+            }
+        }
+        (entries, newer)
+    }
+
     fn runs(&self) -> Vec<HistoryEntry> {
-        let text = fs::read_to_string(self.history_file()).unwrap_or_default();
-        text.lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect()
+        self.lines(&formats::HISTORY, &self.history_file()).0
     }
 
     pub fn history(&self) -> History {
@@ -863,29 +951,26 @@ impl Store {
     /// Keeps the run times of scripts and programs, apart from those of tasks
     /// so that they cannot push each other out.
     pub(crate) fn record_parts(&self, parts: &[(String, u64)], at_ms: u64) -> Result<()> {
-        let mut text = String::new();
+        let mut text = Vec::new();
         for (key, value) in parts {
             let entry = PartEntry {
                 key: key.clone(),
                 value: *value,
                 at_ms,
             };
-            text.push_str(&serde_json::to_string(&entry)?);
-            text.push('\n');
+            text.extend(formats::encode(&formats::PARTS, &entry)?);
+            text.push(b'\n');
         }
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.parts_file())?;
-        file.write_all(text.as_bytes())?;
+        file.write_all(&text)?;
         Ok(())
     }
 
     fn part_runs(&self) -> Vec<PartEntry> {
-        let text = fs::read_to_string(self.parts_file()).unwrap_or_default();
-        text.lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect()
+        self.lines(&formats::PARTS, &self.parts_file()).0
     }
 
     pub(crate) fn parts(&self) -> History {
@@ -895,17 +980,32 @@ impl Store {
     /// Forgets all but the `keep` kinds of task that ran most recently, and as
     /// many scripts and programs.
     pub fn trim_history(&self, keep: usize) -> Result<()> {
-        let runs = self.runs();
-        trim(&self.history_file(), &runs, keep, |run| {
-            (&run.key, run.at_ms)
-        })?;
-        let parts = self.part_runs();
-        if parts.is_empty() {
+        // A file with lines of a newer rtq is left whole: rewriting it would
+        // lose them.
+        let (runs, newer) = self.lines::<HistoryEntry>(&formats::HISTORY, &self.history_file());
+        if !newer {
+            trim(
+                &formats::HISTORY,
+                &self.history_file(),
+                &runs,
+                keep,
+                |run| (&run.key, run.at_ms),
+            )?;
+        }
+        let (parts, newer) = self.lines::<PartEntry>(&formats::PARTS, &self.parts_file());
+        if parts.is_empty() || newer {
             return Ok(());
         }
-        trim(&self.parts_file(), &parts, keep, |part| {
+        trim(&formats::PARTS, &self.parts_file(), &parts, keep, |part| {
             (kind_of(&part.key), part.at_ms)
         })
+    }
+}
+
+fn refuse_newer(format: &Format, path: &Path) -> Result<()> {
+    match formats::newer_on_disk(format, path) {
+        Some(why) => Err(why.into()),
+        None => Ok(()),
     }
 }
 
@@ -916,6 +1016,7 @@ fn kind_of(key: &str) -> &str {
 
 /// Rewrites a file of one entry a line with the `keep` kinds that ran last.
 fn trim<T: Serialize>(
+    format: &Format,
     path: &Path,
     entries: &[T],
     keep: usize,
@@ -931,12 +1032,12 @@ fn trim<T: Serialize>(
     newest.sort_by_key(|(_, when)| std::cmp::Reverse(*when));
     let kept: std::collections::HashSet<&str> =
         newest.into_iter().take(keep).map(|(key, _)| key).collect();
-    let mut text = String::new();
+    let mut text = Vec::new();
     for entry in entries.iter().filter(|e| kept.contains(kind(e).0)) {
-        text.push_str(&serde_json::to_string(entry)?);
-        text.push('\n');
+        text.extend(formats::encode(format, entry)?);
+        text.push(b'\n');
     }
-    write_replace(path, text.as_bytes())
+    write_replace(path, &text)
 }
 /// Run times of earlier successful tasks, by key.
 #[derive(Clone, Debug, Default)]
@@ -1105,6 +1206,172 @@ mod tests {
     /// `rtq update` hands the queue of one version to the next, which leaves
     /// out a task it cannot read without a word. So a field that is added to
     /// a task needs a default: do not change this text to make the test pass.
+    /// Every file of one task, with what each is read by.
+    fn read_all(store: &Store) -> [bool; 9] {
+        [
+            store.load_task(1).is_some(),
+            store.load_script(1).is_some(),
+            store.load_chain(1).is_some(),
+            store.load_estimator_script(1).is_some(),
+            !store.load_found(1).is_empty(),
+            store.load_env_file(1).is_some(),
+            store.load_refusal(1).is_some(),
+            store.load_processes(1).is_some(),
+            store.load_usage(1).is_some(),
+        ]
+    }
+
+    fn save_all(store: &Store) -> Vec<Result<()>> {
+        let script = Script::read(Path::new("none.sh"));
+        let found = Found::from([("a.sh".to_string(), script.clone())]);
+        vec![
+            store.save_task(&Task::new(1, Spec::default())),
+            store.save_script(1, &script),
+            store.save_chain(1, &script),
+            store.save_estimator_script(1, &script),
+            store.save_found(1, &found),
+            store.save_env_file(1, &FileCopy::default()),
+            store.save_refusal(
+                1,
+                &Refusal {
+                    path: String::new(),
+                    text: None,
+                    forced: false,
+                    matched: None,
+                },
+            ),
+            store.save_processes(1, &Tree::default()),
+            store.save_usage(1, &Usage::default()),
+        ]
+    }
+
+    fn logged(store: &Store) -> String {
+        Journal::new(store.log_dir())
+            .read(None, 1 << 20)
+            .map_or_else(|_| String::new(), |chunk| chunk.text)
+    }
+
+    #[test]
+    fn every_file_of_a_task_is_written_with_its_version_and_read_back() {
+        let folder = crate::testing::Folder::new();
+        let store = Store {
+            home: folder.path().to_path_buf(),
+        };
+        fs::create_dir_all(store.task_dir(1)).unwrap();
+        assert!(save_all(&store).into_iter().all(|saved| saved.is_ok()));
+        assert_eq!(read_all(&store), [true; 9]);
+        for format in &formats::OF_A_TASK {
+            let text = fs::read_to_string(store.task_dir(1).join(format.file)).unwrap();
+            let start: String = text.split_whitespace().take(3).collect();
+            assert!(
+                start.starts_with("{\"format_version\":1"),
+                "{}",
+                format.file
+            );
+        }
+        store.remove_task(1).unwrap();
+    }
+
+    #[test]
+    fn a_file_of_a_newer_rtq_is_left_as_it_is() {
+        let newer = r#"{"format_version":2,"something":"new"}"#;
+        for (place, format) in formats::OF_A_TASK.iter().enumerate() {
+            let folder = crate::testing::Folder::new();
+            let store = Store {
+                home: folder.path().to_path_buf(),
+            };
+            fs::create_dir_all(store.task_dir(1)).unwrap();
+            assert!(save_all(&store).into_iter().all(|saved| saved.is_ok()));
+            let file = store.task_dir(1).join(format.file);
+            fs::write(&file, newer).unwrap();
+
+            let mut read = [true; 9];
+            read[place] = false;
+            assert_eq!(read_all(&store), read, "{}", format.file);
+            let saved = save_all(&store);
+            let refused: Vec<bool> = saved.iter().map(Result::is_err).collect();
+            let wanted: Vec<bool> = read.iter().map(|read| !read).collect();
+            assert_eq!(refused, wanted, "{}", format.file);
+            let why = store.remove_task(1).unwrap_err().to_string();
+            assert!(why.contains("needs a newer rtq") || why.contains("It needs a newer rtq"));
+            assert_eq!(fs::read_to_string(&file).unwrap(), newer);
+            let said = logged(&store);
+            assert_eq!(said.matches("left out:").count(), 1, "{said}");
+            assert!(said.contains(format.file), "{said}");
+        }
+    }
+
+    #[test]
+    fn why_a_task_is_not_there_is_said() {
+        let folder = crate::testing::Folder::new();
+        let store = Store {
+            home: folder.path().to_path_buf(),
+        };
+        assert_eq!(store.no_task(1), "there is no task 1");
+        folder.write("tasks/1/task.json", r#"{"format_version":2}"#);
+        let why = store.no_task(1);
+        assert!(
+            why.starts_with("task 1 cannot be read: format version 2"),
+            "{why}"
+        );
+        folder.write("tasks/1/task.json", "{}");
+        let why = store.no_task(1);
+        assert!(why.contains("is damaged"), "{why}");
+        // A folder in its place cannot be opened as a file.
+        fs::create_dir_all(store.task_dir(2).join("task.json")).unwrap();
+        let why = store.no_task(2);
+        assert!(why.contains("it cannot be opened"), "{why}");
+    }
+
+    #[test]
+    fn lines_of_a_newer_rtq_are_neither_used_nor_lost() {
+        let folder = crate::testing::Folder::new();
+        let store = Store {
+            home: folder.path().to_path_buf(),
+        };
+        let newer = "{\"format_version\":2,\"key\":\"new\"}\n";
+        for name in ["history.jsonl", "parts.jsonl"] {
+            folder.write(name, newer);
+        }
+        store.record_run("a", 1, 1).unwrap();
+        store.record_run("b", 2, 2).unwrap();
+        store
+            .record_parts(&[("p".into(), 3), ("q".into(), 4)], 3)
+            .unwrap();
+        assert_eq!(store.history().len(), 2);
+        assert_eq!(store.parts().len(), 2);
+        let files = || {
+            ["history.jsonl", "parts.jsonl"]
+                .map(|f| fs::read_to_string(store.home.join(f)).unwrap())
+        };
+        let before = files();
+        store.trim_history(1).unwrap();
+        assert_eq!(files(), before);
+        assert!(logged(&store).contains("It needs a newer rtq"));
+
+        // A damaged line is left out when the file is trimmed, as before.
+        for name in ["history.jsonl", "parts.jsonl"] {
+            fs::remove_file(store.home.join(name)).unwrap();
+        }
+        let other = Store {
+            home: folder.path().join("damaged"),
+        };
+        folder.write("damaged/history.jsonl", "half a li\n");
+        other.record_run("a", 1, 1).unwrap();
+        other.record_run("b", 2, 2).unwrap();
+        other.trim_history(1).unwrap();
+        let left = fs::read_to_string(other.home.join("history.jsonl")).unwrap();
+        assert_eq!(
+            left,
+            "{\"format_version\":1,\"key\":\"b\",\"secs\":2,\"at_ms\":2}\n"
+        );
+        assert!(
+            logged(&other).contains("is damaged: line 1:"),
+            "{}",
+            logged(&other)
+        );
+    }
+
     #[test]
     fn a_task_saved_by_an_earlier_version_is_still_read() {
         let folder = crate::testing::Folder::new();

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::formats;
 use crate::store::Store;
 
 /// How long after rtq stopped an update is taken to be given up.
@@ -20,7 +21,7 @@ pub(crate) const NOT_STARTED: &str = "rtq is being updated, so it is not started
                                       was given up";
 
 #[derive(Serialize, Deserialize)]
-struct Record {
+pub(crate) struct Record {
     /// When the update asked rtq to stop, or when rtq then ended, if later.
     since_ms: u64,
 }
@@ -28,7 +29,8 @@ struct Record {
 /// Records that rtq is being updated, from `now_ms`.
 pub(crate) fn record(store: &Store, now_ms: u64) -> Result<()> {
     let record = Record { since_ms: now_ms };
-    crate::store::write_replace(&store.update_file(), &serde_json::to_vec(&record)?)
+    let bytes = formats::encode(&formats::UPDATE, &record)?;
+    crate::store::write_replace(&store.update_file(), &bytes)
 }
 
 pub(crate) fn remove(store: &Store) -> Result<()> {
@@ -41,8 +43,9 @@ pub(crate) fn remove(store: &Store) -> Result<()> {
 }
 
 fn since(store: &Store) -> Option<u64> {
-    let bytes = std::fs::read(store.update_file()).ok()?;
-    let record: Record = serde_json::from_slice(&bytes).ok()?;
+    let path = store.update_file();
+    let bytes = std::fs::read(&path).ok()?;
+    let record: Record = formats::decode(&formats::UPDATE, &path, &bytes).ok()?;
     Some(record.since_ms)
 }
 

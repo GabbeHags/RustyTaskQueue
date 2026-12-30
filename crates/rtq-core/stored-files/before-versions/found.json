@@ -1,0 +1,26 @@
+{
+  "$DIR/test.sh": {
+    "path": "/work/build.sh",
+    "text": "make\n./test.sh\n",
+    "note": "as it was",
+    "as_now": true,
+    "calls": [
+      {
+        "path": "/work/test.sh",
+        "text": "cargo test\n",
+        "note": null,
+        "as_now": false,
+        "line": 2,
+        "again": [
+          3
+        ],
+        "own_process": true
+      }
+    ],
+    "line": 1,
+    "again": [
+      4
+    ],
+    "own_process": true
+  }
+}
