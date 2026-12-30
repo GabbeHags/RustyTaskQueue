@@ -1158,7 +1158,7 @@ impl Daemon {
         let (task_ended, ended) = std::sync::mpsc::channel();
         let sampler = {
             let (tree, usage) = (tree.clone(), usage.clone());
-            std::thread::spawn(move || usage::measure(&tree, &usage, &ended))
+            std::thread::spawn(move || usage::measure(&tree, &usage, &ended, Instant::now()))
         };
         let status = child.wait();
         if let Some(running) = self.core().running.get_mut(&id) {

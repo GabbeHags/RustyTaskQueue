@@ -191,11 +191,18 @@ impl Usage {
 /// Measures a running task until `ended` says so, by a message or by being
 /// dropped. It has a thread of its own, as asking the GPU counters takes a
 /// while, and the watching of processes must not wait for that.
-pub(crate) fn measure(tree: &ProcessTree, usage: &Mutex<Usage>, ended: &Receiver<()>) {
-    let started = Instant::now();
+///
+/// The looks are counted from `started`, which the caller gives so that a test
+/// does not depend on how soon its thread gets to run.
+pub(crate) fn measure(
+    tree: &ProcessTree,
+    usage: &Mutex<Usage>,
+    ended: &Receiver<()>,
+    started: Instant,
+) {
     let running = |wait| ended.recv_timeout(wait) == Err(RecvTimeoutError::Timeout);
-    // A task that is over by now is left alone: there is nothing to say of it.
-    if !running(SHORTEST) {
+    // A task that is over before a look can say anything is left alone.
+    if !running(SHORTEST.saturating_sub(started.elapsed())) && started.elapsed() < SHORTEST {
         return;
     }
     let mut meter = Meter::new();
@@ -422,13 +429,13 @@ mod tests {
     }
 
     /// The helper above, after it has come to rest.
-    struct Resting {
+    pub(super) struct Resting {
         child: Child,
-        tree: ProcessTree,
+        pub(super) tree: ProcessTree,
     }
 
     impl Resting {
-        fn new() -> Resting {
+        pub(super) fn new() -> Resting {
             let mut command = Command::new(std::env::current_exe().unwrap());
             command
                 .args(["--exact", "usage::tests::measured_helper", "--nocapture"])
@@ -451,13 +458,23 @@ mod tests {
     /// Measures `tree` for as long as `meanwhile` runs. The whole test run is
     /// ended if the measuring then goes on, as a test that hangs says nothing.
     fn measured(tree: &ProcessTree, meanwhile: impl FnOnce(&Mutex<Usage>)) -> Usage {
+        measured_after(tree, Duration::ZERO, meanwhile)
+    }
+
+    /// The same, for a task that had run for `before` when measuring began.
+    pub(super) fn measured_after(
+        tree: &ProcessTree,
+        before: Duration,
+        meanwhile: impl FnOnce(&Mutex<Usage>),
+    ) -> Usage {
         let usage = Mutex::new(Usage::new());
         std::thread::scope(|scope| {
             let (end, ended) = channel();
             let (done, returned) = channel();
             let usage = &usage;
             scope.spawn(move || {
-                measure(tree, usage, &ended);
+                let started = Instant::now().checked_sub(before).unwrap();
+                measure(tree, usage, &ended, started);
                 let _ = done.send(());
             });
             meanwhile(usage);
@@ -483,9 +500,9 @@ mod tests {
     fn a_task_that_ends_before_the_first_look_is_due_is_looked_at_then() {
         let _limit = crate::testing::time_limit();
         let task = Resting::new();
-        let usage = measured(&task.tree, |_| {
-            std::thread::sleep(SHORTEST + Duration::from_millis(100));
-        });
+        // Already due, and ended at once: how long this test or the measuring
+        // is held up on a busy machine then makes no difference.
+        let usage = measured_after(&task.tree, SHORTEST, |_| {});
         assert_eq!(usage.times.len(), 1);
     }
 
@@ -532,7 +549,23 @@ mod tests {
 mod properties {
     use proptest::prelude::*;
 
+    use super::tests::{Resting, measured_after};
     use super::*;
+
+    proptest! {
+        // Every case starts a process.
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn a_task_that_ends_once_a_look_is_due_is_looked_at_once(late_ms in 0u64..5000) {
+            let _limit = crate::testing::time_limit();
+            let task = Resting::new();
+            let before = SHORTEST + Duration::from_millis(late_ms);
+            let usage = measured_after(&task.tree, before, |_| {});
+            prop_assert_eq!(usage.times.len(), 1);
+            prop_assert!(usage.times[0] >= before.as_millis() as u64);
+        }
+    }
 
     /// The time since the look before, in ms, and the CPU in use then.
     fn looks() -> impl Strategy<Value = Vec<(u64, f64)>> {
