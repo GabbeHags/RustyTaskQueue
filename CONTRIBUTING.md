@@ -242,6 +242,8 @@ When `main` changes the workflows, `.github/actions/`, `.github/scripts/`, `scri
 `Cargo.lock`, the runs
 going on for open pull requests into it are cancelled, and `checks` is run again
 where it had passed and fails. Rebase on `main` to test it with the new files.
+`release.yml` and `release-version.sh` are the exception: no pull request check
+runs them.
 
 The repository owner reviews and decides. Changes are merged by rebase, so each commit
 lands on `main` as it is: keep them few, with subjects that say what they do. The
