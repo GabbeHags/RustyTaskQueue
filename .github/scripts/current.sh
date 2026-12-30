@@ -10,6 +10,9 @@ set -euo pipefail
 # the dependencies, lints and build profiles, the lock file and `.cargo/`; and
 # those of nextest in `.config/`.
 paths=(.github/workflows .github/actions .github/scripts scripts .cargo .config ':(glob)**/Cargo.toml' Cargo.lock)
+# No check of a pull request runs these, so a change to them alone says nothing
+# about how one would be checked today.
+paths+=(':(exclude).github/workflows/release.yml' ':(exclude).github/scripts/release-version.sh')
 
 # Along the first parents, so that a merge commit counts as the change, and not
 # the commits it brought in.
