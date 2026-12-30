@@ -187,6 +187,12 @@ a merge. A maintainer may merge without it, for example when the change makes no
 difference to what the program does. Code that both systems share needs a test
 that runs on Linux.
 
+The mutants are counted after the tests, when a `.rs` file changed and the tests
+of at least one system passed, and each system tries its own only when its tests
+passed. So `mutants` fails when the tests of a system that has mutants to try
+did not pass, and when the tests of both fail. With no `.rs` file changed there
+is nothing to try, and it passes.
+
 To run it yourself, install it once:
 
 ```powershell
