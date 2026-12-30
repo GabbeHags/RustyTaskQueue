@@ -96,3 +96,62 @@ pub(crate) fn time_limit() -> TimeLimit {
     });
     TimeLimit(sender)
 }
+
+/// One answer of a server that stands in for another.
+#[derive(Clone)]
+pub(crate) struct Answer(Vec<u8>);
+
+impl Answer {
+    fn new(status: &str, headers: &str, length: usize, body: &[u8]) -> Answer {
+        let head = format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {length}\r\nConnection: close\r\n\r\n"
+        );
+        Answer([head.as_bytes(), body].concat())
+    }
+
+    pub fn ok(body: &[u8]) -> Answer {
+        Answer::new("200 OK", "", body.len(), body)
+    }
+
+    pub fn status(status: &str) -> Answer {
+        Answer::new(status, "", 0, b"")
+    }
+
+    pub fn moved(to: &str) -> Answer {
+        Answer::new("302 Found", &format!("Location: {to}\r\n"), 0, b"")
+    }
+
+    /// Ends after `sent` bytes of `body`, as a broken connection does.
+    pub fn cut_off_after(body: &[u8], sent: usize) -> Answer {
+        Answer::new("200 OK", "", body.len(), &body[..sent])
+    }
+
+    pub fn cut_off(body: &[u8]) -> Answer {
+        Answer::cut_off_after(body, body.len() - 1)
+    }
+}
+
+/// A web server on this computer that answers by path, any number of times, and
+/// says where it is. Other paths are not found. It ends with the tests.
+pub(crate) fn serve_paths(answers: Vec<(String, Answer)>) -> String {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", server.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in server.incoming() {
+            let stream = stream.unwrap();
+            let mut asked = BufReader::new(&stream);
+            let mut first = String::new();
+            asked.read_line(&mut first).unwrap();
+            let mut line = String::new();
+            while asked.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            let path = first.split(' ').nth(1).unwrap_or_default();
+            let answer = answers.iter().find(|(p, _)| p == path);
+            let answer = answer.map_or(Answer::status("404 Not Found"), |(_, a)| a.clone());
+            // The one that asked may have given up.
+            let _ = (&stream).write_all(&answer.0);
+        }
+    });
+    url
+}

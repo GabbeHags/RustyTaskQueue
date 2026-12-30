@@ -7,17 +7,40 @@
 
 ## Install from a GitHub release
 
-A release has no program to download: it is built on your computer, so you need
-what [building from source](#build-from-source) needs, but no copy of the code.
-Take the tag of the release you want from the
-[releases](https://github.com/GabbeHags/RustyTaskQueue/releases), and put it in
-place of `v0.1.0`:
+A release has a program for Windows and one for Linux, both for x86_64, so you
+need neither Rust nor the code. The Linux program needs Ubuntu 24.04 or another
+system with glibc 2.39 or newer. If no release is listed under
+[releases](https://github.com/GabbeHags/RustyTaskQueue/releases), or yours is
+another system, [build from source](#build-from-source).
+
+On Windows, in PowerShell, this puts `rtq.exe` in `~\.cargo\bin`; any other folder
+on your `PATH` will do:
 
 ```powershell
-cargo install --git https://github.com/GabbeHags/RustyTaskQueue --tag v0.1.0 --locked rtq
+$url = "https://github.com/GabbeHags/RustyTaskQueue/releases/latest/download/rtq-x86_64-windows.exe"
+New-Item -ItemType Directory -Force "$HOME\.cargo\bin" | Out-Null
+Invoke-WebRequest $url -OutFile "$HOME\.cargo\bin\rtq.exe"
+Invoke-RestMethod "$url.sha256"
+Get-FileHash "$HOME\.cargo\bin\rtq.exe"
 ```
 
-If no release is listed there, [build from source](#build-from-source).
+The last two commands print the checksum of the release and of your file, which
+have to be the same, apart from capitals.
+
+On Linux:
+
+```sh
+url=https://github.com/GabbeHags/RustyTaskQueue/releases/latest/download
+curl -fLO "$url/rtq-x86_64-linux" -fLO "$url/rtq-x86_64-linux.sha256"
+sha256sum -c rtq-x86_64-linux.sha256
+install -D -m 755 rtq-x86_64-linux ~/.local/bin/rtq
+```
+
+Check that it works, in a new terminal:
+
+```powershell
+rtq --version
+```
 
 ## Build from source
 
@@ -52,16 +75,16 @@ rtq --version
 rtq update
 ```
 
-This builds the latest release, waits for the running task to finish, replaces
-the program and starts it. For the newest code on `main`, released or not:
+This downloads the latest release, waits for the running task to finish, replaces
+the program and starts it. It needs no other program. For the newest code on `main`, released or not:
 
 ```powershell
 rtq update --dev
 ```
 
-Waiting tasks, settings, history and logs are kept. Looking up the latest release
-takes `curl`, which Windows and most other systems come with. See
-[Updating rtq](guide.md#updating-rtq).
+`--dev` builds that code, so it needs what [building from source](#build-from-source)
+needs, apart from a copy of the code. Waiting tasks, settings, history and logs are
+kept. See [Updating rtq](guide.md#updating-rtq).
 
 ## Update from a copy of the repository
 

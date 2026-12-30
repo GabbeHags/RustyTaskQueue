@@ -498,17 +498,18 @@ fn update(store: &Store, dev: bool) -> Result<i32> {
                 .inspect_err(|e| upgrade::note_failure(store, version, e))?,
         ),
     };
-    let (source, newest) = match &release {
+    let tag = release.as_ref().map(|r| r.tag.clone());
+    let (source, newest) = match release {
         None => (upgrade::Source::main(), "the newest on main".to_string()),
-        Some(tag) => (
-            upgrade::Source::release(tag),
-            format!("the latest release, {tag}"),
-        ),
+        Some(release) => {
+            let newest = format!("the latest release, {}", release.tag);
+            (upgrade::Source::release(release), newest)
+        }
     };
     // Asked for before the program is moved aside, which changes the answer on
     // Linux.
     let installed = std::env::current_exe()?;
-    if let Some(tag) = &release {
+    if let Some(tag) = &tag {
         upgrade::note(store, Level::Info, &format!("the latest release is {tag}"));
     }
     let updated = upgrade::run(&source, store, &installed, version, &mut waiting_to_update)?;

@@ -13,10 +13,13 @@ anyhow.workspace = true
 getrandom.workspace = true
 regex-lite.workspace = true
 rtq-sys.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 similar.workspace = true
 toml.workspace = true
+ureq.workspace = true
 which.workspace = true
 
 [lints]

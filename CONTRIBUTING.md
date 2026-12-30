@@ -221,18 +221,47 @@ asks. `rtq update` installs the latest one.
    the commits since the latest release decides (see [Commits](#commits)), run
    `cargo build` so that `Cargo.lock` follows, and merge that into `main`. The first release is the
    version that is there.
-2. When the checks on `main` are done, publish the release on its newest commit,
-   with the version after a `v` as its tag:
+2. When the checks on `main` are done, build the two programs from its newest
+   commit, each on its own system. `rtq update` downloads them, so a release
+   without them cannot be installed. On Windows:
 
    ```powershell
-   gh release create v0.1.0 --target main --title v0.1.0 --generate-notes
+   $env:RUSTFLAGS = "-C target-feature=+crt-static"
+   cargo build --release --locked
+   Copy-Item target/release/rtq.exe rtq-x86_64-windows.exe
+   $sum = (Get-FileHash rtq-x86_64-windows.exe).Hash.ToLower()
+   Set-Content rtq-x86_64-windows.exe.sha256 "$sum  rtq-x86_64-windows.exe"
    ```
 
-3. Check that `rtq update` installs it: `rtq --version` shows the commit of the
+   The flag lets it start without the Visual C++ redistributable. On Ubuntu
+   24.04, so that it also runs on that and newer systems:
+
+   ```sh
+   cargo build --release --locked
+   cp target/release/rtq rtq-x86_64-linux
+   sha256sum rtq-x86_64-linux > rtq-x86_64-linux.sha256
+   ```
+
+3. Attach all four files to a draft, and publish it when they are there, with the
+   version after a `v` as its tag. A published release cannot be changed:
+
+   ```powershell
+   gh release create v0.1.0 --draft --target main --title v0.1.0 --generate-notes rtq-x86_64-windows.exe rtq-x86_64-windows.exe.sha256 rtq-x86_64-linux rtq-x86_64-linux.sha256
+   ```
+
+   ```powershell
+   gh release edit v0.1.0 --draft=false
+   ```
+
+4. Check that `rtq update` installs it: `rtq --version` shows the commit of the
    tag.
 
-A tag alone is not a release, and neither is a draft or a prerelease. No program
-is attached: everyone builds it from the tag.
+A tag alone is not a release, and neither is a draft or a prerelease.
+
+To try an update before publishing, set `RTQ_RELEASES_URL` to a server of your
+own. It answers there as GitHub does for the latest release, with `tag_name` and
+`assets` that each have a `name` and a `browser_download_url`, and at
+`commits/<tag>` beside it with the commit of the tag, as text.
 
 ## Use of AI
 

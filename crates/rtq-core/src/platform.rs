@@ -12,6 +12,6 @@ mod windows;
 use windows as imp;
 
 pub(crate) use imp::{
-    PATH_LIST_SEPARATOR, SHELL_DIALECT, keep_private, name_key, path_key, same_folder_name,
-    same_name, shell_command, url_opener, with_native_separators,
+    PATH_LIST_SEPARATOR, SHELL_DIALECT, keep_private, make_executable, name_key, path_key,
+    same_folder_name, same_name, shell_command, url_opener, with_native_separators,
 };

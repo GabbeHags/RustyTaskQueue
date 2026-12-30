@@ -93,3 +93,13 @@ mod properties {
         }
     }
 }
+
+#[test]
+fn a_downloaded_file_can_be_run_by_all_and_changed_by_its_owner_alone() {
+    let folder = folder("executable");
+    let file = folder.join("rtq");
+    fs::write(&file, "").unwrap();
+    make_executable(&file).unwrap();
+    assert_eq!(mode(&file), 0o755);
+    let _ = fs::remove_dir_all(&folder);
+}

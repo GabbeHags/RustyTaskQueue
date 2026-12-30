@@ -1,5 +1,6 @@
-//! `rtq update`: builds the new program while the queue runs, then stops rtq,
-//! puts the new program in place of the installed one and starts it.
+//! `rtq update`: downloads the released program, or builds the newest code, while
+//! the queue runs, then stops rtq, puts the new program in place of the
+//! installed one and starts it.
 //!
 //! All that can fail for everyday reasons comes before rtq is asked to stop, and
 //! what fails after that leaves the old program in place.
@@ -24,6 +25,7 @@ use anyhow::{Context, Result, bail};
 use crate::check::{self, Problem, Report};
 use crate::client::{self, Stopped};
 use crate::journal::Level;
+use crate::release::{GitHub, Release};
 use crate::store::Store;
 use crate::update;
 
@@ -42,15 +44,19 @@ pub fn note_failure(store: &Store, version: &str, e: &anyhow::Error) {
     note(store, Level::Error, &message);
 }
 
-/// What an update takes from outside: the code, the build and the background
+/// What an update takes from outside: the new program and the background
 /// process. Tests stand in for it, so that they need no network.
 pub trait System {
-    /// The commit the new program would be built from, if that can be told
-    /// without building it.
+    /// The commit the new program is built from, if that can be told without
+    /// getting it.
     fn head(&self) -> Option<String>;
 
-    /// Builds the new program somewhere under `folder`, and says where.
-    fn build(&self, folder: &Path) -> Result<PathBuf>;
+    /// Whether `obtain` downloads a released program rather than building code.
+    fn downloads(&self) -> bool;
+
+    /// Downloads or builds the new program somewhere under `folder`, and says
+    /// where.
+    fn obtain(&self, folder: &Path) -> Result<PathBuf>;
 
     /// The version that a program says it is. This also shows that it runs.
     fn version(&self, program: &Path) -> Result<String> {
@@ -110,12 +116,13 @@ pub trait System {
     }
 }
 
-/// Code of the repository, built with cargo straight from it.
+/// Where the new program comes from: a release, or the code of the repository.
 pub struct Source {
     cargo: OsString,
     repository: String,
-    /// The tag of a release; without one, the newest code on `main`.
-    release: Option<String>,
+    /// Without one, the newest code on `main`, built with cargo.
+    release: Option<Release>,
+    github: GitHub,
 }
 
 impl Source {
@@ -125,12 +132,13 @@ impl Source {
             cargo: std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
             repository: env!("CARGO_PKG_REPOSITORY").to_string(),
             release: None,
+            github: GitHub::new(),
         }
     }
 
-    pub fn release(tag: &str) -> Source {
+    pub fn release(release: Release) -> Source {
         Source {
-            release: Some(tag.to_string()),
+            release: Some(release),
             ..Source::main()
         }
     }
@@ -138,33 +146,21 @@ impl Source {
 
 impl System for Source {
     fn head(&self) -> Option<String> {
-        let refs = match &self.release {
-            None => vec!["refs/heads/main".to_string()],
-            // An annotated tag is an object of its own, and `^{}` names the
-            // commit that it is on.
-            Some(tag) => vec![format!("refs/tags/{tag}"), format!("refs/tags/{tag}^{{}}")],
-        };
-        let output = Command::new("git")
-            .args(["ls-remote", &self.repository])
-            .args(refs)
-            // A question for a password would never be answered.
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        let said = String::from_utf8(output.stdout).ok()?;
-        output.status.success().then(|| commit(&said))?
+        let name = self.release.as_ref().map_or("main", |r| r.tag.as_str());
+        self.github.commit(name).ok()
     }
 
-    fn build(&self, folder: &Path) -> Result<PathBuf> {
+    fn downloads(&self) -> bool {
+        self.release.is_some()
+    }
+
+    fn obtain(&self, folder: &Path) -> Result<PathBuf> {
+        if let Some(release) = &self.release {
+            return self.github.download(release, folder);
+        }
         let status = Command::new(&self.cargo)
             .args(["install", "--git", &self.repository])
-            .args(match &self.release {
-                None => ["--branch", "main"],
-                Some(tag) => ["--tag", tag],
-            })
-            .args(["--locked", "--force", "--root"])
+            .args(["--branch", "main", "--locked", "--force", "--root"])
             .arg(folder)
             .arg("rtq")
             // Not the caller's folder, which may choose another toolchain.
@@ -228,9 +224,15 @@ fn steps(
         bail!("another `rtq update` is going on");
     }
     let head = system.head();
+    let (getting, got) = match system.downloads() {
+        true => ("downloading", "downloaded"),
+        false => ("building", "built"),
+    };
     match &head {
         Some(head) => info(&format!("the commit to install is {head}")),
-        None => info("cannot tell the commit to install, so it is built to find out"),
+        None => info(&format!(
+            "cannot tell the commit to install, so it is {got} to find out"
+        )),
     }
     if head.is_some_and(|head| built_from(version, &head)) {
         // Also ends an update by hand that this one was meant to finish.
@@ -243,16 +245,22 @@ fn steps(
 
     let folder = store.home.join("upgrade");
     std::fs::create_dir_all(&folder)?;
-    info("building the new version; what the build says is not kept here");
-    let building = Instant::now();
-    let built = system.build(&folder)?;
-    let new_version = system.version(&built)?;
-    let took = building.elapsed().as_secs();
-    info(&format!("built rtq {new_version} in {took} s"));
+    match system.downloads() {
+        true => info(&format!("{getting} the new version")),
+        false => info(&format!(
+            "{getting} the new version; what the build says is not kept here"
+        )),
+    }
+    let began = Instant::now();
+    let new_program = system.obtain(&folder)?;
+    let new_version = system.version(&new_program)?;
+    let took = began.elapsed().as_secs();
+    info(&format!("{got} rtq {new_version} in {took} s"));
     // Beside the installed one, so that putting it in place is only a rename,
     // and so that a folder that cannot be written is found out now.
     let staged = beside(installed, "new");
-    std::fs::copy(&built, &staged).with_context(|| format!("cannot write {}", staged.display()))?;
+    std::fs::copy(&new_program, &staged)
+        .with_context(|| format!("cannot write {}", staged.display()))?;
 
     let new = New {
         system,
@@ -316,7 +324,7 @@ impl std::fmt::Display for FailedStart {
 
 impl std::error::Error for FailedStart {}
 
-/// A built program, on its way into place.
+/// A new program, on its way into place.
 struct New<'a> {
     system: &'a dyn System,
     store: &'a Store,
@@ -468,17 +476,6 @@ fn beside(program: &Path, tag: &str) -> PathBuf {
     program.with_file_name(name)
 }
 
-/// The commit in what `git ls-remote` printed for one branch or tag.
-fn commit(listed: &str) -> Option<String> {
-    let mut refs = listed.lines().filter_map(|line| line.split_once('\t'));
-    let first = refs.next()?;
-    // What an annotated tag is on comes after the tag itself.
-    let commit = refs
-        .find(|(_, name)| name.ends_with("^{}"))
-        .unwrap_or(first);
-    Some(commit.0.to_string())
-}
-
 /// Whether a version such as `0.1.0 (a1b2c3d)` was built from the commit
 /// `head`.
 fn built_from(version: &str, head: &str) -> bool {
@@ -523,7 +520,8 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     use super::*;
-    use crate::testing::{Folder, time_limit};
+    use crate::release::scripted::{at, checksum, release};
+    use crate::testing::{Answer, Folder, serve_paths, time_limit};
 
     const OLD: &str = "0.1.0 (aaaaaaa)";
     const NEW: &str = "0.1.0 (bbbbbbb)";
@@ -552,6 +550,8 @@ mod tests {
     pub(super) struct Fake {
         pub head: Option<String>,
         pub fails: Fails,
+        /// Whether the new program is a released one.
+        pub releases: bool,
         pub running: Cell<bool>,
         pub built: Cell<bool>,
         /// The program that each first start was asked for, and whether it
@@ -569,7 +569,11 @@ mod tests {
             self.head.clone()
         }
 
-        fn build(&self, folder: &Path) -> Result<PathBuf> {
+        fn downloads(&self) -> bool {
+            self.releases
+        }
+
+        fn obtain(&self, folder: &Path) -> Result<PathBuf> {
             self.built.set(true);
             if self.fails == Fails::Build {
                 bail!("no build");
@@ -730,6 +734,40 @@ mod tests {
             lines[9].ends_with(&format!("from rtq {OLD} to {NEW}")),
             "{lines:#?}"
         );
+    }
+
+    #[test]
+    fn the_log_says_whether_the_new_program_was_downloaded_or_built() {
+        let _limit = time_limit();
+        for (releases, wanted) in [
+            (
+                true,
+                [
+                    "info cannot tell the commit to install, so it is downloaded to find out",
+                    "info downloading the new version",
+                    "info downloaded rtq ",
+                ],
+            ),
+            (
+                false,
+                [
+                    "info cannot tell the commit to install, so it is built to find out",
+                    "info building the new version; what the build says is not kept here",
+                    "info built rtq ",
+                ],
+            ),
+        ] {
+            let (_folder, store, program) = installed();
+            let system = Fake {
+                releases,
+                ..Fake::default()
+            };
+            updated(&system, &store, &program).unwrap();
+            let lines = logged(&store);
+            for (line, wanted) in lines.iter().zip(wanted) {
+                assert!(line.starts_with(wanted), "{line} is not {wanted}");
+            }
+        }
     }
 
     #[test]
@@ -920,7 +958,11 @@ mod tests {
                 fn head(&self) -> Option<String> {
                     None
                 }
-                fn build(&self, _: &Path) -> Result<PathBuf> {
+                fn downloads(&self) -> bool {
+                    false
+                }
+
+                fn obtain(&self, _: &Path) -> Result<PathBuf> {
                     bail!("not built")
                 }
             }
@@ -1002,7 +1044,11 @@ mod tests {
             None
         }
 
-        fn build(&self, _: &Path) -> Result<PathBuf> {
+        fn downloads(&self) -> bool {
+            false
+        }
+
+        fn obtain(&self, _: &Path) -> Result<PathBuf> {
             let version = format!("echo rtq {NEW}");
             Ok(scripted::program(
                 &self.0,
@@ -1137,7 +1183,11 @@ mod tests {
                 fn head(&self) -> Option<String> {
                     None
                 }
-                fn build(&self, _: &Path) -> Result<PathBuf> {
+                fn downloads(&self) -> bool {
+                    false
+                }
+
+                fn obtain(&self, _: &Path) -> Result<PathBuf> {
                     bail!("not built")
                 }
             }
@@ -1154,9 +1204,10 @@ mod tests {
             cargo: scripted::program(&folder, name, windows, unix).into(),
             repository: "https://example.invalid/rtq".into(),
             release: None,
+            github: GitHub::new(),
         };
         let good = cargo("good", ">asked echo %*", "echo \"$@\" > asked");
-        let built = good.build(&into).unwrap();
+        let built = good.obtain(&into).unwrap();
         let name = format!("rtq{}", std::env::consts::EXE_SUFFIX);
         assert_eq!(built, into.join("bin").join(name));
         // Run from the folder itself, with a root of its own.
@@ -1165,68 +1216,57 @@ mod tests {
                       --root ";
         assert!(asked.replace('"', "").starts_with(wanted), "{asked}");
         assert!(asked.trim().replace('"', "").ends_with(" rtq"), "{asked}");
-        let release = Source {
-            release: Some("v1.2.3".into()),
-            ..good
-        };
-        release.build(&into).unwrap();
-        let asked = std::fs::read_to_string(into.join("asked")).unwrap();
-        let wanted = "install --git https://example.invalid/rtq --tag v1.2.3 --locked ";
-        assert!(asked.replace('"', "").starts_with(wanted), "{asked}");
-        assert!(cargo("bad", "exit /b 1", "exit 1").build(&into).is_err());
+        assert!(cargo("bad", "exit /b 1", "exit 1").obtain(&into).is_err());
         let none = Source {
             cargo: folder.path().join("none").into(),
             ..Source::main()
         };
-        assert!(none.build(&into).is_err());
+        assert!(none.obtain(&into).is_err());
     }
 
     #[test]
-    fn the_newest_commit_is_the_one_at_the_head_of_main() {
-        let folder = Folder::new();
-        let git = |args: &[&str]| {
-            let output = Command::new("git")
-                .arg("-C")
-                .arg(folder.path())
-                .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
-                .args(["-c", "commit.gpgsign=false"])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "git {args:?}");
-            String::from_utf8(output.stdout).unwrap().trim().to_string()
-        };
-        git(&["init", "--quiet", "--initial-branch=main"]);
-        let repository = |path: &Path| Source {
-            repository: path.display().to_string(),
+    fn the_commit_is_the_one_of_the_release_or_the_head_of_main() {
+        let _limit = time_limit();
+        let server = serve_paths(vec![
+            ("/commits/main".to_string(), Answer::ok(b"aaaaaaaaaa")),
+            ("/commits/v1.2.3".to_string(), Answer::ok(b"bbbbbbbbbb")),
+        ]);
+        let source = |release| Source {
+            release,
+            github: at(server.clone()),
             ..Source::main()
         };
-        // No commit yet, so no branch.
-        assert_eq!(repository(folder.path()).head(), None);
-        git(&["commit", "--quiet", "--allow-empty", "-m", "one"]);
-        let head = git(&["rev-parse", "HEAD"]);
-        assert_eq!(repository(folder.path()).head(), Some(head.clone()));
-        assert_eq!(repository(&folder.path().join("none")).head(), None);
-
-        // A release is at the commit of its tag, whichever kind of tag.
-        git(&["tag", "light"]);
-        git(&["tag", "--annotate", "--no-sign", "-m", "one", "noted"]);
-        git(&["commit", "--quiet", "--allow-empty", "-m", "two"]);
-        let release = |tag: &str| Source {
-            release: Some(tag.to_string()),
-            ..repository(folder.path())
+        let released = |tag: &str| {
+            source(Some(Release {
+                tag: tag.into(),
+                files: Vec::new(),
+            }))
         };
-        assert_eq!(release("light").head(), Some(head.clone()));
-        assert_eq!(release("noted").head(), Some(head));
-        assert_eq!(release("none").head(), None);
+        assert_eq!(source(None).head().as_deref(), Some("aaaaaaaaaa"));
+        assert_eq!(released("v1.2.3").head().as_deref(), Some("bbbbbbbbbb"));
+        assert_eq!(released("none").head(), None);
+        assert!(released("v1.2.3").downloads() && !source(None).downloads());
+    }
+
+    #[test]
+    fn a_release_is_downloaded_and_not_built() {
+        let _limit = time_limit();
+        let folder = Folder::new();
+        let (github, release) = release(Answer::ok(b"new"), &checksum(b"new"));
+        let source = Source {
+            cargo: folder.path().join("none").into(),
+            github,
+            ..Source::release(release)
+        };
+        let new = source.obtain(folder.path()).unwrap();
+        assert_eq!(read(&new), "new");
     }
 
     #[test]
     fn the_code_comes_from_the_repository_of_this_program() {
-        let source = Source::release("v1");
+        let source = Source::main();
         assert_eq!(source.repository, env!("CARGO_PKG_REPOSITORY"));
-        assert_eq!(source.release.as_deref(), Some("v1"));
-        assert_eq!(Source::main().release, None);
+        assert_eq!(source.release, None);
         assert!(!source.cargo.is_empty());
     }
 
@@ -1250,22 +1290,6 @@ mod properties {
 
     use super::tests::{Fails, Fake, installed, logged, read};
     use super::*;
-
-    proptest! {
-        /// However a tag is listed, the commit is the one that it is on.
-        #[test]
-        fn a_listed_tag_gives_the_commit_it_is_on(
-            object in "[0-9a-f]{40}",
-            on in proptest::option::of("[0-9a-f]{40}"),
-            tag in "v[0-9]{1,3}",
-        ) {
-            let mut listed = format!("{object}\trefs/tags/{tag}\n");
-            if let Some(on) = &on {
-                listed += &format!("{on}\trefs/tags/{tag}^{{}}\n");
-            }
-            prop_assert_eq!(commit(&listed), Some(on.unwrap_or(object)));
-        }
-    }
 
     fn problems() -> impl Strategy<Value = Vec<Problem>> {
         let file = select(&["config.toml", "tasks/1/task.json", "history.jsonl"][..]);
@@ -1311,6 +1335,7 @@ mod properties {
                 Fails::Start,
             ][..]),
             newest: bool,
+            releases: bool,
             running: bool,
             by_hand: bool,
         ) {
@@ -1321,6 +1346,7 @@ mod properties {
             let system = Fake {
                 head: newest.then(|| "aaaaaaa".into()),
                 fails,
+                releases,
                 ..Fake::default()
             };
             system.running.set(running);

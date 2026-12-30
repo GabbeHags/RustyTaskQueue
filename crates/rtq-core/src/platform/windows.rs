@@ -62,3 +62,8 @@ pub(crate) fn with_native_separators(line: &str) -> String {
 pub(crate) fn keep_private(_folder: &Path) -> io::Result<()> {
     Ok(())
 }
+
+/// Lets a downloaded file be run, which needs nothing here: its name does that.
+pub(crate) fn make_executable(_file: &Path) -> io::Result<()> {
+    Ok(())
+}

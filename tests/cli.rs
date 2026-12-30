@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use proptest::prelude::*;
 use proptest::sample::select;
 use proptest::test_runner::TestRunner;
+use sha2::Digest;
 
 struct Rtq {
     home: PathBuf,
@@ -3342,12 +3343,16 @@ struct Installed {
     program: PathBuf,
 }
 
-/// What the fake cargo builds.
+/// What becomes of getting the new program, which is downloaded for a release
+/// and built by the fake cargo for `--dev`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Build {
     /// The program under test with a mark after it, which still runs.
     Works,
+    /// The download is cut off, or the build fails.
     Fails,
+    /// The download does not match its checksum. A build has none.
+    Mismatch,
     /// A file that does not run.
     Broken,
 }
@@ -3364,33 +3369,72 @@ enum Asked {
     Error,
 }
 
-/// The tag of the release in the repository that stands in for GitHub's.
+/// The tag of the release that the server in place of GitHub offers.
 const TAG: &str = "v9.9.9";
 
-/// A server on this computer that gives GitHub's answers to the lookup of the
-/// latest release, and says where it is.
-fn releases(asked: Asked) -> String {
-    let (status, body) = match asked {
-        Asked::Release => ("200 OK", format!(r#"{{"tag_name":"{TAG}"}}"#)),
+/// A commit that no build of the program is from.
+const COMMIT: &str = "0000000000000000000000000000000000000000";
+
+/// A server on this computer that stands in for GitHub: the latest release and
+/// its files, and the commit of its tag and of `main`. It says where it is.
+fn github(asked: Asked, commit: &str, program: Vec<u8>, build: Build) -> String {
+    let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let url = format!("http://{}/", server.local_addr().unwrap());
+    let name = rtq_core::release::program_name();
+    let release = serde_json::json!({
+        "tag_name": TAG,
+        "assets": [
+            { "name": name, "browser_download_url": format!("{url}program") },
+            { "name": format!("{name}.sha256"), "browser_download_url": format!("{url}sum") },
+        ],
+    });
+    let (status, latest) = match asked {
+        Asked::Release => ("200 OK", release.to_string()),
         Asked::NoRelease => ("404 Not Found", r#"{"message":"Not Found"}"#.to_string()),
         Asked::Dev | Asked::Error => ("500 Oh", String::new()),
     };
-    let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let url = format!("http://{}/", server.local_addr().unwrap());
-    let answer = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
+    let checked: &[u8] = match build {
+        Build::Mismatch => b"another program",
+        _ => &program,
+    };
+    let sum: String = sha2::Sha256::digest(checked)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let sum = format!("{sum}  {name}\n");
+    let commit = commit.to_string();
     // Ends with the process of the tests.
     std::thread::spawn(move || {
         for stream in server.incoming() {
             let stream = stream.unwrap();
             let mut question = BufReader::new(&stream);
+            let mut first = String::new();
+            question.read_line(&mut first).unwrap();
             let mut line = String::new();
             while question.read_line(&mut line).unwrap() > 2 {
                 line.clear();
             }
-            (&stream).write_all(answer.as_bytes()).unwrap();
+            let path = first.split(' ').nth(1).unwrap_or_default();
+            let (status, body) = match path {
+                "/" => (status, latest.as_bytes()),
+                "/sum" => ("200 OK", sum.as_bytes()),
+                "/program" => ("200 OK", &program[..]),
+                "/commits/main" => ("200 OK", commit.as_bytes()),
+                _ if path == format!("/commits/{TAG}") => ("200 OK", commit.as_bytes()),
+                _ => ("404 Not Found", &b""[..]),
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let sent = match path == "/program" && build == Build::Fails {
+                true => &body[..body.len() / 2],
+                false => body,
+            };
+            // An update that gives up does not read all of it.
+            let _ = (&stream)
+                .write_all(head.as_bytes())
+                .and_then(|()| (&stream).write_all(sent));
         }
     });
     url
@@ -3402,25 +3446,6 @@ impl Installed {
         let real = env!("CARGO_BIN_EXE_rtq");
         let program = rtq.home.join(Path::new(real).file_name().unwrap());
         std::fs::copy(real, &program).unwrap();
-        // In place of the repository, with a commit that is not that of the
-        // program.
-        let repo = rtq.home.join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        for args in [
-            &["init", "--quiet", "--initial-branch=main"][..],
-            &["commit", "--quiet", "--allow-empty", "-m", "newer"],
-            &["tag", "--no-sign", "--annotate", "-m", "release", TAG],
-        ] {
-            let status = Command::new("git")
-                .arg("-C")
-                .arg(&repo)
-                .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
-                .args(["-c", "commit.gpgsign=false"])
-                .args(args)
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?}");
-        }
         Installed { rtq, program }
     }
 
@@ -3440,32 +3465,37 @@ impl Installed {
         ended(self.command(args).spawn().unwrap())
     }
 
-    /// Starts `rtq update` as `asked`, with git sent to the local repository and
-    /// refused every other way of fetching.
+    /// Starts `rtq update` as `asked`, with a commit that is not that of the
+    /// program.
     fn update(&self, asked: Asked, build: Build) -> Child {
+        self.update_to(COMMIT, asked, build)
+    }
+
+    /// Starts `rtq update` as `asked`. Without `--dev` it gets an empty `PATH`,
+    /// so that it cannot use `curl`, `git`, `cargo` or a linker.
+    fn update_to(&self, commit: &str, asked: Asked, build: Build) -> Child {
         let home = &self.rtq.home;
-        let new = home.join("new-program");
         let mut bytes = std::fs::read(env!("CARGO_BIN_EXE_rtq")).unwrap();
         if build == Build::Broken {
             bytes.clear();
         }
         bytes.extend_from_slice(MARK);
-        std::fs::write(&new, bytes).unwrap();
-        let cargo = fake_cargo(home, &new, build == Build::Fails);
-        let repo = home.join("repo").display().to_string().replace('\\', "/");
-        let args: &[&str] = match asked {
-            Asked::Dev => &["update", "--dev"],
-            _ => &["update"],
+        let url = github(asked, commit, bytes.clone(), build);
+        let mut command = match asked {
+            Asked::Dev => {
+                let new = home.join("new-program");
+                std::fs::write(&new, bytes).unwrap();
+                let mut command = self.command(&["update", "--dev"]);
+                command.env("CARGO", fake_cargo(home, &new, build == Build::Fails));
+                command
+            }
+            _ => {
+                let mut command = self.command(&["update"]);
+                command.env("PATH", "");
+                command
+            }
         };
-        self.command(args)
-            .env("RTQ_RELEASES_URL", releases(asked))
-            .env("CARGO", cargo)
-            .env("GIT_ALLOW_PROTOCOL", "file")
-            .env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", format!("url.{repo}.insteadOf"))
-            .env("GIT_CONFIG_VALUE_0", env!("CARGO_PKG_REPOSITORY"))
-            .spawn()
-            .unwrap()
+        command.env("RTQ_RELEASES_URL", url).spawn().unwrap()
     }
 
     fn replaced(&self) -> bool {
@@ -3607,6 +3637,22 @@ fn update_installs_the_latest_release_and_says_when_there_is_none() {
     assert!(!installed.replaced());
     assert!(!installed.running());
 
+    // At the commit of the release already, when it was built with one.
+    let version = installed.run(&["--version"]);
+    let version = String::from_utf8_lossy(&version.stdout);
+    if let Some((_, commit)) = version.trim().trim_end_matches(')').split_once('(') {
+        let update = installed.update_to(commit, Asked::Release, Build::Fails);
+        let out = ended(update);
+        assert!(out.status.success(), "{}", said(&out));
+        let told = String::from_utf8_lossy(&out.stdout);
+        let wanted = format!("is the latest release, {TAG}; it is running");
+        assert!(told.contains(&wanted), "{told}");
+        assert!(!installed.replaced());
+        assert!(installed.running());
+        installed.rtq.ok(&["wait", &id]);
+        installed.run(&["stop", "--for-update"]);
+    }
+
     // Damaged already, so they stop no update.
     let damaged = installed.rtq.home.join("tasks/99");
     std::fs::create_dir_all(&damaged).unwrap();
@@ -3632,7 +3678,7 @@ fn update_installs_the_latest_release_and_says_when_there_is_none() {
 fn whatever_becomes_of_an_update_the_queue_is_complete() {
     let strategy = (
         select(&[Asked::Dev, Asked::Release, Asked::NoRelease, Asked::Error][..]),
-        select(&[Build::Works, Build::Fails, Build::Broken][..]),
+        select(&[Build::Works, Build::Fails, Build::Mismatch, Build::Broken][..]),
         // Whether rtq runs, or is stopped for an update by hand.
         any::<bool>(),
         0..3usize,
@@ -3674,7 +3720,8 @@ fn whatever_becomes_of_an_update_the_queue_is_complete() {
             let out = ended(update);
 
             let found = matches!(asked, Asked::Dev | Asked::Release);
-            let works = found && build == Build::Works;
+            let works = found
+                && (build == Build::Works || (asked == Asked::Dev && build == Build::Mismatch));
             prop_assert_eq!(out.status.success(), works, "{}", said(&out));
             prop_assert_eq!(installed.replaced(), works);
             // One that was stopped by hand stays so when nothing was done.
