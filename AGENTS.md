@@ -11,6 +11,9 @@ rules, the checks that must pass, and how to try a change by hand. As an agent,
 also:
 
 - Credit no AI assistant or tool in anything you commit or post.
+- Write every commit as `<type>(<scope>): <what it does>`, with the types and
+  scopes under "Commits" in CONTRIBUTING.md. Put `!` before the colon when
+  something that worked stops working.
 - Do not merge a pull request unless the user asks. Ask before every merge: the
   owner's account can merge without an approval, so nothing else stops you.
 - Do not change the repository's rulesets unless the user asks.
