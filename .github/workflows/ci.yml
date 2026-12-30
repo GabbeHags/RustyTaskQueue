@@ -3,8 +3,9 @@
 # testing are left out when only documentation or files of a release changed, and
 # after a merge when what landed on main was already tested. A draft pull request
 # is not tested until it is marked ready. When only code for one system changed,
-# both are still built, and only that system runs the tests. When the files of CI
-# or of cargo change on main, the open pull requests have to run it again.
+# clippy still runs on both, and the release build, the tests and the update check
+# run on that system alone. When the files of CI or of cargo change on main, the
+# open pull requests have to run it again.
 # The test jobs also run clippy, and on Linux the format check, as jobs of their
 # own would spend more time starting than checking: what failed is named by the
 # step. The other checks have a job each. The name of the workflow is also the
@@ -146,12 +147,14 @@ jobs:
           NUMBER: ${{ github.event.pull_request.number }}
         run: .github/scripts/title.sh "$(.github/scripts/retry.sh gh api "repos/$REPO/pulls/$NUMBER" --jq .title)"
 
+  # On a pull request the program is kept for the update check of its system, so
+  # that it is built once. Skipped when only code for the other system changed.
   release-build-linux:
     name: release build (linux)
     needs: tested
     # Runs unless the job above said to skip, so also when it fails. Not on a
     # draft, where that job does not run.
-    if: &if-needed ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' && needs.tested.outputs.only != 'Windows' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps: &release-steps
@@ -167,11 +170,22 @@ jobs:
           save-if: false
       - name: cargo build
         run: cargo build --locked --profile ci-release
+      # Kept by the run, so the update check can only get the program of this run.
+      - name: keep the program
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: rtq-${{ runner.os }}
+          path: target/ci-release/rtq${{ runner.os == 'Windows' && '.exe' || '' }}
+          if-no-files-found: error
+          retention-days: 1
+          # A run of all jobs again finds the program of the run before.
+          overwrite: true
 
   release-build-windows:
     name: release build (windows)
     needs: tested
-    if: *if-needed
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' && needs.tested.outputs.only != 'Linux' }}
     runs-on: windows-latest
     timeout-minutes: 15
     steps: *release-steps
@@ -202,7 +216,7 @@ jobs:
   test-linux:
     name: test (linux)
     needs: tested
-    if: *if-needed
+    if: &if-needed ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps: &test-steps
@@ -240,18 +254,23 @@ jobs:
     steps: *test-steps
 
   # Updates the latest release to the program of the pull request with its own
-  # `rtq update`, and uses it before and after: see CONTRIBUTING.md. On both
-  # systems also when only code for one of them changed.
+  # `rtq update`, and uses it before and after: see CONTRIBUTING.md. The new
+  # program is the one the release build kept. Waits for the tests of its system
+  # too, as the update would most likely fail when they do. So it is skipped when
+  # only code for the other system changed, like the release build.
   update-linux:
     name: update from the latest release (linux)
-    needs: tested
-    if: &if-update ${{ !cancelled() && github.event_name == 'pull_request' && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' }}
+    needs: [tested, release-build-linux, test-linux]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && !github.event.pull_request.draft && needs.release-build-linux.result == 'success' && needs.test-linux.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps: &update-steps
       - *checkout
-      - *install-rust
-      - *restore-cache
+      - name: get the new program
+        uses: actions/download-artifact@v8
+        with:
+          name: rtq-${{ runner.os }}
+          path: ${{ runner.temp }}/new
       - name: get the old program
         id: old
         shell: bash
@@ -259,21 +278,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: .github/scripts/old-program.sh "$RUNNER_TEMP/old"
-      - name: build the new program
-        run: cargo build --locked --profile ci-release
       - name: update the old to the new and use both
         env:
           OLD_RELEASE: ${{ steps.old.outputs.release }}
         run: |
           suffix=
           if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
-          .github/scripts/update-check.sh "$RUNNER_TEMP/old/rtq$suffix" "target/ci-release/rtq$suffix"
+          .github/scripts/update-check.sh "$RUNNER_TEMP/old/rtq$suffix" "$RUNNER_TEMP/new/rtq$suffix"
         shell: bash
 
   update-windows:
     name: update from the latest release (windows)
-    needs: tested
-    if: *if-update
+    needs: [tested, release-build-windows, test-windows]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && !github.event.pull_request.draft && needs.release-build-windows.result == 'success' && needs.test-windows.result == 'success' }}
     runs-on: windows-latest
     timeout-minutes: 30
     steps: *update-steps
@@ -316,6 +333,7 @@ jobs:
         env:
           RESULTS: ${{ toJSON(needs) }}
           SKIP: ${{ needs.tested.outputs.skip }}
+          ONLY: ${{ needs.tested.outputs.only }}
           LICENCES: ${{ needs.tested.outputs.licences }}
         run: .github/scripts/passed.sh
 
