@@ -202,7 +202,9 @@ pub(crate) fn measure(
 ) {
     let running = |wait| ended.recv_timeout(wait) == Err(RecvTimeoutError::Timeout);
     // A task that is over before a look can say anything is left alone.
-    if !running(SHORTEST.saturating_sub(started.elapsed())) && started.elapsed() < SHORTEST {
+    if let Some(left) = SHORTEST.checked_sub(started.elapsed())
+        && !running(left)
+    {
         return;
     }
     let mut meter = Meter::new();
