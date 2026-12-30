@@ -9,9 +9,11 @@
 # Needs GH_TOKEN, REPO and BEFORE.
 set -euo pipefail
 
+retry=$(dirname "$0")/retry.sh
+
 # As release-version.sh asks it. A run that is still going on has no conclusion
 # yet, or no job `checks` at all.
-passed=$(gh api "repos/$REPO/commits/$BEFORE/check-runs?check_name=checks" \
+passed=$("$retry" gh api "repos/$REPO/commits/$BEFORE/check-runs?check_name=checks" \
   --jq '[.check_runs[].conclusion] | length > 0 and all(. == "success")')
 [ "$passed" = true ] ||
   { echo "The checks have not passed for $BEFORE, so everything is tested."; exit 0; }

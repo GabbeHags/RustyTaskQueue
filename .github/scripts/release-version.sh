@@ -10,6 +10,8 @@
 # Needs REPO and GH_TOKEN.
 set -euo pipefail
 
+retry=$(dirname "$0")/retry.sh
+
 stop() {
   echo "::error::$*"
   exit 1
@@ -18,10 +20,10 @@ stop() {
 sha=$(git rev-parse HEAD)
 
 # `behind` or `identical`: main holds the commit.
-where=$(gh api "repos/$REPO/compare/main...$sha" --jq .status)
+where=$("$retry" gh api "repos/$REPO/compare/main...$sha" --jq .status)
 [[ $where == behind || $where == identical ]] || stop "$sha is not on main"
 
-passed=$(gh api "repos/$REPO/commits/$sha/check-runs?check_name=checks" \
+passed=$("$retry" gh api "repos/$REPO/commits/$sha/check-runs?check_name=checks" \
   --jq '[.check_runs[].conclusion] | length > 0 and all(. == "success")')
 [ "$passed" = true ] || stop "the checks on main have not passed for $sha"
 
@@ -30,7 +32,7 @@ version=$(cargo metadata --locked --format-version 1 |
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || stop "'$version' is not a version to release"
 tag=v$version
 
-tags=$(gh api --paginate "repos/$REPO/git/matching-refs/tags/v" --jq '.[].ref')
+tags=$("$retry" gh api --paginate "repos/$REPO/git/matching-refs/tags/v" --jq '.[].ref')
 highest=$(sed -n 's|^refs/tags/v\([0-9]*\.[0-9]*\.[0-9]*\)$|\1|p' <<< "$tags" | sort -V | tail -n 1)
 if [ -n "$highest" ]; then
   [ "$version" != "$highest" ] &&

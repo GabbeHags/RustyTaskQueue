@@ -12,11 +12,13 @@
 # holds the parent of HEAD.
 set -euo pipefail
 
+retry=$(dirname "$0")/retry.sh
+
 # On a pull request HEAD is it merged into its base, so its first
 # parent is what to compare with. A push can bring several commits.
 base=HEAD^1
 if [ "$GITHUB_EVENT_NAME" = push ]; then
-  git fetch --quiet --depth=1 origin "$BEFORE"
+  "$retry" git fetch --quiet --depth=1 origin "$BEFORE"
   base=$BEFORE
 fi
 

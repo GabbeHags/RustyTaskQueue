@@ -18,7 +18,11 @@ if [[ $(uname -s) != Linux ]]; then
   asset=rtq-x86_64-windows.exe
 fi
 
-status=$(curl --silent --show-error --retry 3 --max-time 60 \
+# `--retry` alone leaves out network faults such as a TLS handshake that could
+# not check for revoked certificates (CRYPT_E_REVOCATION_OFFLINE on Windows).
+retry=(--retry 3 --retry-all-errors)
+
+status=$(curl --silent --show-error "${retry[@]}" --max-time 60 \
   --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" \
   --output "$folder/release.json" --write-out '%{http_code}' \
   "https://api.github.com/repos/$REPO/releases/latest")
@@ -32,7 +36,7 @@ case $status in
       url=$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .browser_download_url' \
         "$folder/release.json" | tr -d '\r')
       [ -n "$url" ] || { echo "::error::release $tag has no $name"; exit 1; }
-      curl --fail --silent --show-error --location --retry 3 --max-time 600 \
+      curl --fail --silent --show-error --location "${retry[@]}" --max-time 600 \
         --output "$folder/$name" "$url"
     done
     (cd "$folder" && sha256sum --check "$asset.sha256")

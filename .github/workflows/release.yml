@@ -113,16 +113,17 @@ jobs:
       - name: can this commit still be released?
         run: .github/scripts/release-version.sh
       # The files go to a draft, which is published last: a published release
-      # cannot be changed, and publishing makes the tag.
+      # cannot be changed, and publishing makes the tag. Making the draft is not
+      # tried again: a repeat could leave two.
       - name: publish
         id: publish
         run: |
           gh release create "$TAG" --repo "$REPO" --draft --target "$GITHUB_SHA" \
             --title "$TAG" --generate-notes release/* LICENSE
-          gh release edit "$TAG" --repo "$REPO" --draft=false --latest
+          .github/scripts/retry.sh gh release edit "$TAG" --repo "$REPO" --draft=false --latest
       - name: remove the draft of a release that did not finish
         if: ${{ (failure() || cancelled()) && steps.publish.conclusion != 'skipped' }}
         run: |
-          if [ "$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft)" = true ]; then
-            gh release delete "$TAG" --repo "$REPO" --yes
+          if [ "$(.github/scripts/retry.sh gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft)" = true ]; then
+            .github/scripts/retry.sh gh release delete "$TAG" --repo "$REPO" --yes
           fi
