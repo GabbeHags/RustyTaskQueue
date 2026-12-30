@@ -148,12 +148,14 @@ and keeps `rtq` stopped. Run `rtq start --end-update` afterwards.
 ### The update from the latest release
 
 On every pull request CI updates the latest release to the program of the pull
-request, on Windows and Linux, and `checks` needs it. The old program is used,
-updated with its own `rtq update`, and the new one used, while the check keeps
-its own record of which tasks should run, in which order and with what result.
-It fails when a task or setting is lost or changed, a task runs twice, never or
-out of turn, a command fails, `rtq check` finds a problem, or rtq's log has a
-warning or an error.
+request, on Windows and Linux, or on one of them when only its code changed, and
+`checks` needs it. The new program is the one the release build of that system
+made, and the check starts only when that build and the tests of the system have
+passed. The old program is used, updated with its own `rtq update`, and the new
+one used, while the check keeps its own record of which tasks should run, in
+which order and with what result. It fails when a task or setting is lost or
+changed, a task runs twice, never or out of turn, a command fails, `rtq check`
+finds a problem, or rtq's log has a warning or an error.
 
 To run it by hand with any two programs, built from different commits, you need
 bash (Git Bash on Windows) and Python 3:
@@ -226,10 +228,13 @@ A draft is not tested: `checks` and `mutants` fail on it without running
 anything. Marking it ready for review starts the tests.
 
 A change to documentation alone (Markdown files, `LICENSE`, `.gitignore` and
-`CODEOWNERS`) is not tested: `checks` passes once its title does. A change only
-to code that one system compiles (`unix.rs`, `unix/`, `windows.rs`, `windows/`),
-with or without documentation, is built on both systems and tested on that one
-alone.
+`CODEOWNERS`) is not tested: `checks` passes once its title does. The same goes
+for `release.yml`, `release-version.sh`, `title.sh` and `.github/about.*`, which
+no build or test uses, though a change to the last is still checked by "licence
+notices". A change only to
+code that one system compiles (`unix.rs`, `unix/`, `windows.rs`, `windows/`),
+with or without documentation, is checked with clippy on both systems. The
+release build, the tests and the update check run on that one alone.
 
 A push to `main` leaves tests out only when `checks` passed on what `main` was
 before it. When that commit failed, or is still being tested, the new one is
@@ -239,6 +244,8 @@ When `main` changes the workflows, `.github/actions/`, `.github/scripts/`, `scri
 `Cargo.lock`, the runs
 going on for open pull requests into it are cancelled, and `checks` is run again
 where it had passed and fails. Rebase on `main` to test it with the new files.
+`release.yml` and `release-version.sh` are the exception: no pull request check
+runs them.
 
 The repository owner reviews and decides. Changes are merged by rebase, so each commit
 lands on `main` as it is: keep them few, with subjects that say what they do. The

@@ -11,6 +11,11 @@ set -euo pipefail
 results=$(jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<< "$RESULTS")
 failed=0
 while read -r job result; do
+  # When only code for one system changed, the other is not built or updated.
+  case "$job $result $ONLY" in
+    "release-build-linux skipped Windows" | "update-linux skipped Windows") continue ;;
+    "release-build-windows skipped Linux" | "update-windows skipped Linux") continue ;;
+  esac
   case "$job $result" in
     "tested "*) continue ;;
     # Only a pull request has a title to check, and there it must pass.
@@ -35,11 +40,7 @@ while read -r job result; do
       continue
       ;;
     *" success") continue ;;
-    *" skipped")
-      [ "$SKIP" = true ] && continue
-      [ "$job $ONLY" = "test-linux Windows" ] && continue
-      [ "$job $ONLY" = "test-windows Linux" ] && continue
-      ;;
+    *" skipped") [ "$SKIP" = true ] && continue ;;
   esac
   echo "::error::$job: $result"
   failed=1
