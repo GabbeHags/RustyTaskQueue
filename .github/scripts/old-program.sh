@@ -20,11 +20,12 @@ fi
 
 retry=$(dirname "$0")/retry.sh
 
-tag=$("$retry" gh release view --repo "$REPO" --json tagName --jq .tagName)
+# `gh` has no time limit of its own, so each try gets one from `timeout`.
+tag=$("$retry" timeout 120 gh release view --repo "$REPO" --json tagName --jq .tagName)
 echo "The latest release is $tag."
 echo "release=$tag" >> "$GITHUB_OUTPUT"
 # `--clobber`, so that a new try can write over what a failed one left.
-"$retry" gh release download "$tag" --repo "$REPO" --dir "$folder" --clobber \
+"$retry" timeout 120 gh release download "$tag" --repo "$REPO" --dir "$folder" --clobber \
   --pattern "$asset" --pattern "$asset.sha256"
 # The download also succeeds when only one of the two is in the release.
 for name in "$asset" "$asset.sha256"; do
