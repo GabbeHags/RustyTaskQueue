@@ -220,7 +220,7 @@ pub fn wait(store: &Store, ids: &[u64], options: WaitOptions) -> Result<i32> {
         // Checked before waiting, so a mistyped number is not found only after
         // the tasks ahead of it.
         if store.load_task(id).is_none() {
-            tell!("rtq: there is no task {id}");
+            tell!("rtq: {}", store.no_task(id));
             return Ok(exit::NO_SUCH_TASK);
         }
         if tasks.iter().all(|t| t.id != id) {
@@ -251,7 +251,7 @@ pub fn wait(store: &Store, ids: &[u64], options: WaitOptions) -> Result<i32> {
         for task in tasks.iter_mut().filter(|t| t.code.is_none()) {
             let id = task.id;
             let Some(view) = snapshot.find(id) else {
-                tell!("rtq: there is no task {id}");
+                tell!("rtq: {}", store.no_task(id));
                 return Ok(exit::NO_SUCH_TASK);
             };
             if options.follow && view.state != State::Queued {

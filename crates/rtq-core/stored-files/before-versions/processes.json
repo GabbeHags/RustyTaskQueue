@@ -1,0 +1,25 @@
+{
+  "processes": [
+    {
+      "pid": 10,
+      "parent": null,
+      "name": "sh",
+      "command": "sh build.sh",
+      "started_ms": 2000,
+      "ended_ms": 3000,
+      "left_running": false
+    },
+    {
+      "pid": 11,
+      "parent": 0,
+      "name": "make",
+      "command": "make",
+      "started_ms": 2100,
+      "ended_ms": null,
+      "left_running": true
+    }
+  ],
+  "limit_reached": true,
+  "unread": 2,
+  "cut": true
+}

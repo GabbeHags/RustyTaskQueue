@@ -1,0 +1,11 @@
+{
+  "pid": 10,
+  "port": 4000,
+  "web_port": 7878,
+  "token": "0123abcd",
+  "in_use": {
+    "web_port": "7878"
+  },
+  "config_version": 1,
+  "version": "0.1.0 (abc1234)"
+}

@@ -64,7 +64,7 @@ pub enum Response {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Envelope {
+pub(crate) struct Envelope {
     token: String,
     request: Request,
 }

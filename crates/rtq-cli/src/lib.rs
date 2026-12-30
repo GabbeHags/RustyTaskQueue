@@ -572,7 +572,7 @@ fn execute(command: Commands) -> Result<i32> {
         }
         Commands::Resubmit { id, task } => {
             let Some(old) = store.load_task(id) else {
-                tell!("rtq: there is no task {id}");
+                tell!("rtq: {}", store.no_task(id));
                 return Ok(exit::NO_SUCH_TASK);
             };
             let done = client::resubmit(&store, &old, options(task))?;
@@ -604,7 +604,7 @@ fn execute(command: Commands) -> Result<i32> {
         Commands::Status { id, json } => {
             let snapshot = client::snapshot(&store, &[id], 0)?;
             let Some(view) = snapshot.find(id) else {
-                tell!("rtq: there is no task {id}");
+                tell!("rtq: {}", store.no_task(id));
                 return Ok(exit::NO_SUCH_TASK);
             };
             if json {
@@ -686,7 +686,7 @@ fn execute(command: Commands) -> Result<i32> {
         Commands::Logs { id, tail } => {
             let path = store.log_path(id);
             if store.load_task(id).is_none() {
-                tell!("rtq: there is no task {id}");
+                tell!("rtq: {}", store.no_task(id));
                 return Ok(exit::NO_SUCH_TASK);
             }
             match tail {

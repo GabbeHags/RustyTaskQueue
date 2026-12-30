@@ -192,7 +192,7 @@ fn task(daemon: &Daemon, id: &str) -> ResponseBox {
             env: daemon.environment(id).unwrap_or_default(),
             variables: daemon.variables(id),
         }),
-        None => text(404, format!("There is no task {id}.")),
+        None => text(404, format!("{}.", daemon.no_task(id))),
     }
 }
 

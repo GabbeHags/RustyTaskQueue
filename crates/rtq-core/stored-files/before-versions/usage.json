@@ -1,0 +1,56 @@
+{
+  "cores": 8,
+  "look_ms": 500,
+  "times": [
+    500,
+    1000,
+    1500
+  ],
+  "cpu": {
+    "points": [
+      1.5,
+      null,
+      2.5
+    ],
+    "average": 2.0,
+    "max": 2.5,
+    "secs": 2.0
+  },
+  "memory": {
+    "points": [
+      1024.0,
+      null,
+      2048.0
+    ],
+    "average": 1536.0,
+    "max": 2048.0,
+    "secs": 2.0
+  },
+  "memory_with_shared": true,
+  "busy_measured": true,
+  "gpu_memory_measured": true,
+  "gpus": [
+    {
+      "busy": {
+        "points": [
+          10.0,
+          null,
+          20.0
+        ],
+        "average": 15.0,
+        "max": 20.0,
+        "secs": 2.0
+      },
+      "memory": {
+        "points": [
+          1.0,
+          null,
+          3.0
+        ],
+        "average": 2.0,
+        "max": 3.0,
+        "secs": 2.0
+      }
+    }
+  ]
+}
