@@ -52,6 +52,7 @@ rtq list
 | `rtq web` | Open the queue page |
 | `rtq start [--end-update]` | Start the background process |
 | `rtq stop [--force] [--clear] [--yes] [--for-update]` | Stop the background process once the running task has ended |
+| `rtq check [--json]` | List what rtq cannot read of its folder; see [checking](docs/guide.md#checking-the-queue-folder) |
 | `rtq update [--dev]` | Install the latest release, or the newest code on `main`, once the running task has ended |
 | `rtq config [set <key> <value>]` | Show or change settings |
 

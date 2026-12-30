@@ -3282,6 +3282,59 @@ fn whatever_is_done_during_an_update_starts_nothing_and_loses_no_task() {
         .unwrap();
 }
 
+/// What a folder and those in it hold.
+fn contents(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut all = Vec::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        match path.is_dir() {
+            true => all.extend(contents(&path)),
+            false => all.push((path.clone(), std::fs::read(path).unwrap())),
+        }
+    }
+    all.sort();
+    all
+}
+
+#[test]
+fn check_passes_what_rtq_wrote_and_names_what_is_damaged_since() {
+    let rtq = Rtq::new("check");
+    std::fs::write(rtq.home.join(".rtq.env"), "NAME=value\n").unwrap();
+    std::fs::write(rtq.home.join(".rtq-deny"), "never\n").unwrap();
+    rtq.ok(&["config", "set", "keep_history", "100"]);
+    let line = "echo one && echo two";
+    rtq.ok(&["run", "--shell", line, "--estimator-shell", "echo 5"]);
+    // While rtq runs, which holds some of its files locked.
+    let passed = rtq.run(&["check"]);
+    assert!(passed.status.success(), "{passed:?}");
+    assert!(String::from_utf8_lossy(&passed.stdout).starts_with("rtq can read all of "));
+    rtq.ok(&["stop"]);
+    let before = contents(&rtq.home);
+    let report: serde_json::Value = serde_json::from_str(&rtq.ok(&["check", "--json"])).unwrap();
+    assert_eq!(report["problems"], serde_json::json!([]));
+    assert_eq!(contents(&rtq.home), before);
+
+    std::fs::write(rtq.home.join("tasks/1/task.json"), "hunter2").unwrap();
+    let failed = rtq.run(&["check"]);
+    assert_eq!(failed.status.code(), Some(121));
+    let said = String::from_utf8_lossy(&failed.stdout);
+    assert_eq!(
+        said.trim(),
+        "tasks/1/task.json: it is not JSON (line 1, column 1)"
+    );
+    let said = String::from_utf8_lossy(&failed.stderr);
+    assert!(said.contains("1 thing in "), "{said}");
+}
+
+#[test]
+fn check_makes_no_folder() {
+    let rtq = Rtq::new("check-none");
+    let none = rtq.home.join("none");
+    let checked = rtq.command(&["check"]).env("RTQ_HOME", &none).output();
+    assert!(checked.unwrap().status.success());
+    assert!(!none.exists());
+}
+
 /// The queue of an installed copy of the program, and what stands in for GitHub
 /// and cargo, so that `rtq update` runs without a network.
 struct Installed {
@@ -3553,6 +3606,12 @@ fn update_installs_the_latest_release_and_says_when_there_is_none() {
     }
     assert!(!installed.replaced());
     assert!(!installed.running());
+
+    // Damaged already, so they stop no update.
+    let damaged = installed.rtq.home.join("tasks/99");
+    std::fs::create_dir_all(&damaged).unwrap();
+    std::fs::write(damaged.join("task.json"), "half").unwrap();
+    std::fs::write(installed.rtq.home.join("history.jsonl"), "half\n").unwrap();
 
     let out = ended(installed.update(Asked::Release, Build::Works));
     assert!(out.status.success(), "{}", said(&out));

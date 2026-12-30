@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use clap::parser::ValueSource;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use rtq_core::check;
 use rtq_core::client::{self, Listened, Stopped, SubmitOptions};
 use rtq_core::daemon;
 use rtq_core::journal::Level;
@@ -259,6 +260,15 @@ enum Commands {
         /// release
         #[arg(long)]
         dev: bool,
+    },
+    /// List what rtq cannot read of its folder, without changing anything
+    #[command(
+        after_help = "Reads the settings, every task with its files and the run time history. \
+                      Works while rtq is running. The exit code is 0 only if all can be read."
+    )]
+    Check {
+        #[arg(long)]
+        json: bool,
     },
     /// Show the settings, or change one
     Config {
@@ -545,7 +555,34 @@ fn stop(store: &Store, force: bool, clear: bool, for_update: bool) -> Result<i32
     Ok(0)
 }
 
+/// `rtq check`. The folder is not opened, which would make it.
+fn check_queue(json: bool) -> Result<i32> {
+    let store = Store::find()?;
+    let report = check::check(&store);
+    let code = match report.problems.is_empty() {
+        true => 0,
+        false => exit::RTQ,
+    };
+    if json {
+        say!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(code);
+    }
+    let home = store.home.display();
+    for problem in &report.problems {
+        say!("{problem}");
+    }
+    match report.problems.len() {
+        0 => say!("rtq can read all of {home}"),
+        1 => tell!("rtq: 1 thing in {home} cannot be read"),
+        n => tell!("rtq: {n} things in {home} cannot be read"),
+    }
+    Ok(code)
+}
+
 fn execute(command: Commands) -> Result<i32> {
+    if let Commands::Check { json } = command {
+        return check_queue(json);
+    }
     let store = Store::open()?;
     // Those that stop or start rtq are part of an update; the others are waited
     // for by it, as they run the program file.
@@ -772,6 +809,7 @@ fn execute(command: Commands) -> Result<i32> {
             return stop(&store, force, clear, for_update);
         }
         Commands::Update { dev } => return update(&store, dev),
+        Commands::Check { .. } => unreachable!("answered before the folder is opened"),
         Commands::Config { action } => {
             if let Some(ConfigAction::Set { key, value, yes }) = action {
                 // Before any question about what the change would delete.

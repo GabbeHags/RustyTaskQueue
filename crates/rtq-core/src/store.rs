@@ -333,6 +333,16 @@ pub struct Store {
 
 impl Store {
     pub fn open() -> Result<Store> {
+        let store = Store::find()?;
+        let home = &store.home;
+        fs::create_dir_all(home.join("tasks"))
+            .with_context(|| format!("cannot create {}", home.display()))?;
+        platform::keep_private(home)?;
+        Ok(store)
+    }
+
+    /// Where the queue is, whether it is there or not. Makes nothing.
+    pub fn find() -> Result<Store> {
         // Not under AppData: packaged apps get a private copy of it on Windows,
         // and then agents and your own terminal would see different queues.
         let home = match std::env::var_os("RTQ_HOME") {
@@ -345,9 +355,6 @@ impl Store {
         // path to it would lead somewhere else.
         let home = std::path::absolute(&home)
             .with_context(|| format!("cannot use {:?} as the rtq folder", home))?;
-        fs::create_dir_all(home.join("tasks"))
-            .with_context(|| format!("cannot create {}", home.display()))?;
-        platform::keep_private(&home)?;
         Ok(Store { home })
     }
 
@@ -692,8 +699,8 @@ impl Store {
         }
     }
 
-    /// Copies what an rtq reads when it starts to the folder `to`, and returns
-    /// the queue there: a new program can be tried on it.
+    /// Copies what `check` reads to the folder `to`, and returns the queue
+    /// there: a new program can be tried on it.
     pub(crate) fn copy_for_trial(&self, to: &Path) -> Result<Store> {
         let copy = Store {
             home: to.to_path_buf(),
@@ -708,19 +715,18 @@ impl Store {
         fs::create_dir_all(copy.tasks_dir())?;
         let copied = |from: PathBuf| -> Result<()> {
             let into = to.join(from.strip_prefix(&self.home)?);
-            match fs::copy(&from, &into) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    Err(e).with_context(|| format!("cannot copy {}", from.display()))
-                }
-                _ => Ok(()),
-            }
+            copy_readable(&from, &into)
         };
         copied(self.config_file())?;
         copied(self.history_file())?;
         copied(self.parts_file())?;
-        for task in self.load_tasks() {
-            fs::create_dir_all(copy.task_dir(task.id))?;
-            copied(self.task_dir(task.id).join("task.json"))?;
+        // Of every folder: what cannot be read of one task must not hide the
+        // rest of it. A list that cannot be read has nothing to copy.
+        for id in self.task_ids().unwrap_or_default() {
+            fs::create_dir_all(copy.task_dir(id))?;
+            for format in &formats::OF_A_TASK {
+                copied(self.task_dir(id).join(format.file))?;
+            }
         }
         Ok(copy)
     }
@@ -1002,6 +1008,17 @@ impl Store {
     }
 }
 
+/// Copies a file. One that is not there, or that cannot be read here either,
+/// is left out: what is damaged already must not stop an update.
+fn copy_readable(from: &Path, into: &Path) -> Result<()> {
+    match fs::copy(from, into) {
+        Err(e) if fs::read(from).is_ok() => {
+            Err(e).with_context(|| format!("cannot copy {}", from.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn refuse_newer(format: &Format, path: &Path) -> Result<()> {
     match formats::newer_on_disk(format, path) {
         Some(why) => Err(why.into()),
@@ -1185,9 +1202,13 @@ mod tests {
         let file = folder.write("file", "");
         let e = format!("{:#}", store.copy_for_trial(&file).unwrap_err());
         assert!(e.starts_with("cannot empty"), "{e}");
-        // What is there but cannot be copied is not left out without a word.
+        // What cannot be read here either is left out.
         folder.write("queue/history.jsonl/a folder", "");
-        let e = format!("{:#}", store.copy_for_trial(&into).unwrap_err());
+        store.copy_for_trial(&into).unwrap();
+        assert!(!into.join("history.jsonl").exists());
+        // What can be read but not written is not left out without a word.
+        let from = folder.write("readable", "");
+        let e = format!("{:#}", copy_readable(&from, folder.path()).unwrap_err());
         assert!(e.starts_with("cannot copy"), "{e}");
     }
 

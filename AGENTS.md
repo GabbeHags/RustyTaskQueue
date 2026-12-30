@@ -52,6 +52,7 @@ run the real program are in `tests/cli.rs`.
 
 | File in `rtq-core/src` | What is in it |
 | --- | --- |
+| `check.rs` | What of the queue folder cannot be read, for `rtq check` and an update. No changes |
 | `client.rs` | What a front end can ask for: submit, resubmit, cancel, stop, the queue |
 | `daemon.rs` | The background process and the scheduler |
 | `events.rs` | What happens to the queue, sent to whoever listens |
@@ -114,7 +115,8 @@ run the real program are in `tests/cli.rs`.
   command lines of a task's processes.
 - rtq's own log holds task ids and settings, and no command line, variable or
   task output. Lines about an update also quote versions, commits, the program's
-  path and error messages. A line about a stored file that is left out quotes its
+  path and error messages, and why `rtq check` could not read a file, which for
+  `config.toml` may quote a setting. A line about a stored file that is left out quotes its
   path, its version and the system's error, and nothing that the file holds. Say
   what a new line in it may quote before adding it.
 - Logs and run times are deleted only over a limit the user set, both unlimited by
@@ -146,7 +148,9 @@ goes through `formats.rs` too.
   adds a version or a field, add a folder of examples for that release.
 - `daemon.json`, `update.json` and the messages in `ipc.rs` are read by the old
   program during an update. What an update uses in them may be added to but
-  never removed or changed.
+  never removed or changed. So is what `rtq check --json` prints, which the old
+  program reads from the new one.
+- `rtq check` reads each kind of stored file: add a new one to `check.rs`.
 - A file of a newer rtq is never written over or deleted. Its version is read
   from its start, so `format_version` stays the first key.
 

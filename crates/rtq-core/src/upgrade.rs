@@ -21,6 +21,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 
+use crate::check::{self, Problem, Report};
 use crate::client::{self, Stopped};
 use crate::journal::Level;
 use crate::store::Store;
@@ -62,6 +63,23 @@ pub trait System {
         match said.trim().strip_prefix("rtq ") {
             Some(version) if output.status.success() => Ok(version.to_string()),
             _ => bail!("{} does not run as rtq", program.display()),
+        }
+    }
+
+    /// What `program` cannot read of the queue in the folder `home`.
+    fn check(&self, program: &Path, home: &Path) -> Result<Vec<Problem>> {
+        let output = Command::new(program)
+            .args(["check", "--json"])
+            .env("RTQ_HOME", home)
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("cannot run {}", program.display()))?;
+        match serde_json::from_slice::<Report>(&output.stdout) {
+            // One that fails has to say what is wrong.
+            Ok(report) if output.status.success() || !report.problems.is_empty() => {
+                Ok(report.problems)
+            }
+            _ => bail!("the new rtq cannot check the queue ({})", output.status),
         }
     }
 
@@ -236,13 +254,6 @@ fn steps(
     let staged = beside(installed, "new");
     std::fs::copy(&built, &staged).with_context(|| format!("cannot write {}", staged.display()))?;
 
-    let was_running = system.running(store);
-    let was_recorded = update::recorded(store);
-    client::begin_update(store)?;
-    info(match was_running {
-        true => "asking rtq to stop",
-        false => "rtq is not running",
-    });
     let new = New {
         system,
         store,
@@ -250,6 +261,21 @@ fn steps(
         staged: &staged,
         version: &new_version,
     };
+    // While rtq still runs, so that a program that cannot take over the queue
+    // does not stop it.
+    if let Err(e) = new.try_on_copy(&folder, false) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e);
+    }
+    info("the new rtq can read what this one can of the queue");
+
+    let was_running = system.running(store);
+    let was_recorded = update::recorded(store);
+    client::begin_update(store)?;
+    info(match was_running {
+        true => "asking rtq to stop",
+        false => "rtq is not running",
+    });
     if let Err(e) = new.swap(&folder, waiting) {
         let _ = std::fs::remove_file(&staged);
         // The old program is in place, so things go back to how they were.
@@ -317,12 +343,8 @@ impl New<'_> {
         // Those that wait for tasks end, so that none sees rtq come and go. One
         // that stays does not keep the program from being renamed.
         client::wait_for_others(self.store)?;
-        let trial = self.store.copy_for_trial(&folder.join("trial"))?;
-        client::begin_update(&trial)?;
-        let tried = self.first_start(&trial, self.staged, false);
-        // It holds what the tasks hold, secrets too.
-        let _ = std::fs::remove_dir_all(&trial.home);
-        tried?;
+        // Again, as the task that was waited for has written since.
+        self.try_on_copy(folder, true)?;
         info("the new program started on a copy of the queue");
         let aside = replace(self.installed, self.staged)?;
         info(&format!(
@@ -340,11 +362,61 @@ impl New<'_> {
         Ok(())
     }
 
+    /// Checks the new program against a copy of the queue, and with `start`
+    /// also starts it there.
+    fn try_on_copy(&self, folder: &Path, start: bool) -> Result<()> {
+        let trial = self.store.copy_for_trial(&folder.join("trial"))?;
+        let tried = self.reads_all(&trial).and_then(|()| match start {
+            true => {
+                client::begin_update(&trial)?;
+                self.first_start(&trial, self.staged, false)
+            }
+            false => Ok(()),
+        });
+        // It holds what the tasks hold, secrets too.
+        let _ = std::fs::remove_dir_all(&trial.home);
+        tried
+    }
+
+    /// Refuses a new program that cannot read what this one can.
+    fn reads_all(&self, trial: &Store) -> Result<()> {
+        let new = self.system.check(self.staged, &trial.home)?;
+        if new.is_empty() {
+            return Ok(());
+        }
+        let old = check::check(trial).problems;
+        refuse(&old, &new)
+    }
+
     fn first_start(&self, store: &Store, program: &Path, keep: bool) -> Result<()> {
         self.system
             .first_start(store, program, self.version, keep)
             .map_err(|e| FailedStart(format!("{e:#}")).into())
     }
+}
+
+/// How many of the things that stop an update are named.
+const NAMED: usize = 10;
+
+/// Why the new program, which cannot read `new`, must not replace this one,
+/// which cannot read `old`. What is damaged already does not stop an update,
+/// except the settings, as no rtq starts without them.
+fn refuse(old: &[Problem], new: &[Problem]) -> Result<()> {
+    let stops: Vec<&Problem> = new
+        .iter()
+        .filter(|p| p.is_settings() || !old.iter().any(|o| o.same_thing(p)))
+        .collect();
+    if stops.is_empty() {
+        return Ok(());
+    }
+    let mut named: Vec<String> = stops.iter().take(NAMED).map(|p| p.to_string()).collect();
+    if stops.len() > NAMED {
+        named.push(format!("and {} more", stops.len() - NAMED));
+    }
+    bail!(
+        "the new rtq cannot read all that it has to of the queue, so it is not installed: {}",
+        named.join("; ")
+    )
 }
 
 /// Undoes `replace`: moves the new program to `staged` and the old one from
@@ -463,6 +535,10 @@ mod tests {
         Build,
         NewProgram,
         Copy,
+        /// The new program cannot read the queue.
+        Check,
+        /// It can until rtq has stopped.
+        CheckStopped,
         Stop,
         TakenBack,
         /// The first start, on a copy of the queue.
@@ -483,6 +559,9 @@ mod tests {
         pub tried: RefCell<Vec<(String, bool)>>,
         /// The program that each start was asked for, as it was then.
         pub started: RefCell<Vec<String>>,
+        /// What the new program cannot read, where `fails` says that it fails.
+        pub unread: Vec<Problem>,
+        pub checks: Cell<usize>,
     }
 
     impl System for Fake {
@@ -505,6 +584,27 @@ mod tests {
                 bail!("does not run");
             }
             Ok(NEW.to_string())
+        }
+
+        fn check(&self, program: &Path, home: &Path) -> Result<Vec<Problem>> {
+            assert_eq!(std::fs::read_to_string(program)?, "new");
+            assert!(home.ends_with("upgrade/trial"));
+            self.checks.set(self.checks.get() + 1);
+            let found = match self.fails {
+                Fails::Check => true,
+                Fails::CheckStopped => self.checks.get() == 2,
+                _ => false,
+            };
+            let made_up = Problem {
+                file: "history.jsonl".into(),
+                line: Some(1),
+                why: "made up".into(),
+            };
+            Ok(match (found, self.unread.is_empty()) {
+                (false, _) => Vec::new(),
+                (true, true) => vec![made_up],
+                (true, false) => self.unread.clone(),
+            })
         }
 
         fn running(&self, _: &Store) -> bool {
@@ -614,6 +714,7 @@ mod tests {
             "info the commit to install is bbbbbbb0123",
             "info building the new version",
             "info built rtq 0.1.0 (bbbbbbb) in ",
+            "info the new rtq can read what this one can of the queue",
             "info asking rtq to stop",
             "info rtq stopped",
             "info the new program started on a copy of the queue",
@@ -626,7 +727,7 @@ mod tests {
             assert!(line.starts_with(wanted), "{line} is not {wanted}");
         }
         assert!(
-            lines[8].ends_with(&format!("from rtq {OLD} to {NEW}")),
+            lines[9].ends_with(&format!("from rtq {OLD} to {NEW}")),
             "{lines:#?}"
         );
     }
@@ -709,6 +810,121 @@ mod tests {
         }
     }
 
+    /// Where each file that is damaged here leaves an update: `new` is what
+    /// the new program cannot read, `old` what was damaged before.
+    #[test]
+    fn a_program_that_cannot_read_the_queue_is_not_installed() {
+        let _limit = time_limit();
+        for file in [
+            "config.toml",
+            "tasks/1/task.json",
+            "tasks/2/task.json",
+            "history.jsonl",
+        ] {
+            for fails in [Fails::Check, Fails::CheckStopped] {
+                let (_folder, store, program) = installed();
+                let system = Fake {
+                    fails,
+                    unread: vec![Problem {
+                        file: file.into(),
+                        line: None,
+                        why: "it is new".into(),
+                    }],
+                    ..Fake::default()
+                };
+                system.running.set(true);
+                let e = updated(&system, &store, &program).unwrap_err();
+                let said = format!("{e:#}");
+                assert!(said.ends_with(&format!(": {file}: it is new")), "{said}");
+                assert_eq!(read(&program), "old");
+                assert!(!program.with_file_name("rtq.new.exe").exists());
+                assert!(!store.home.join("upgrade/trial").exists());
+                assert!(!update::recorded(&store));
+                assert!(system.running.get() && system.tried.borrow().is_empty());
+                // Found before the stop, rtq is never stopped.
+                let started: &[&str] = match fails {
+                    Fails::Check => &[],
+                    _ => &["old"],
+                };
+                assert_eq!(*system.started.borrow(), started);
+            }
+        }
+    }
+
+    #[test]
+    fn what_was_damaged_before_does_not_stop_an_update() {
+        let _limit = time_limit();
+        let (folder, store, program) = installed();
+        folder.write("tasks/1/task.json", "half");
+        folder.write("tasks/1/usage.json/a folder", "");
+        folder.write("history.jsonl", "half\n");
+        let unread = check::check(&store).problems;
+        assert_eq!(unread.len(), 3, "{unread:?}");
+        let system = Fake {
+            fails: Fails::Check,
+            // The folder is not copied, so the new program does not see it.
+            unread: unread
+                .into_iter()
+                .filter(|p| p.file != "tasks/1/usage.json")
+                .collect(),
+            ..Fake::default()
+        };
+        let done = updated(&system, &store, &program).unwrap();
+        assert_eq!(done, Updated::Installed(NEW.to_string()));
+    }
+
+    #[test]
+    fn only_so_many_of_what_stops_an_update_are_named() {
+        let new: Vec<Problem> = (1..=12)
+            .map(|line| Problem {
+                file: "parts.jsonl".into(),
+                line: Some(line),
+                why: "bad".into(),
+            })
+            .collect();
+        let said = refuse(&[], &new).unwrap_err().to_string();
+        assert!(said.contains("line 10: bad; and 2 more"), "{said}");
+        assert!(!said.contains("line 11"), "{said}");
+        let said = refuse(&[], &new[..10]).unwrap_err().to_string();
+        assert!(said.ends_with("line 10: bad"), "{said}");
+        assert!(refuse(&new, &new).is_ok());
+    }
+
+    #[test]
+    fn the_new_program_says_what_it_cannot_read() {
+        let folder = Folder::new();
+        let asked = |name, windows: &str, unix: &str| {
+            let program = scripted::program(&folder, name, windows, unix);
+            struct Real;
+            impl System for Real {
+                fn head(&self) -> Option<String> {
+                    None
+                }
+                fn build(&self, _: &Path) -> Result<PathBuf> {
+                    bail!("not built")
+                }
+            }
+            Real.check(&program, folder.path())
+        };
+        let none = r#"{"problems":[]}"#;
+        let one = r#"{"problems":[{"file":"a","why":"b"}]}"#;
+        let found = asked("none", &format!("echo {none}"), &format!("echo '{none}'"));
+        assert_eq!(found.unwrap(), []);
+        let found = asked(
+            "one",
+            &format!("echo {one}\r\nexit /b 125"),
+            &format!("echo '{one}'\nexit 125"),
+        );
+        assert_eq!(found.unwrap().len(), 1);
+        let failed = asked(
+            "failed",
+            &format!("echo {none}\r\nexit /b 1"),
+            &format!("echo '{none}'\nexit 1"),
+        );
+        assert!(failed.is_err());
+        assert!(asked("mute", "exit /b 0", "exit 0").is_err());
+    }
+
     #[test]
     fn a_failed_update_leaves_an_update_by_hand_standing() {
         let _limit = time_limit();
@@ -774,6 +990,10 @@ mod tests {
                 &format!("if \"%1\"==\"--version\" ({version}& exit /b 0)\r\nexit /b 9"),
                 &format!("[ \"$1\" = --version ] && {{ echo 'rtq {NEW}'; exit 0; }}\nexit 9"),
             ))
+        }
+
+        fn check(&self, _: &Path, _: &Path) -> Result<Vec<Problem>> {
+            Ok(Vec::new())
         }
 
         fn start(&self, _: &Store, _: &Path) -> Result<()> {
@@ -1027,6 +1247,30 @@ mod properties {
         }
     }
 
+    fn problems() -> impl Strategy<Value = Vec<Problem>> {
+        let file = select(&["config.toml", "tasks/1/task.json", "history.jsonl"][..]);
+        let line = proptest::option::of(1..4u64);
+        let one = (file, line, "[ab]").prop_map(|(file, line, why)| Problem {
+            file: file.into(),
+            line,
+            why,
+        });
+        proptest::collection::vec(one, 0..6)
+    }
+
+    proptest! {
+        /// An update is refused for exactly what is newly unreadable, and for
+        /// settings that cannot be read.
+        #[test]
+        fn only_what_is_newly_unreadable_stops_an_update(old in problems(), new in problems()) {
+            let stops = new.iter().any(|n| {
+                n.file == "config.toml"
+                    || !old.iter().any(|o| o.file == n.file && o.line == n.line)
+            });
+            prop_assert_eq!(refuse(&old, &new).is_err(), stops);
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
 
@@ -1039,6 +1283,8 @@ mod properties {
                 Fails::Nothing,
                 Fails::Build,
                 Fails::NewProgram,
+                Fails::Check,
+                Fails::CheckStopped,
                 Fails::Stop,
                 Fails::TakenBack,
                 Fails::Trial,
@@ -1069,7 +1315,10 @@ mod properties {
             // unless the new program failed to start.
             let stands = by_hand && done.is_err() && !failed_start;
             prop_assert_eq!(update::recorded(&store), stands);
-            if done.is_ok() || failed_start || running {
+            // One stopped for an update by hand stays stopped when this one
+            // fails after the stop.
+            let left_stopped = by_hand && !newest && fails == Fails::CheckStopped;
+            if done.is_ok() || failed_start || (running && !left_stopped) {
                 prop_assert!(system.running.get());
             }
             // The log says once how it ended, and last of all.
