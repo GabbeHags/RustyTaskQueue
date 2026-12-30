@@ -122,21 +122,25 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all --check
 
-  # Every commit lands on main as it is, and says what the next version is. So
-  # this runs also when only documentation changed.
-  commits:
-    name: commit messages
+  # The title is the line of the pull request in the changelog, and says what the
+  # next version is. So this runs also when only documentation changed.
+  title:
+    name: pr-title
     if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
-      # HEAD is the pull request merged into its base. Its first parent is the
-      # base and its second the pull request.
-      - name: check out
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: check the commit messages
-        run: .github/scripts/commits.sh HEAD^1 HEAD^2
+      - *checkout
+      # Asked for now, not taken from the event, so that running the job again
+      # after the title is changed checks the new one.
+      - name: check the title
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: .github/scripts/title.sh "$(gh api "repos/$REPO/pulls/$NUMBER" --jq .title)"
 
   clippy-linux:
     name: clippy (linux)
@@ -277,7 +281,7 @@ jobs:
   # change without changing the ruleset.
   checks:
     name: checks
-    needs: [tested, commits, format, clippy-linux, clippy-windows, release-build-linux, release-build-windows, licences, test-linux, test-windows, update-linux, update-windows]
+    needs: [tested, title, format, clippy-linux, clippy-windows, release-build-linux, release-build-windows, licences, test-linux, test-windows, update-linux, update-windows]
     # A skipped job would count as passed, so this one runs even after a failure.
     if: always()
     runs-on: ubuntu-latest

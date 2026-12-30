@@ -61,14 +61,14 @@ it to `main`.
    Put a system call there behind a function that is safe to call, with a
    `SAFETY:` comment on each unsafe block that says why it holds.
 
-## Commits
+## Pull request titles
 
-Every commit follows [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/),
+The title of every pull request follows [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/),
 and versions follow [Semantic Versioning 2.0.0](https://semver.org/). The type
-says which number of the version a commit raises:
+says which number of the version a pull request raises:
 
 ```text
-<type>(<scope>): <what the commit does>
+<type>(<scope>): <what the pull request does>
 ```
 
 | Type | For | Raises |
@@ -78,7 +78,7 @@ says which number of the version a commit raises:
 | `perf` | the same, but faster or with less memory | patch |
 | `refactor` | code that is written differently and does the same | patch |
 | `build` | dependencies, Cargo files and build profiles | patch |
-| `revert` | taking back a commit, named in a `Refs:` footer | patch |
+| `revert` | taking back an earlier change, named in the description | patch |
 | `docs` | documentation alone | nothing |
 | `test` | tests alone | nothing |
 | `ci` | workflows and their scripts | nothing |
@@ -88,10 +88,10 @@ says which number of the version a commit raises:
 - No other type is allowed. Types are written in lower case.
 - The scope may be left out. Else it is `core`, `cli`, `web`, `tray`, `sys` or
   `deps`.
-- A commit that makes something that worked stop working has `!` before the
-  colon, whatever its type, or a `BREAKING CHANGE:` footer that says what to do
-  about it. It raises the major number, or the minor one before 1.0.
-- A commit with two types is split in two.
+- A pull request that makes something that worked stop working has `!` before
+  the colon, whatever its type, and says in its description what to do about
+  it. It raises the major number, or the minor one before 1.0.
+- A pull request with two types is split in two.
 
 ```text
 feat(cli): search tasks by words that may be misspelled
@@ -104,8 +104,9 @@ such as `rtq events`; settings and the format of the config file; and what is
 stored in the queue folder. The text that people read, the look of the web page
 and the Rust code of the crates are not part of it.
 
-CI reads every commit of a pull request, and says which one is wrong and why.
-GitHub's "Revert" button writes a message without a type, so change it.
+CI checks the title. After changing a title that failed, run the failed jobs
+again. Commit messages are not checked. GitHub's "Revert" button writes a title
+without a type, so change it.
 
 ## Check it
 
@@ -216,7 +217,7 @@ Link the issue with `Closes #<number>`. The
 [pull request template](.github/pull_request_template.md) has a place for each.
 
 `main` takes changes through pull requests only. The same checks run on each
-one and must pass, among them that every commit follows the rules above, and it
+one and must pass, among them that its title follows the rules above, and it
 needs the repository owner's approval. The owner cannot approve their own pull
 requests, so they may merge those without one.
 
@@ -224,7 +225,7 @@ A draft is not tested: `checks` and `mutants` fail on it without running
 anything. Marking it ready for review starts the tests.
 
 A change to documentation alone (Markdown files, `LICENSE`, `.gitignore` and
-`CODEOWNERS`) is not tested: `checks` passes once its commits do. A change only
+`CODEOWNERS`) is not tested: `checks` passes once its title does. A change only
 to code that one system compiles (`unix.rs`, `unix/`, `windows.rs`, `windows/`),
 with or without documentation, is built on both systems and tested on that one
 alone.
@@ -244,7 +245,8 @@ Only the repository owner publishes releases, and agents only when the owner
 asks. `rtq update` installs the latest one.
 
 1. Set `version` in `Cargo.toml` to the new number, which the biggest change in
-   the commits since the latest release decides (see [Commits](#commits)), run
+   the pull requests merged since the latest release decides (see
+   [Pull request titles](#pull-request-titles)), run
    `cargo build` so that `Cargo.lock` follows, and merge that into `main`. The
    first release is the version that is there.
 2. When the checks on `main` are done, start the workflow "Release", with the
@@ -265,7 +267,8 @@ release needs tested, `main` needs too.
 It builds the program for each system and attaches them, their checksums,
 `LICENSE` and `THIRD-PARTY-LICENSES.txt`, the licence notices of the
 dependencies, and makes the tag `v<version>` last. A run that fails leaves no
-tag, draft or release.
+tag, draft or release. The changelog of a release is the one GitHub generates:
+the pull requests merged since the previous release, by their titles.
 
 If a bad release gets out anyway, mark the one before it as the latest, as
 `rtq update` installs what GitHub calls the latest, also when that is older. Then

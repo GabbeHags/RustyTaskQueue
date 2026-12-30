@@ -118,7 +118,7 @@ jobs:
         id: publish
         run: |
           gh release create "$TAG" --repo "$REPO" --draft --target "$GITHUB_SHA" \
-            --title "$TAG" --notes "" release/* LICENSE
+            --title "$TAG" --generate-notes release/* LICENSE
           gh release edit "$TAG" --repo "$REPO" --draft=false --latest
       - name: remove the draft of a release that did not finish
         if: ${{ (failure() || cancelled()) && steps.publish.conclusion != 'skipped' }}
