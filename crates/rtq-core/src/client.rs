@@ -971,22 +971,16 @@ pub fn resubmit(store: &Store, old: &Task, given: SubmitOptions) -> Result<Resub
 /// The queue as it is now. Without a background process it comes from disk.
 /// The tasks `ids` are in it however long ago they finished.
 pub fn snapshot(store: &Store, ids: &[u64], finished: usize) -> Result<Snapshot> {
-    if let Some(info) = running_daemon(store) {
-        let (id, more) = match ids.split_first() {
-            Some((&id, more)) => (Some(id), more),
-            None => (None, ids),
-        };
-        let mut snapshot = ask_snapshot(&info, id, more.to_vec(), finished)?;
-        // An older background process knows nothing of `more`, so what it left
-        // out is asked for one at a time.
-        for &id in more {
-            if snapshot.find(id).is_none() {
-                let alone = ask_snapshot(&info, Some(id), Vec::new(), 0)?;
-                let found = alone.finished.into_iter().find(|v| v.id == id);
-                snapshot.finished.extend(found);
+    // It may end or restart after it is found and before it has answered. Then
+    // the one there is now is asked, or else the files are read.
+    while let Some(info) = running_daemon(store) {
+        match asked_snapshot(&info, ids, finished) {
+            Err(e) if running_daemon(store).is_some_and(|now| now.token == info.token) => {
+                return Err(e);
             }
+            Err(_) => {}
+            answered => return answered,
         }
-        return Ok(snapshot);
     }
     let mut tasks = store.load_tasks();
     // Without a background process nothing can still be running.
@@ -1002,6 +996,25 @@ pub fn snapshot(store: &Store, ids: &[u64], finished: usize) -> Result<Snapshot>
     Ok(sched::snapshot(
         &tasks, &history, &config, log_of, now, finished, ids,
     ))
+}
+
+/// The queue as `info` tells it, with the tasks `ids`.
+fn asked_snapshot(info: &DaemonInfo, ids: &[u64], finished: usize) -> Result<Snapshot> {
+    let (id, more) = match ids.split_first() {
+        Some((&id, more)) => (Some(id), more),
+        None => (None, ids),
+    };
+    let mut snapshot = ask_snapshot(info, id, more.to_vec(), finished)?;
+    // An older background process knows nothing of `more`, so what it left out
+    // is asked for one at a time.
+    for &id in more {
+        if snapshot.find(id).is_none() {
+            let alone = ask_snapshot(info, Some(id), Vec::new(), 0)?;
+            let found = alone.finished.into_iter().find(|v| v.id == id);
+            snapshot.finished.extend(found);
+        }
+    }
+    Ok(snapshot)
 }
 
 /// The tasks that match `query`, the closest first and at most `limit` of them,
@@ -1557,6 +1570,65 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// What the last of the fakes of `handing_over` does when asked the queue.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum Last {
+        Answers,
+        /// Ends without answering, as one that stops does.
+        Ends,
+        /// Hangs up and runs on, which is an error.
+        HangsUp,
+    }
+
+    /// A fake that `left` times is replaced by another just as it is asked for
+    /// the queue, as by a restart.
+    fn handing_over(store: &Store, left: usize, last: Last) {
+        const TOKENS: [&str; 5] = ["a", "b", "c", "d", "e"];
+        let home = store.home.clone();
+        serve_as(store, TOKENS[left], CONFIG_VERSION, move |_| {
+            let store = Store { home: home.clone() };
+            if left > 0 {
+                handing_over(&store, left - 1, last);
+                return Act::HangUp;
+            }
+            match last {
+                Last::Answers => Act::Answer(waiting_queue(Some(Stopping::Restart))),
+                Last::Ends => {
+                    std::fs::remove_file(store.daemon_file()).unwrap();
+                    Act::HangUp
+                }
+                Last::HangsUp => Act::HangUp,
+            }
+        });
+    }
+
+    /// Asks for the queue while `restarts` restarts get in the way.
+    pub(super) fn asked_over_restarts(restarts: usize, last: Last) {
+        let queue = Queue::new(&format!("restarts-{restarts}-{last:?}"));
+        let store = &queue.0;
+        store.save_task(&task(1, State::Queued, None)).unwrap();
+        handing_over(store, restarts, last);
+        let got = snapshot(store, &[], 0);
+        match last {
+            Last::Answers => assert_eq!(got.unwrap().stopping, Some(Stopping::Restart)),
+            Last::Ends => {
+                let got = got.unwrap();
+                assert!(!got.daemon_running);
+                assert_eq!(got.waiting.len(), 1);
+            }
+            Last::HangsUp => assert_eq!(got.err().unwrap().to_string(), ipc::CLOSED),
+        }
+    }
+
+    #[test]
+    fn the_queue_is_told_though_rtq_ends_or_restarts_while_asked() {
+        for restarts in [0, 1] {
+            for last in [Last::Answers, Last::Ends, Last::HangsUp] {
+                asked_over_restarts(restarts, last);
+            }
+        }
     }
 
     /// A fake that takes every task, and keeps what it was given.
@@ -2355,8 +2427,23 @@ mod updates {
 #[cfg(test)]
 mod properties {
     use proptest::prelude::*;
+    use proptest::sample::select;
 
+    use super::tests::{Last, asked_over_restarts};
     use super::*;
+
+    proptest! {
+        // Every case opens connections of its own.
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn any_number_of_restarts_leaves_the_queue_told(
+            restarts in 0usize..5,
+            last in select(vec![Last::Answers, Last::Ends, Last::HangsUp]),
+        ) {
+            asked_over_restarts(restarts, last);
+        }
+    }
 
     proptest! {
         #[test]
