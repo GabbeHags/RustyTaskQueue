@@ -226,8 +226,11 @@ A draft is not tested: `checks` and `mutants` fail on it without running
 anything. Marking it ready for review starts the tests.
 
 A change to documentation alone (Markdown files, `LICENSE`, `.gitignore` and
-`CODEOWNERS`) is not tested: `checks` passes once its title does. A change only
-to code that one system compiles (`unix.rs`, `unix/`, `windows.rs`, `windows/`),
+`CODEOWNERS`) is not tested: `checks` passes once its title does. The same goes
+for `release.yml`, `release-version.sh`, `title.sh` and `.github/about.*`, which
+no build or test uses, though a change to the last is still checked by "licence
+notices". A change only to
+code that one system compiles (`unix.rs`, `unix/`, `windows.rs`, `windows/`),
 with or without documentation, is built on both systems and tested on that one
 alone.
 
