@@ -55,6 +55,11 @@ pub(crate) fn with_native_separators(line: &str) -> String {
     line.replace('\\', "/")
 }
 
+/// Lets a downloaded file be run.
+pub(crate) fn make_executable(file: &Path) -> io::Result<()> {
+    fs::set_permissions(file, fs::Permissions::from_mode(0o755))
+}
+
 /// Keeps other users out of a folder.
 pub(crate) fn keep_private(folder: &Path) -> io::Result<()> {
     fs::set_permissions(folder, fs::Permissions::from_mode(0o700))

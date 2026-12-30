@@ -1070,17 +1070,22 @@ rtq update
 rtq update --dev
 ```
 
-While there is no release, `rtq update` says so and changes nothing. It looks the
-latest release up with `curl`, and drafts and prereleases do not count. It
-installs that release also when what you run is newer, such as an earlier
-`--dev` update.
+While there is no release, `rtq update` says so and changes nothing. Drafts and
+prereleases do not count. It installs the latest release also when what you run is
+newer, such as an earlier `--dev` update.
 
-Both update in the same way:
+`rtq update` runs no other program: it needs no `curl`, `git`, Rust or linker. It
+uses the proxy that `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` name, and trusts
+the certificates that your system trusts.
 
-1. It builds the new version with `cargo install --git`, so it needs
+Both update in the same way, after getting the new version:
+
+1. `rtq update` downloads the program that the release has for your system, and
+   checks it against its SHA-256 checksum. `--dev` builds the newest code with
+   `cargo install --git`, so it needs
    [Rust and a linker](install.md#build-from-source) but no copy of the
-   repository. The queue keeps running meanwhile, and a build that fails changes
-   nothing.
+   repository. The queue keeps running meanwhile, and a download or build that
+   fails changes nothing.
 2. The new program [checks](#checking-the-queue-folder) a copy of the queue, so
    that one that cannot read it is refused while `rtq` still runs.
 3. It waits for the running task to finish. No other task starts, and `rtq` then
@@ -1091,7 +1096,7 @@ Both update in the same way:
    answers as the new version, the waiting tasks run.
 
 When the program is already built from the commit of the release, or with `--dev`
-from the newest one, nothing is built. A
+from the newest one, nothing is downloaded or built. A
 replacement that fails leaves the old version in place and running. The old
 program is left beside the new one, as `rtq.old.exe` on Windows and `rtq.old`
 elsewhere, and the next update removes it.
@@ -1111,7 +1116,8 @@ would wait for itself.
 ### What an update writes to the log
 
 [rtq's own log](#rtqs-own-log) says what each update did: the version it started
-from, the release and commit it was to install, the build and how long it took,
+from, the release and commit it was to install, the download or build and how long
+it took,
 the tasks it waited for, stopping, trying the new program, putting it in place,
 and starting it. The last line of an update says that it `succeeded`, was
 `not needed`, or `failed` and why. When the old version had to be put back, the
@@ -1126,7 +1132,7 @@ it got. Stopping for an update by hand and ending it are noted too.
 
 The update goes back to the old version when the new one cannot be run, ends or
 crashes while starting, does not answer within 15 seconds, or answers as another
-version than the one that was built. It then starts the old version, says what
+version than the one that was downloaded or built. It then starts the old version, says what
 went wrong and ends with exit code 1. This also starts an `rtq` that was stopped
 before the update.
 
