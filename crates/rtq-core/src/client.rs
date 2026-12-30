@@ -1587,6 +1587,7 @@ mod tests {
     fn handing_over(store: &Store, left: usize, last: Last) {
         const TOKENS: [&str; 5] = ["a", "b", "c", "d", "e"];
         let home = store.home.clone();
+        let mut asks = 0;
         serve_as(store, TOKENS[left], CONFIG_VERSION, move |_| {
             let store = Store { home: home.clone() };
             if left > 0 {
@@ -1599,7 +1600,15 @@ mod tests {
                     std::fs::remove_file(store.daemon_file()).unwrap();
                     Act::HangUp
                 }
-                Last::HangsUp => Act::HangUp,
+                // It ends in the end, so that asking it for ever fails the
+                // test instead of hanging it.
+                Last::HangsUp => {
+                    asks += 1;
+                    if asks == 20 {
+                        std::fs::remove_file(store.daemon_file()).unwrap();
+                    }
+                    Act::HangUp
+                }
             }
         });
     }
