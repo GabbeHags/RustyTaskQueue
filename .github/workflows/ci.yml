@@ -5,8 +5,10 @@
 # is not tested until it is marked ready. When only code for one system changed,
 # both are still built, and only that system runs the tests. When the files of CI
 # or of cargo change on main, the open pull requests have to run it again.
-# Each check has a job of its own, so that the name of a failed one says what
-# failed. The name of the workflow is also the text of the badge in the README.
+# The test jobs also run clippy, and on Linux the format check, as jobs of their
+# own would spend more time starting than checking: what failed is named by the
+# step. The other checks have a job each. The name of the workflow is also the
+# text of the badge in the README.
 # Each job has a time limit, as the one GitHub sets by itself is 6 hours.
 name: CI
 on:
@@ -123,22 +125,6 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: cargo build --locked --profile ci-release
 
-  # The formatting is the same on every system, so it is checked once.
-  format:
-    name: format
-    needs: tested
-    # Runs unless the job above said to skip, so also when it fails. Not on a
-    # draft, where that job does not run.
-    if: &if-needed ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - *checkout
-      - name: install Rust
-        uses: ./.github/actions/rust
-      - name: cargo fmt
-        run: cargo fmt --all --check
-
   # The title is the line of the pull request in the changelog, and says what the
   # next version is. So this runs also when only documentation changed.
   title:
@@ -160,37 +146,12 @@ jobs:
           NUMBER: ${{ github.event.pull_request.number }}
         run: .github/scripts/title.sh "$(.github/scripts/retry.sh gh api "repos/$REPO/pulls/$NUMBER" --jq .title)"
 
-  clippy-linux:
-    name: clippy (linux)
-    needs: tested
-    if: *if-needed
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps: &clippy-steps
-      - *checkout
-      - name: install Rust
-        uses: ./.github/actions/rust
-      - &restore-cache
-        name: restore dependency cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: deps
-          save-if: false
-      - name: cargo clippy
-        run: cargo clippy --locked --profile ci --all-targets -- -D warnings
-
-  clippy-windows:
-    name: clippy (windows)
-    needs: tested
-    if: *if-needed
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps: *clippy-steps
-
   release-build-linux:
     name: release build (linux)
     needs: tested
-    if: *if-needed
+    # Runs unless the job above said to skip, so also when it fails. Not on a
+    # draft, where that job does not run.
+    if: &if-needed ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps: &release-steps
@@ -198,7 +159,12 @@ jobs:
       - &install-rust
         name: install Rust
         uses: ./.github/actions/rust
-      - *restore-cache
+      - &restore-cache
+        name: restore dependency cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: deps
+          save-if: false
       - name: cargo build
         run: cargo build --locked --profile ci-release
 
@@ -231,34 +197,44 @@ jobs:
         run: .github/scripts/notices.sh "$RUNNER_TEMP/THIRD-PARTY-LICENSES.txt"
 
   # One job for each system rather than a matrix, so that the mutation tests of a
-  # system wait for its own tests only. Skipped when only code for the other
-  # system changed.
+  # system wait for its own tests only. When only code for the other system
+  # changed, clippy runs and the tests do not.
   test-linux:
     name: test (linux)
     needs: tested
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' && needs.tested.outputs.only != 'Windows' }}
+    if: *if-needed
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps: &test-steps
       - *checkout
       - *install-rust
       - *restore-cache
-      - &nextest
-        name: install nextest
+      # Before the checks, as a step without `!cancelled()` is skipped after one
+      # that failed.
+      - name: install nextest
+        if: ${{ needs.tested.outputs.only == '' || needs.tested.outputs.only == runner.os }}
         uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: nextest@0.9.154
+      # The formatting is the same on every system, so it is checked once.
+      - name: cargo fmt
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: cargo fmt --all --check
+      - name: cargo clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked --profile ci --all-targets -- -D warnings
       - name: tests
+        if: &if-tests ${{ !cancelled() && (needs.tested.outputs.only == '' || needs.tested.outputs.only == runner.os) }}
         run: cargo nextest run --locked --cargo-profile ci --no-fail-fast
       # nextest does not run the examples in the documentation.
       - name: documentation examples
-        if: ${{ !cancelled() }}
+        if: *if-tests
         run: cargo test --locked --profile ci --doc
 
   test-windows:
     name: test (windows)
     needs: tested
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' && needs.tested.outputs.only != 'Linux' }}
+    if: *if-needed
     runs-on: windows-latest
     timeout-minutes: 20
     steps: *test-steps
@@ -306,7 +282,7 @@ jobs:
   # change without changing the ruleset.
   checks:
     name: checks
-    needs: [tested, title, format, clippy-linux, clippy-windows, release-build-linux, release-build-windows, licences, test-linux, test-windows, update-linux, update-windows]
+    needs: [tested, title, release-build-linux, release-build-windows, licences, test-linux, test-windows, update-linux, update-windows]
     # A skipped job would count as passed, so this one runs even after a failure.
     if: always()
     runs-on: ubuntu-latest
@@ -340,7 +316,6 @@ jobs:
         env:
           RESULTS: ${{ toJSON(needs) }}
           SKIP: ${{ needs.tested.outputs.skip }}
-          ONLY: ${{ needs.tested.outputs.only }}
           LICENCES: ${{ needs.tested.outputs.licences }}
         run: .github/scripts/passed.sh
 
