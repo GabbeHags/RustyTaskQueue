@@ -3808,7 +3808,7 @@ fn search_finds_finished_and_waiting_tasks_despite_typos() {
     );
     assert_eq!(searched(&rtq, &["relese"]), std::slice::from_ref(&release));
     assert_eq!(
-        searched(&rtq, &["--", "--release"]),
+        searched(&rtq, &["--", "\"--release\""]),
         std::slice::from_ref(&release)
     );
     // A match in the name comes before one in the command of a newer task.
@@ -3994,6 +3994,73 @@ fn a_task_is_found_by_everything_known_about_it() {
     for typed in ["vermilion", "marmalade", &times[2]] {
         assert!(searched(&rtq, &[typed]).contains(&good), "{typed}");
     }
+}
+
+#[test]
+fn the_command_and_the_page_read_and_or_not_and_quotes_alike() {
+    let rtq = Rtq::new("search-syntax");
+    let names = [
+        "quince yarrow",
+        "quince sorrel",
+        "tansy yarrow",
+        "c++ sorrel",
+    ];
+    let ids: Vec<String> = names
+        .iter()
+        .map(|name| rtq.ok(&["submit", "--name", name, "--shell", "echo done"]))
+        .collect();
+    rtq.ok(&["wait", ids.last().unwrap()]);
+    let url = rtq.ok(&["web", "--print"]);
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+
+    // Each with whether it asks for it, and whether a name has it.
+    let part = (
+        any::<bool>(),
+        select(vec![
+            "quince",
+            "yarrow",
+            "sorrel",
+            "tansy",
+            "\"quince yarrow\"",
+            "\"c++\"",
+        ]),
+    );
+    let sides = proptest::collection::vec(proptest::collection::vec(part, 1..3), 1..3);
+    let config = ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(32)
+    };
+    TestRunner::new(config)
+        .run(&sides, |sides| {
+            let typed: Vec<String> = sides
+                .iter()
+                .map(|side| {
+                    let side = side
+                        .iter()
+                        .map(|(not, word)| format!("{}{word}", if *not { "-" } else { "" }));
+                    side.collect::<Vec<_>>().join(" ")
+                })
+                .collect();
+            let typed = typed.join("+");
+            let expected: Vec<&String> = ids
+                .iter()
+                .zip(names)
+                .filter(|(_, name)| {
+                    sides.iter().any(|side| {
+                        side.iter()
+                            .all(|(not, word)| name.contains(word.trim_matches('"')) != *not)
+                    })
+                })
+                .map(|(id, _)| id)
+                .collect();
+            let found = searched(&rtq, &["--", &typed]);
+            let mut sorted: Vec<&String> = found.iter().collect();
+            sorted.sort_by_key(|id| id.parse::<u64>().unwrap());
+            prop_assert_eq!(sorted, expected, "{}", typed);
+            prop_assert_eq!(page_searched(address, &typed), found, "{}", typed);
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
