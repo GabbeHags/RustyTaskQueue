@@ -22,7 +22,7 @@ updates:
     directory: /
     # Has to be there, though only version updates follow it.
     schedule:
-      interval: monthly
+      interval: weekly
     # No pull requests for new versions. Security updates are not counted here.
     open-pull-requests-limit: 0
     # A fix changes the program, so it raises the patch number.
