@@ -3,13 +3,14 @@
 //! counts. A line is known by the words it has, so a variable stands for
 //! whatever was there when it ran.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::calls;
 use crate::graph::{self, Progress, Span};
+use crate::model::ProgramEstimate;
 use crate::script::{self, Ctx, Dialect, OWN, builtin};
 use crate::wrappers;
 
@@ -54,6 +55,12 @@ pub struct Program {
     /// it.
     #[serde(default)]
     pub found: bool,
+    /// What one run of it was expected to take when the task was added.
+    #[serde(default)]
+    pub expected_ms: Option<u64>,
+    /// As for a script; with no `expected_ms`, nothing of it was known.
+    #[serde(default)]
+    pub expected_at_least: bool,
 }
 
 /// One argument as a script has it.
@@ -69,7 +76,7 @@ pub(crate) enum Word {
 /// One line of a script that runs a program.
 #[derive(Clone, Debug)]
 pub(crate) struct Line {
-    number: usize,
+    pub(crate) number: usize,
     written: String,
     /// `None` when a variable says which program it is.
     pub(crate) name: Option<String>,
@@ -918,6 +925,32 @@ pub(crate) struct Progressed {
     pub now: u64,
 }
 
+/// The program lines of all scripts, each with the place of its script, and the
+/// file names of the scripts that lines start by name.
+pub(crate) fn lines(sources: &[Source], ctx: &Ctx) -> (Vec<(usize, Line)>, HashSet<String>) {
+    let names = functions(sources);
+    let mut called = HashSet::new();
+    let mut lines = Vec::new();
+    for (script, source) in sources.iter().enumerate() {
+        let read = read(source, ctx, &names, &mut called);
+        lines.extend(read.into_iter().map(|line| (script, line)));
+    }
+    (lines, called)
+}
+
+/// Which of the programs of its line each is, the first being 0.
+pub(crate) fn places(lines: &[(usize, Line)]) -> Vec<usize> {
+    let mut places: Vec<usize> = Vec::with_capacity(lines.len());
+    for (at, (script, line)) in lines.iter().enumerate() {
+        let same = at.checked_sub(1).is_some_and(|before| {
+            let (other, earlier) = &lines[before];
+            other == script && earlier.number == line.number
+        });
+        places.push(if same { places[at - 1] + 1 } else { 0 });
+    }
+    places
+}
+
 /// A box for each line of the scripts that runs a program, and one for each
 /// program that was seen to run and is no line. `untold` are those of scripts
 /// whose text is not there, each with the script.
@@ -927,14 +960,13 @@ pub(crate) fn boxes(
     processes: &[Ran],
     untold: &[(usize, Ran)],
     task: &Progressed,
+    estimates: &[ProgramEstimate],
 ) -> Vec<Program> {
-    let names = functions(sources);
-    let mut called = HashSet::new();
-    let mut lines: Vec<(usize, Line)> = Vec::new();
-    for (script, source) in sources.iter().enumerate() {
-        let read = read(source, ctx, &names, &mut called);
-        lines.extend(read.into_iter().map(|line| (script, line)));
-    }
+    let (lines, called) = self::lines(sources, ctx);
+    let expected: HashMap<(&str, usize, usize), Option<u64>> = (estimates.iter())
+        .map(|e| ((e.path.as_str(), e.line, e.nth), e.ms))
+        .collect();
+    let places = places(&lines);
     let (found, strays) = assign(&lines, processes, &called);
     let mut programs: Vec<(Program, Vec<Span>)> = lines
         .iter()
@@ -974,7 +1006,11 @@ pub(crate) fn boxes(
             };
             let ran_ms =
                 (!here.spans.is_empty()).then(|| graph::covered(here.spans.clone(), task.now));
+            // A task added before these were kept has none to show.
+            let estimate = expected.get(&(sources[*script].path, line.number, places[i]));
             let program = Program {
+                expected_ms: estimate.copied().flatten(),
+                expected_at_least: estimate == Some(&None),
                 found: line.name.is_none() && !here.spans.is_empty(),
                 script: *script,
                 line: line.number,
@@ -1042,7 +1078,13 @@ fn fold(programs: Vec<(Program, Vec<Span>)>, now: u64) -> Vec<Program> {
             Progress::Unknown
         };
         let spans: Vec<Span> = folded.iter().flat_map(|p| p.1.clone()).collect();
+        let known: Vec<u64> = folded.iter().filter_map(|p| p.0.expected_ms).collect();
+        // One without any estimate leaves the sum short too.
+        let short = folded.iter().any(|p| p.0.expected_ms.is_none());
+        let estimated = !known.is_empty() || folded.iter().any(|p| p.0.expected_at_least);
         shown.push(Program {
+            expected_ms: (!known.is_empty()).then(|| known.iter().sum()),
+            expected_at_least: estimated && short,
             script,
             line: folded[0].0.line,
             written: format!("{} more programs", folded.len()),
@@ -1095,6 +1137,8 @@ where
                 guessed: false,
                 more: 0,
                 calls: None,
+                expected_ms: None,
+                expected_at_least: false,
                 seen_only: true,
                 found: false,
             };
@@ -1412,7 +1456,7 @@ mod tests {
 
     fn found(sources: &[Source], processes: &[Ran], task: &Progressed) -> Vec<Program> {
         let ctx = script::context(&Spec::default());
-        boxes(sources, &ctx, processes, &[], task)
+        boxes(sources, &ctx, processes, &[], task, &[])
     }
 
     fn states(programs: &[Program]) -> Vec<(Progress, u32)> {
@@ -1813,6 +1857,32 @@ mod tests {
             states(&programs),
             [(Progress::Unknown, 0), (Progress::Skipped, 0)]
         );
+    }
+
+    #[test]
+    fn the_shared_box_adds_up_what_was_expected() {
+        let text: String = (0..30).map(|i| format!("tool{i}\n")).collect();
+        let sources = [source("job.sh", &text)];
+        let shared = |ms: fn(usize) -> Option<u64>| {
+            let estimates: Vec<ProgramEstimate> = (1..=30)
+                .map(|line| ProgramEstimate {
+                    path: "job.sh".into(),
+                    line,
+                    nth: 0,
+                    ms: ms(line),
+                })
+                .collect();
+            let ctx = script::context(&Spec::default());
+            let programs = boxes(&sources, &ctx, &[], &[], &ENDED, &estimates);
+            let rest = &programs[SHOWN - 1];
+            (rest.expected_ms, rest.expected_at_least)
+        };
+        assert_eq!(shared(|_| Some(2)), (Some(22), false));
+        assert_eq!(shared(|line| (line != 30).then_some(2)), (Some(20), true));
+        assert_eq!(shared(|_| None), (None, true));
+        let without = found(&sources, &[], &ENDED);
+        let rest = &without[SHOWN - 1];
+        assert_eq!((rest.expected_ms, rest.expected_at_least), (None, false));
     }
 
     #[test]

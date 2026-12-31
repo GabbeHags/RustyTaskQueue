@@ -249,6 +249,7 @@ pub(crate) fn new_task(
     let mut task = Task::new(id, spec);
     if let Some(script) = script {
         task.script_estimates = estimate::scripts(&script, &task.spec, parts);
+        task.program_estimates = estimate::programs(&script, &task.spec, parts);
     }
     // The first is the task's own script. Nothing at all is no estimate.
     let sum = task.script_estimates.first().filter(|e| e.ms > 0);

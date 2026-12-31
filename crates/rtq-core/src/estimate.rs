@@ -4,8 +4,9 @@
 use std::path::Path;
 
 use crate::graph::{self, Progress};
-use crate::model::{ScriptEstimate, Spec, Task};
+use crate::model::{ProgramEstimate, ScriptEstimate, Spec, Task};
 use crate::processes::Tree;
+use crate::programs::{self, Source, Word};
 use crate::project::{self, Project};
 use crate::script::{self, Script};
 use crate::store::History;
@@ -83,8 +84,8 @@ fn drop_random(text: &str) -> String {
 }
 
 /// What every script of a task is expected to take, the task's own first. A
-/// script that ran before takes what it took; any other takes what its programs
-/// and the scripts it calls take.
+/// script that calls none and ran before takes what it took; any other takes
+/// what its programs and the scripts it calls take.
 pub(crate) fn scripts(script: &Script, spec: &Spec, parts: &History) -> Vec<ScriptEstimate> {
     let keys = Keys::new(spec);
     let outline = graph::outline(script, &script::context(spec));
@@ -104,6 +105,45 @@ pub(crate) fn scripts(script: &Script, spec: &Spec, parts: &History) -> Vec<Scri
         .collect()
 }
 
+/// What each program line of the scripts of a task is expected to take: what
+/// the same command line took before.
+pub(crate) fn programs(script: &Script, spec: &Spec, parts: &History) -> Vec<ProgramEstimate> {
+    let keys = Keys::new(spec);
+    let ctx = script::context(spec);
+    let outline = graph::outline(script, &ctx);
+    let sources: Vec<Source> = (outline.files.iter())
+        .map(|file| Source {
+            path: &file.path,
+            text: file.text.as_deref(),
+            state: Progress::Unknown,
+        })
+        .collect();
+    let (lines, _) = programs::lines(&sources, &ctx);
+    let places = programs::places(&lines);
+    (lines.iter().zip(places))
+        .map(|((script, line), nth)| {
+            // With a part of it left open, or run somewhere else, there is no
+            // one command line to look up.
+            let words: Option<Vec<String>> = match &line.name {
+                Some(name) if !line.elsewhere => std::iter::once(Some(name.clone()))
+                    .chain(line.args.iter().map(|word| match word {
+                        Word::Is(text) => Some(text.clone()),
+                        Word::One | Word::Any => None,
+                    }))
+                    .collect(),
+                _ => None,
+            };
+            let ms = words.and_then(|words| parts.estimate(&keys.program(&words)));
+            ProgramEstimate {
+                path: sources[*script].path.to_string(),
+                line: line.number,
+                nth,
+                ms,
+            }
+        })
+        .collect()
+}
+
 /// The time of one script, and whether all of it is known. `counted` keeps a
 /// script that several call, or that calls itself, from counting twice.
 fn total(
@@ -115,7 +155,10 @@ fn total(
     counted: &mut [bool],
 ) -> (u64, bool) {
     counted[place] = true;
-    if let Some(ms) = known[place] {
+    // The history of a script that calls others says nothing: a wrapper reads
+    // the same from one run to the next while what it calls changes.
+    let calls_none = outline.edges.iter().all(|&(caller, _)| caller != place);
+    if let Some(ms) = known[place].filter(|_| calls_none) {
         return (ms, true);
     }
     let file = &outline.files[place];
@@ -265,6 +308,49 @@ mod tests {
         assert_eq!(shown(&found)[0], (5, true));
     }
 
+    /// As a job that only calls a generated script, which reads the same
+    /// whatever that script has in it this time.
+    #[test]
+    fn a_script_that_calls_others_is_built_up_whatever_it_took_before() {
+        let wrapper = script(
+            "w/job.cmd",
+            "call a.cmd",
+            vec![script("w/a.cmd", "cargo build\nlint", Vec::new())],
+        );
+        let keys = Keys::new(&spec());
+        let own = keys.script(&wrapper.path, wrapper.text.as_deref());
+        let found = scripts(&wrapper, &spec(), &history(&[(own.clone(), 100)]));
+        assert_eq!(shown(&found), [(0, false), (0, false)]);
+        let times = history(&[(own, 100), (program("lint"), 5)]);
+        let found = scripts(&wrapper, &spec(), &times);
+        assert_eq!(shown(&found), [(5, false), (5, false)]);
+    }
+
+    #[test]
+    fn each_program_line_takes_what_its_command_line_took() {
+        let job = script(
+            "w/job.cmd",
+            "lint\ncargo test && lint\ncargo build %FLAGS%\ncargo doc",
+            Vec::new(),
+        );
+        let times = history(&[(program("lint"), 5), (program("cargo test"), 20)]);
+        let found: Vec<_> = programs(&job, &spec(), &times)
+            .into_iter()
+            .map(|e| (e.path, e.line, e.nth, e.ms))
+            .collect();
+        let at = |line, nth, ms| ("w/job.cmd".to_string(), line, nth, ms);
+        assert_eq!(
+            found,
+            [
+                at(1, 0, Some(5)),
+                at(2, 0, Some(20)),
+                at(2, 1, Some(5)),
+                at(3, 0, None),
+                at(4, 0, None),
+            ]
+        );
+    }
+
     #[test]
     fn each_script_keeps_its_own_number_of_runs() {
         let job = job("w/a.cmd");
@@ -410,7 +496,11 @@ mod tests {
 mod properties {
     use proptest::prelude::*;
 
-    use super::drop_random;
+    use super::{Keys, drop_random, programs, scripts};
+    use crate::graph;
+    use crate::model::{Spec, Task};
+    use crate::script::Script;
+    use crate::store::History;
 
     /// Numbers and hexadecimal words on both sides of the length limits, what
     /// splits words, and characters of several bytes, digits among them.
@@ -439,7 +529,85 @@ mod properties {
         "１２３４",
     ];
 
+    const PROGRAMS: [&str; 5] = ["lint", "make all", "cargo test", "cargo build", "ninja -v"];
+
+    fn script(path: String, lines: Vec<String>, calls: Vec<Script>) -> Script {
+        Script {
+            path,
+            text: Some(lines.join("\n")),
+            note: None,
+            as_now: false,
+            calls,
+            line: None,
+            again: Vec::new(),
+            own_process: false,
+        }
+    }
+
     proptest! {
+        /// A job that only calls scripts, with any part of their programs run
+        /// before: each box says what is known, the boxes below a script add up
+        /// to it, and what the job itself took before says nothing.
+        #[test]
+        fn what_the_boxes_say_adds_up(
+            called in prop::collection::vec(
+                prop::collection::vec(0..PROGRAMS.len(), 1..30),
+                1..4,
+            ),
+            times in prop::collection::vec(prop::option::of(1..1000u64), PROGRAMS.len()),
+            own in 1..1000u64,
+        ) {
+            let spec = Spec {
+                command: vec!["cmd".into(), "/c".into(), "job.cmd".into()],
+                cwd: "w".into(),
+                ..Spec::default()
+            };
+            let subs: Vec<Script> = (called.iter().enumerate())
+                .map(|(i, lines)| {
+                    let lines = lines.iter().map(|&p| PROGRAMS[p].to_string());
+                    script(format!("w/s{i}.cmd"), lines.collect(), Vec::new())
+                })
+                .collect();
+            let calls = (0..called.len()).map(|i| format!("call s{i}.cmd"));
+            let job = script("w/job.cmd".into(), calls.collect(), subs);
+
+            let keys = Keys::new(&spec);
+            let mut runs = vec![(keys.script(&job.path, job.text.as_deref()), own)];
+            for (line, ms) in PROGRAMS.iter().zip(&times) {
+                let words: Vec<String> = line.split(' ').map(String::from).collect();
+                runs.extend(ms.map(|ms| (keys.program(&words), ms)));
+            }
+            let parts = History::from_runs(runs);
+
+            let mut task = Task::new(1, spec.clone());
+            task.script_estimates = scripts(&job, &spec, &parts);
+            task.program_estimates = programs(&job, &spec, &parts);
+            let graph = graph::build(&job, None, &task, 1);
+
+            let sum = |lines: &[usize]| lines.iter().filter_map(|&p| times[p]).sum::<u64>();
+            let unknown = |lines: &[usize]| lines.iter().any(|&p| times[p].is_none());
+            let all: Vec<usize> = called.concat();
+            let whole = &graph.nodes[0];
+            prop_assert_eq!(whole.expected_ms.unwrap_or(0), sum(&all));
+            prop_assert_eq!(whole.expected_at_least, unknown(&all));
+            for (at, lines) in called.iter().enumerate() {
+                let node = &graph.nodes[at + 1];
+                prop_assert_eq!(node.expected_ms.unwrap_or(0), sum(lines));
+                prop_assert_eq!(node.expected_at_least, unknown(lines));
+                let boxes: Vec<_> = (graph.programs.iter())
+                    .filter(|p| p.script == at + 1)
+                    .collect();
+                let added: u64 = boxes.iter().filter_map(|p| p.expected_ms).sum();
+                prop_assert_eq!(added, sum(lines));
+                prop_assert_eq!(boxes.iter().any(|p| p.expected_at_least), unknown(lines));
+                for program in boxes.iter().filter(|p| p.more == 0) {
+                    let which = PROGRAMS.iter().position(|&p| p == program.written).unwrap();
+                    prop_assert_eq!(program.expected_ms, times[which]);
+                    prop_assert_eq!(program.expected_at_least, times[which].is_none());
+                }
+            }
+        }
+
         #[test]
         fn dropping_never_panics(text in crate::testing::text(PIECES)) {
             drop_random(&text);

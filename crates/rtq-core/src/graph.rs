@@ -41,6 +41,7 @@ pub struct Node {
     #[serde(default)]
     pub expected_ms: Option<u64>,
     /// Parts of it were unknown, so it was expected to take longer than that.
+    /// With no `expected_ms`, nothing of it was known.
     #[serde(default)]
     pub expected_at_least: bool,
     /// No text names it: only the processes show that it ran.
@@ -920,11 +921,18 @@ pub(crate) fn build_chain(
         &progressed,
         task.state == State::Succeeded,
     );
-    commands.extend(programs::boxes(&sources, &ctx, &ran, &untold, &progressed));
+    commands.extend(programs::boxes(
+        &sources,
+        &ctx,
+        &ran,
+        &untold,
+        &progressed,
+        &task.program_estimates,
+    ));
     for node in &mut nodes {
         let found = task.script_estimates.iter().find(|e| e.path == node.path);
-        if let Some(estimate) = found.filter(|e| e.complete || e.ms > 0) {
-            node.expected_ms = Some(estimate.ms);
+        if let Some(estimate) = found {
+            node.expected_ms = Some(estimate.ms).filter(|&ms| estimate.complete || ms > 0);
             node.expected_at_least = !estimate.complete;
         }
     }
@@ -940,7 +948,7 @@ pub(crate) fn build_chain(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ScriptEstimate, Spec};
+    use crate::model::{ProgramEstimate, ScriptEstimate, Spec};
     use crate::processes::Entry;
 
     fn script(path: &str, text: &str, calls: Vec<Script>) -> Script {
@@ -2167,6 +2175,31 @@ mod tests {
     }
 
     #[test]
+    fn each_program_shows_what_its_line_was_expected_to_take() {
+        let script = script("w/job.cmd", "aa && bb\ncc", Vec::new());
+        let mut task = task(State::Queued);
+        let shown = |task: &Task| -> Vec<(Option<u64>, bool)> {
+            (build(&script, None, task, 500).programs.iter())
+                .map(|p| (p.expected_ms, p.expected_at_least))
+                .collect()
+        };
+        // A task added before these were kept.
+        assert_eq!(shown(&task), [(None, false); 3]);
+        task.program_estimates = [(1, 0, Some(3)), (1, 1, Some(4)), (2, 0, None)]
+            .map(|(line, nth, ms)| ProgramEstimate {
+                path: "w/job.cmd".into(),
+                line,
+                nth,
+                ms,
+            })
+            .into();
+        assert_eq!(
+            shown(&task),
+            [(Some(3), false), (Some(4), false), (None, true)]
+        );
+    }
+
+    #[test]
     fn each_script_shows_what_it_was_expected_to_take() {
         let mut task = task(State::Queued);
         task.script_estimates = [
@@ -2192,7 +2225,7 @@ mod tests {
             [
                 (Some(0), false),
                 (Some(5), true),
-                (None, false),
+                (None, true),
                 (None, false)
             ]
         );

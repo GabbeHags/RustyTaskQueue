@@ -250,6 +250,19 @@ pub struct ScriptEstimate {
     pub complete: bool,
 }
 
+/// What one program line of a script was expected to take. Told apart by where
+/// it stands rather than by what it says.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramEstimate {
+    /// The script that has the line.
+    pub path: String,
+    pub line: usize,
+    /// Which of the programs of that line, the first being 0.
+    pub nth: usize,
+    /// None if this command line was not run before, or cannot be told.
+    pub ms: Option<u64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Task {
     pub id: u64,
@@ -278,6 +291,9 @@ pub struct Task {
     /// Of each script, the task's own first; none for a task without scripts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub script_estimates: Vec<ScriptEstimate>,
+    /// Of each line of those scripts that runs a program.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub program_estimates: Vec<ProgramEstimate>,
 }
 
 impl Task {
@@ -298,6 +314,7 @@ impl Task {
             first: false,
             own_estimates: None,
             script_estimates: Vec::new(),
+            program_estimates: Vec::new(),
         }
     }
 
