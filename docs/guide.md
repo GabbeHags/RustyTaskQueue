@@ -739,8 +739,8 @@ can differ from what you typed. Tasks added with an older version say
 
 ### The script of a task
 
-When a task runs a script file, its view has a `Script graph` drop-down. The
-script is a box in it: select the box to read the script. The box of a graph
+When a task runs a script file, its view has a `Script graph`, below the
+resource use and always shown. The script is a box in it: select the box to read the script. The box of a graph
 with no other is selected from the start. Each line of a script has a number,
 which copying from it leaves out.
 The file is one of `.cmd`, `.bat`, `.ps1`, `.sh`, `.bash`, `.py` or `.js`, and

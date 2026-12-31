@@ -54,6 +54,7 @@
   dl.options { margin: 0; }
   #task-variables ol { margin: .2rem 0; padding-left: 1.4rem; }
   #task-estimator-script details { margin: .5rem 0 .5rem 1rem; }
+  #task-graph { margin-bottom: 1.2rem; }
   #task-graph > div { overflow: auto; max-height: 65vh; }
   #task-graph svg { display: block; font-size: .8rem; }
   #task-graph .edge { fill: none; stroke: var(--muted); }
@@ -152,6 +153,14 @@
   <p class="meta"></p>
   <div class="graphs"></div>
 </section>
+<section id="task-graph" hidden>
+  <h2></h2>
+  <p class="meta" id="task-graph-note" hidden></p>
+  <p class="meta">Worked out from the programs seen to run, so it is a guess, and a time marked ~ is rough. Select a script to read it, or a program to see what ran.</p>
+  <label><input type="checkbox" id="task-graph-programs" checked> Show programs</label>
+  <div></div>
+  <section></section>
+</section>
 <details id="task-variables" hidden>
   <summary></summary>
   <p class="meta">What rtq, a --shell command and the scripts rtq reads change or use. Changes are in the order of the text, which does not prove what ran: a line in a branch not taken or in a comment may count, a loop shows once, and a name that a script builds while running is missed. What programs do by themselves is not listed.</p>
@@ -166,14 +175,6 @@
   <summary></summary>
   <p class="meta"></p>
   <pre></pre>
-</details>
-<details id="task-graph" hidden>
-  <summary></summary>
-  <p class="meta" id="task-graph-note" hidden></p>
-  <p class="meta">Worked out from the programs seen to run, so it is a guess, and a time marked ~ is rough. Select a script to read it, or a program to see what ran.</p>
-  <label><input type="checkbox" id="task-graph-programs" checked> Show programs</label>
-  <div></div>
-  <section></section>
 </details>
 <details id="task-estimator-script" hidden>
   <summary></summary>
@@ -1191,7 +1192,7 @@ function fillGraph(view, graph) {
   note.hidden = !graph.note;
   for (const other of box.querySelectorAll('p.meta:not(#task-graph-note)')) other.hidden = !drawn;
   if (!drawn) {
-    box.querySelector('summary').textContent = 'No command graph';
+    box.querySelector('h2').textContent = 'No command graph';
     box.querySelector('div').replaceChildren();
     showSelected(view);
     return;
@@ -1199,7 +1200,7 @@ function fillGraph(view, graph) {
   // For a chain the commands are counted, and not what is below them.
   const all = chain ? programs.filter(command) : [...nodes, ...programs.filter(p => !p.more)];
   const count = state => all.filter(n => n.state === state).length;
-  box.querySelector('summary').textContent = (chain ? 'Command graph (' : 'Script graph (') + count('done') + ' of ' + all.length + ' done' +
+  box.querySelector('h2').textContent = (chain ? 'Command graph (' : 'Script graph (') + count('done') + ' of ' + all.length + ' done' +
     (count('running') ? ', ' + count('running') + ' running' : '') + ')';
   const WIDTH = 210, HEIGHT = 44, ACROSS = 250, DOWN = 56, INDENT = 18;
   // Each script has its programs below it, in the order of its lines.
@@ -1900,11 +1901,11 @@ function show(id) {
   for (const part of ['task-head', 'task-resubmit', 'task-facts', 'task-log', 'task-log-note']) $(part).replaceChildren();
   $('task-resubmit').hidden = true;
   $('task-log').hidden = $('task-log-link').hidden = true;
-  for (const part of ['task-variables', 'task-env-file', 'task-refusal', 'task-graph', 'task-estimator-script', 'task-processes']) {
+  for (const part of ['task-variables', 'task-env-file', 'task-refusal', 'task-estimator-script', 'task-processes']) {
     $(part).hidden = true;
     $(part).open = false;
   }
-  $('task-usage').hidden = true;
+  $('task-usage').hidden = $('task-graph').hidden = true;
   $('task-usage').querySelector('.graphs').replaceChildren();
   // Or a list of changes or a script of the last task could stay open in this one.
   $('task-variables').querySelector('dl').replaceChildren();
