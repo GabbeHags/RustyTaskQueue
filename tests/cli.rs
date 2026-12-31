@@ -3524,6 +3524,15 @@ impl Drop for Installed {
     }
 }
 
+/// The numbers of the step lines of an update, such as `rtq: [2/6] ...`.
+fn steps_told(out: &Output) -> Vec<usize> {
+    String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter_map(|line| line.strip_prefix("rtq: [")?.split_once("/6] "))
+        .map(|(number, _)| number.parse().unwrap())
+        .collect()
+}
+
 /// Does what `cargo install --root <folder>` does with `new` as the program.
 fn fake_cargo(home: &Path, new: &Path, fails: bool) -> PathBuf {
     let name = format!("rtq{}", std::env::consts::EXE_SUFFIX);
@@ -3599,6 +3608,23 @@ fn update_dev_replaces_the_program_once_the_running_task_has_ended() {
     assert!(out.status.success(), "{}", said(&out));
     let told = String::from_utf8_lossy(&out.stdout);
     assert!(told.contains("rtq updated from"), "{told}");
+    // The wait is told under the step that waits, with how to give it up.
+    let steps = String::from_utf8_lossy(&out.stderr);
+    let mut rest = &steps[..];
+    for wanted in [
+        "[1/6] Looking up the newest code on main",
+        "[2/6] Building the new rtq",
+        "[3/6] Checking that the new rtq can read the queue",
+        "[4/6] Stopping rtq",
+        &format!("updating once task {running} has ended"),
+        "rtq start --end-update",
+        "[5/6] Trying the new rtq on a copy of the queue",
+        "[6/6] Installing the new rtq and starting it",
+    ] {
+        let found = rest.find(wanted);
+        assert!(found.is_some(), "{wanted}: {steps}");
+        rest = &rest[found.unwrap() + wanted.len()..];
+    }
     let logged = installed.logged();
     let waited = format!("waiting for task {running} to end");
     for wanted in [
@@ -3664,6 +3690,8 @@ fn update_installs_the_latest_release_and_says_when_there_is_none() {
     let told = String::from_utf8_lossy(&out.stdout);
     let wanted = format!(", the latest release, {TAG}; it is running");
     assert!(told.contains(&wanted), "{told}");
+    assert!(said(&out).contains("[2/6] Downloading the new rtq"));
+    assert_eq!(steps_told(&out), [1, 2, 3, 4, 5, 6], "{}", said(&out));
     let logged = installed.logged();
     let release = format!("the latest release is {TAG}");
     for wanted in [&release, "update: succeeded in "] {
@@ -3724,6 +3752,16 @@ fn whatever_becomes_of_an_update_the_queue_is_complete() {
                 && (build == Build::Works || (asked == Asked::Dev && build == Build::Mismatch));
             prop_assert_eq!(out.status.success(), works, "{}", said(&out));
             prop_assert_eq!(installed.replaced(), works);
+            // Without a release the look up fails; a bad program fails to be got.
+            let reached = if works {
+                6
+            } else if found {
+                2
+            } else {
+                1
+            };
+            let steps: Vec<usize> = (1..=reached).collect();
+            prop_assert_eq!(steps_told(&out), steps, "{}", said(&out));
             // One that was stopped by hand stays so when nothing was done.
             prop_assert_eq!(installed.running(), works || running);
             let logged = installed.logged();

@@ -21,7 +21,7 @@ use rtq_core::model::{
 };
 use rtq_core::release::{self, GitHub};
 use rtq_core::store::{CONFIG_VERSION, Store};
-use rtq_core::upgrade::{self, Updated};
+use rtq_core::upgrade::{self, Progress, Step, Updated};
 
 use out::{say, tell};
 use report::{WaitOptions, exit};
@@ -472,6 +472,22 @@ fn say_updating(store: &Store, ids: &[u64]) {
     }
 }
 
+/// The line `rtq update` prints as a step starts. A line each and never redrawn,
+/// so that it reads the same in a terminal, a file and an agent's output.
+fn say_step(step: Step, dev: bool) {
+    let what = match step {
+        Step::LookUp if dev => "Looking up the newest code on main",
+        Step::LookUp => "Looking up the latest release",
+        Step::Get if dev => "Building the new rtq",
+        Step::Get => "Downloading the new rtq",
+        Step::Check => "Checking that the new rtq can read the queue",
+        Step::Stop => "Stopping rtq",
+        Step::Try => "Trying the new rtq on a copy of the queue",
+        Step::Install => "Installing the new rtq and starting it",
+    };
+    tell!("rtq: [{}/{}] {what}", step.number(), Step::COUNT);
+}
+
 /// What `rtq update` says while it waits for the running task.
 fn waiting_to_update(ids: &[u64]) {
     let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
@@ -491,6 +507,7 @@ fn update(store: &Store, dev: bool) -> Result<i32> {
     };
     let begun = format!("started by `rtq update`, from rtq {version} to {asked}");
     upgrade::note(store, Level::Info, &begun);
+    say_step(Step::LookUp, dev);
     let release = match dev {
         true => None,
         false => Some(
@@ -512,7 +529,11 @@ fn update(store: &Store, dev: bool) -> Result<i32> {
     if let Some(tag) = &tag {
         upgrade::note(store, Level::Info, &format!("the latest release is {tag}"));
     }
-    let updated = upgrade::run(&source, store, &installed, version, &mut waiting_to_update)?;
+    let mut progress = |progress: Progress| match progress {
+        Progress::Began(step) => say_step(step, dev),
+        Progress::Waiting(ids) => waiting_to_update(ids),
+    };
+    let updated = upgrade::run(&source, store, &installed, version, &mut progress)?;
     match updated {
         Updated::AlreadyNewest => say!("rtq {version} is {newest}; it is running"),
         Updated::Installed(new) => {
