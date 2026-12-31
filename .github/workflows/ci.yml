@@ -222,8 +222,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Most tests wait for tasks rather than use the CPU, so more run at once than
-    # nextest would by itself. Not on Windows, where some then fail now and then.
-    env:
+    # nextest would by itself.
+    env: &test-env
       NEXTEST_TEST_THREADS: 16
     steps: &test-steps
       - *checkout
@@ -257,6 +257,7 @@ jobs:
     if: *if-needed
     runs-on: windows-latest
     timeout-minutes: 20
+    env: *test-env
     steps: *test-steps
 
   # Updates the latest release to the program of the pull request with its own
