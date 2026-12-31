@@ -2451,6 +2451,56 @@ mod tests {
     }
 
     #[test]
+    fn what_each_run_of_a_task_leaves_behind_keeps_running() {
+        let _limit = crate::testing::time_limit();
+        let home = Home::new();
+        let daemon = home.daemon();
+        // A helper that outlives its run, and then takes a folder of its own.
+        let line = if cfg!(windows) {
+            format!(
+                "start /b cmd /d /c \"{} & (mkdir left0 || mkdir left1)\" >nul 2>&1",
+                sleep(3)
+            )
+        } else {
+            "(sleep 3; mkdir left0 || mkdir left1) >/dev/null 2>&1 &".to_string()
+        };
+        daemon.submit(repeated(home.spec(&line), 2)).unwrap();
+        assert_eq!(run_next(&daemon).state, State::Succeeded);
+        while !home.0.join("left0").exists() || !home.0.join("left1").exists() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn a_forced_stop_leaves_a_task_whose_last_run_has_ended() {
+        let _limit = crate::testing::time_limit();
+        let home = Home::new();
+        let daemon = home.daemon();
+        daemon.submit(home.spec(&sleep(1))).unwrap();
+        let (id, spec) = daemon.take_next().unwrap();
+        let runner = daemon.clone();
+        let running = std::thread::spawn(move || runner.run(id, spec));
+        let processes = loop {
+            if let Some(running) = daemon.core().running.get(&id) {
+                break running.processes.clone();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // Held, so that the task cannot be completed once its process has ended.
+        let held = processes.lock().unwrap();
+        let waited = Instant::now();
+        while !daemon.core().running[&id].ended {
+            assert!(waited.elapsed() < Duration::from_secs(20), "never ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(daemon.stop(Stopping::Stop, true, false));
+        assert_eq!(state(&daemon, id), State::Running);
+        drop(held);
+        running.join().unwrap();
+        assert_eq!(state(&daemon, id), State::Succeeded);
+    }
+
+    #[test]
     fn what_a_task_did_teaches_how_long_its_script_takes() {
         let _limit = crate::testing::time_limit();
         let home = Home::new();
