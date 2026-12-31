@@ -193,6 +193,15 @@ passed. So `mutants` fails when the tests of a system that has mutants to try
 did not pass, and when the tests of both fail. With no `.rs` file changed there
 is nothing to try, and it passes.
 
+A second push to a pull request does not try the mutants again that were caught
+or did not compile before. A mutant that was missed or timed out is tried again,
+and so is one whose line or column moved. A push that changes or removes a line
+of the unit tests has every mutant tried again, as does a change to `.cargo/`,
+`.config/` or `scripts/mutants.*`. A mutant is recognised by its file, line,
+column and description, so a rewrite of the code around one that was caught can
+go unnoticed. To try everything again, delete the caches of the pull request
+whose names start with `mutants-`, under Actions, and push.
+
 To run it yourself, install it once:
 
 ```powershell
