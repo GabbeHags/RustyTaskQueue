@@ -189,13 +189,21 @@ struct Waited {
     /// How much of the log `--follow` has printed.
     offset: u64,
     last_report: Option<(State, Option<usize>, bool)>,
-    /// What this process would exit with for it, once it has finished.
-    code: Option<i32>,
+    /// How it ended, once it has.
+    ended: Option<Ended>,
 }
 
-/// Says how a task ended and returns the exit code that stands for it.
-fn finished(view: &View, options: &WaitOptions) -> i32 {
-    tell!("rtq: task {} {}", view.id, describe(view, None));
+struct Ended {
+    /// What this process would exit with for it.
+    code: i32,
+    /// The line that says so, printed again at the very end.
+    verdict: String,
+}
+
+/// Says how a task ended, with its output.
+fn finished(view: &View, options: &WaitOptions) -> Ended {
+    let verdict = format!("rtq: task {} {}", view.id, describe(view, None));
+    tell!("{verdict}");
     if !options.follow && options.tail > 0 {
         let text = tail(&view.log, options.tail);
         if !text.is_empty() {
@@ -203,11 +211,12 @@ fn finished(view: &View, options: &WaitOptions) -> i32 {
         }
     }
     tell!("rtq: full log: {}", view.log);
-    match view.state {
+    let code = match view.state {
         State::Succeeded => 0,
         State::Failed => view.exit_code.filter(|c| *c != 0).unwrap_or(1),
         _ => exit::STOPPED,
-    }
+    };
+    Ended { code, verdict }
 }
 
 /// Waits for tasks to finish and returns the exit code for this process.
@@ -228,7 +237,7 @@ pub fn wait(store: &Store, ids: &[u64], options: WaitOptions) -> Result<i32> {
                 id,
                 offset: 0,
                 last_report: None,
-                code: None,
+                ended: None,
             });
         }
     }
@@ -244,11 +253,11 @@ pub fn wait(store: &Store, ids: &[u64], options: WaitOptions) -> Result<i32> {
         // One request for all of them: each takes new connections, and a wait on
         // many tasks must not use up the ports of the machine.
         let pending: Vec<u64> = (tasks.iter())
-            .filter(|t| t.code.is_none())
+            .filter(|t| t.ended.is_none())
             .map(|t| t.id)
             .collect();
         let snapshot = snapshot(store, &pending, 0)?;
-        for task in tasks.iter_mut().filter(|t| t.code.is_none()) {
+        for task in tasks.iter_mut().filter(|t| t.ended.is_none()) {
             let id = task.id;
             let Some(view) = snapshot.find(id) else {
                 tell!("rtq: {}", store.no_task(id));
@@ -258,11 +267,12 @@ pub fn wait(store: &Store, ids: &[u64], options: WaitOptions) -> Result<i32> {
                 copy_new(&view.log, &mut task.offset);
             }
             if view.state.is_finished() {
-                let code = finished(view, &options);
+                let ended = finished(view, &options);
                 if options.any {
-                    return Ok(code);
+                    tell!("{}", ended.verdict);
+                    return Ok(ended.code);
                 }
-                task.code = Some(code);
+                task.ended = Some(ended);
                 continue;
             }
             // Report changes only, so an agent's output stays short. A timeout says
@@ -289,9 +299,14 @@ pub fn wait(store: &Store, ids: &[u64], options: WaitOptions) -> Result<i32> {
                 }
             }
         }
-        let Some(pending) = tasks.iter().find(|t| t.code.is_none()) else {
-            let mut codes = tasks.iter().filter_map(|t| t.code);
-            return Ok(codes.find(|code| *code != 0).unwrap_or(0));
+        let Some(pending) = tasks.iter().find(|t| t.ended.is_none()) else {
+            // Last, so that a reader of only the end still learns how it went.
+            let ended = || tasks.iter().filter_map(|t| t.ended.as_ref());
+            for task in ended() {
+                tell!("{}", task.verdict);
+            }
+            let failed = ended().map(|t| t.code).find(|code| *code != 0);
+            return Ok(failed.unwrap_or(0));
         };
         unreachable = if snapshot.daemon_running {
             0
