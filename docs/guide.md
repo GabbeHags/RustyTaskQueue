@@ -251,7 +251,11 @@ Tasks tied this way are a chain. On the web page a line beside the cards joins
 those that are running or waiting, one color for each chain. No line goes to a
 finished task. Point at a card or a line, or move to it with the keyboard, to
 highlight the whole chain. Each card names the task it comes after and those
-that come after it. A narrow window has no lines, only the numbers.
+that come after it. Point at one of those numbers, or move to it with the
+keyboard, to make the card of that task stand out, when it is on the page. The
+`after` tag shows how that task is doing: blue while it runs, green with a check
+mark once it has succeeded, and marked with a cross when it failed, was cancelled
+or was interrupted. A narrow window has no lines, only the numbers.
 
 When the task it waits for fails, is cancelled or is interrupted, the waiting task
 ends as `cancelled` without running, and so do those that wait for it. Its note

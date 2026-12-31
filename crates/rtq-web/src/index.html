@@ -38,6 +38,13 @@
   #ties g:focus { outline: none; }
   #ties g:focus-visible path:not(.hit) { stroke-width: 5; }
   .card.lit { outline: 2px solid var(--chain); outline-offset: 1px; }
+  /* The card that a tag under the pointer names, above the rest of its chain.
+     Search results have no chain color. */
+  .card.named { outline: 4px solid var(--chain, light-dark(#8250df, #c297ff)); outline-offset: 1px; background: color-mix(in srgb, var(--chain, light-dark(#8250df, #c297ff)) 20%, transparent); }
+  [data-task] { cursor: help; }
+  [data-task]:hover, [data-task]:focus-visible { text-decoration: underline; }
+  /* What an `after` tag says of the task it names. A waiting one looks as usual. */
+  .resubmit.running, .resubmit.succeeded, .resubmit.failed, .resubmit.cancelled, .resubmit.interrupted { color: var(--state); border-color: var(--state); }
   /* No room for lines: the numbers on the cards say it. */
   @media (max-width: 45rem) {
     #page-queue { padding-right: 0; }
@@ -237,6 +244,38 @@ function scriptSum(t) {
   return own.scripts_at_least_secs != null ? 'at least ' + span(own.scripts_at_least_secs) : null;
 }
 
+// Ends an `after` tag, so that color is not all that tells how it went.
+const AFTER_MARK = { succeeded: ' ✓', failed: ' ✗', cancelled: ' ✗', interrupted: ' ✗' };
+
+// Points out the task `id` while it is pointed at or has the focus. The key
+// holds all that the tag shows, as `update` leaves a kept one's attributes.
+function naming(node, id, key, hint) {
+  node.dataset.task = id;
+  node.dataset.key = key;
+  node.tabIndex = 0;
+  node.title = hint;
+  return node;
+}
+
+// The state is from rtq, as the task need not have a card here.
+function afterTag(t) {
+  const state = t.after_state ?? null;
+  const tag = el('span', 'resubmit' + (state ? ' ' + state : ''), 'after #' + t.after + (AFTER_MARK[state] ?? ''));
+  const how = state === null ? 'is gone' : state === 'queued' ? 'is waiting' : state === 'running' ? 'is running'
+    : state === 'cancelled' || state === 'interrupted' ? 'was ' + state : state;
+  return naming(tag, t.after, 'after ' + t.after + ' ' + state, 'Task #' + t.after + ' ' + how);
+}
+
+// Each number can be pointed at on its own.
+function beforeTag(followers) {
+  const tag = el('span', 'resubmit', 'before ');
+  followers.forEach((id, i) => {
+    if (i) tag.append(', ');
+    tag.append(naming(el('span', '', '#' + id), id, 'before ' + id, 'Task #' + id + ' waits for this one'));
+  });
+  return tag;
+}
+
 function card(t, position) {
   const c = el('div', 'card ' + t.state + (t.late ? ' late' : ''));
   // So that `update` only changes a card in place for the same task.
@@ -249,8 +288,8 @@ function card(t, position) {
   name.append(title);
   if (t.resubmit_of !== null) name.append(' ', el('span', 'resubmit', 'resubmit of #' + t.resubmit_of));
   if (t.priority === 'low') name.append(' ', el('span', 'priority', 'low priority'));
-  if (t.after !== null) name.append(' ', el('span', 'resubmit', 'after #' + t.after));
-  if (t.followers.length) name.append(' ', el('span', 'resubmit', 'before #' + t.followers.join(', #')));
+  if (t.after !== null) name.append(' ', afterTag(t));
+  if (t.followers.length) name.append(' ', beforeTag(t.followers));
   ties.set(t.id, t);
   top.append(name);
   // The whole card opens the task, except where it has a link of its own.
@@ -318,18 +357,27 @@ function color(chain) {
 let pointed = null;
 let focused = null;
 
+// The task named by the tag that is pointed at, or has the focus.
+let pointedTask = null;
+let focusedTask = null;
+
 function light() {
   const chain = pointed ?? focused;
   for (const node of $('page-queue').querySelectorAll('[data-chain]')) {
     node.classList.toggle('lit', node.dataset.chain === chain);
   }
+  const named = pointedTask ?? focusedTask;
+  for (const node of $('page-queue').querySelectorAll('.card')) {
+    node.classList.toggle('named', node.dataset.key === named);
+  }
 }
 
 const chainOf = node => node instanceof Element ? node.closest('[data-chain]')?.dataset.chain ?? null : null;
-$('page-queue').addEventListener('pointerover', event => { pointed = chainOf(event.target); light(); });
-$('page-queue').addEventListener('pointerleave', () => { pointed = null; light(); });
-$('page-queue').addEventListener('focusin', event => { focused = chainOf(event.target); light(); });
-$('page-queue').addEventListener('focusout', event => { focused = chainOf(event.relatedTarget); light(); });
+const taskOf = node => node instanceof Element ? node.closest('[data-task]')?.dataset.task ?? null : null;
+$('page-queue').addEventListener('pointerover', event => { pointed = chainOf(event.target); pointedTask = taskOf(event.target); light(); });
+$('page-queue').addEventListener('pointerleave', () => { pointed = null; pointedTask = null; light(); });
+$('page-queue').addEventListener('focusin', event => { focused = chainOf(event.target); focusedTask = taskOf(event.target); light(); });
+$('page-queue').addEventListener('focusout', event => { focused = chainOf(event.relatedTarget); focusedTask = taskOf(event.relatedTarget); light(); });
 
 // What the lines were last drawn from. They are only drawn again when it
 // changes, or the one with the focus would lose it every second.
