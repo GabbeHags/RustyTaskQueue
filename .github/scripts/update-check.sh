@@ -151,11 +151,14 @@ ok() {
   [ "$CODE" = 0 ] || fail "rtq $* ended with $CODE: $OUT $ERR"
 }
 
-# Prints a field of the JSON in a file, nothing when it is null.
+# Prints a field of the JSON in a file, nothing when it is null. A dot in the
+# name goes into an object.
 field() {
   "$python" -c '
 import json, sys
-value = json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2])
+value = json.load(open(sys.argv[1], encoding="utf-8"))
+for name in sys.argv[2].split("."):
+    value = (value or {}).get(name)
 if value is not None:
     print(value)
 ' "$1" "$2" | tr -d '\r'
@@ -457,8 +460,13 @@ task 0 - --priority low
 task 3 -
 task 0 sleep --key hist
 ok status "$last" --json
-history_before=$(field "$work/out" expected_secs)
+# What the runs of the key alone say. expected_secs is not that: it comes from
+# the run times of the script's lines, which all the tasks here share.
+history_before=$(field "$work/out" own_estimates.history_secs)
 [ "${history_before:-0}" -gt 0 ] || fail "the old rtq has no run time for a key that has run: $OUT"
+# It does not run, so that the key has the same runs after the update. A run
+# would also hide a history that the update lost.
+cancel "$last"
 
 ok config
 grep '^[a-z_]* = ' <<< "$OUT" > "$work/config.before"
@@ -540,9 +548,9 @@ task 3 - --priority low
 close_gate
 task 0 sleep --key hist
 ok status "$last" --json
-history_after=$(field "$work/out" expected_secs)
-# Every run of the key slept the same, so the estimate is all but the same.
-if [ -z "$history_after" ] || ((history_after < history_before - 1 || history_after > history_before + 1)); then
+history_after=$(field "$work/out" own_estimates.history_secs)
+# No task of this key has run since, so it is the same to the second.
+if [ "$history_after" != "$history_before" ]; then
   fail "the run time of a key was $history_before s and is ${history_after:-unknown}"
 fi
 task 0 -
