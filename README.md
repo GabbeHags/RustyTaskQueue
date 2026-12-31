@@ -148,9 +148,20 @@ number, name, command, folder, branch, needs, state, exit code, note and low
 priority) a longer word that is not quoted may be misspelled: one typo from three letters on, two
 from nine, and in a word of three or four letters only against a whole word. A
 typo is a letter left out, added or wrong, or two that have changed places.
-Everything else, and every number, date and time, has to be typed right. The
-closest matches come first, those found only by what they lack last, and among
-equals the newest.
+Everything else, and every number, date and time, has to be typed right.
+
+The tasks with the most matches come first. Every place where a searched word is
+found is a match, and an exact one is without a typo. Tasks are ordered by these,
+where a later one only matters when the earlier ones are equal:
+
+1. exact matches in what the queue view shows of the task
+2. all matches there
+3. exact matches in the whole task
+4. all matches in the whole task
+
+Tasks that are equal on all four come newest first. A word left out with `-` is
+no match, so the tasks found only by what they lack come last. All matches of a
+regular expression are exact, and at most 100 are counted in one text.
 
 ### Exit codes of `run` and `wait`
 

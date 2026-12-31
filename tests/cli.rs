@@ -3811,11 +3811,11 @@ fn search_finds_finished_and_waiting_tasks_despite_typos() {
         searched(&rtq, &["--", "\"--release\""]),
         std::slice::from_ref(&release)
     );
-    // A match in the name comes before one in the command of a newer task.
-    assert_eq!(searched(&rtq, &["build"]), [libs.clone(), release.clone()]);
+    // Each shows it once, and keeps it once more in how it was added.
+    assert_eq!(searched(&rtq, &["build"]), [release.clone(), libs.clone()]);
     assert_eq!(
         searched(&rtq, &["build", "--limit", "1"]),
-        std::slice::from_ref(&libs)
+        std::slice::from_ref(&release)
     );
 
     let shown = rtq.ok(&["search", "relese"]);
@@ -3859,6 +3859,19 @@ fn the_web_page_searches_every_task_as_the_command_does() {
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         serde_json::from_str(body).unwrap()
     };
+
+    // The oldest has the word most often in what is shown, so that the order is
+    // not that of the ids, and the newest only where nothing is shown.
+    let often = rtq.ok(&["submit", "--name", "kiwi kiwi", "--shell", "echo two"]);
+    let once = rtq.ok(&["submit", "--name", "kiwi", "--shell", "echo three"]);
+    let unshown = rtq.ok(&["submit", "--env", "FRUIT=kiwi", "--shell", "echo four"]);
+    let order = [often, once, unshown];
+    assert_eq!(searched(&rtq, &["kiwi"]), order);
+    let found = answer("kiwi");
+    let ids: Vec<String> = (found["tasks"].as_array().unwrap().iter())
+        .map(|task| task["id"].to_string())
+        .collect();
+    assert_eq!(ids, order);
 
     let found = answer("biuld libs");
     assert_eq!(found["total"], 1);

@@ -5,7 +5,7 @@
 //! letters to be left out, so they would not find `build` by `biuld`.
 
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use regex::{Regex, RegexBuilder};
 
@@ -14,9 +14,9 @@ use crate::model::{Priority, Task, format_secs};
 /// What is typed past this many characters is not searched for.
 const LONGEST_QUERY: usize = 200;
 
-/// The most matches in one text that are looked at to say how good the best is.
-/// Each one is another search, which a long text could make very many of.
-const MATCHES_PLACED: usize = 100;
+/// The most matches of an expression that are counted in one text. Each one is
+/// another search, which a long text could make very many of.
+const MATCHES_COUNTED: usize = 100;
 
 /// What to search for: the words that were typed, or one regular expression.
 #[derive(Debug)]
@@ -71,36 +71,38 @@ impl Query {
     }
 }
 
-/// How close a task is to what was typed. The smallest is the closest, and the
-/// fields count in the order they are written.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Closeness {
-    typos: usize,
-    /// Neither the name nor the command is exactly what was typed.
-    partly: bool,
-    /// 0 for each word found as a whole word, 1 at the start of one, 2 inside one.
-    place: usize,
-    /// 0 for each word found in the name or number, then 1 in the command, 2
-    /// the branch, 3 a folder, 4 the rest of what the queue view shows, 5 the
-    /// rest of the task and 6 what is kept of it.
-    field: usize,
+/// How many places in a task have what was typed. The task with more comes
+/// first, and the counts matter in the order they are written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Matches {
+    /// Without a typo, in what the queue view shows.
+    shown_exact: usize,
+    shown: usize,
+    /// The same in all of the task.
+    exact: usize,
+    all: usize,
 }
 
-/// The field rank from which on the queue view does not show a thing. A word
-/// has to be there as typed: a typo is only made up for in what can be seen.
-const UNSHOWN: usize = 5;
+impl Matches {
+    /// Adds what one thing about a task has.
+    fn add(&mut self, shown: bool, exact: usize, all: usize) {
+        if shown {
+            self.shown_exact += exact;
+            self.shown += all;
+        }
+        self.exact += exact;
+        self.all += all;
+    }
+}
 
-/// The field rank of what is kept of a task in files of its own.
-const KEPT: usize = 6;
-
-/// How close a task is when all that was asked of it is what it must not have.
-/// It comes after every task that has something that was typed.
-const ONLY_LEFT_OUT: Closeness = Closeness {
-    typos: usize::MAX,
-    partly: true,
-    place: 0,
-    field: 0,
-};
+/// One thing that a task says about itself.
+struct Field<T = String> {
+    text: T,
+    /// The queue view shows it.
+    shown: bool,
+    /// A typo in a word is made up for.
+    typos: bool,
+}
 
 /// A word, or the text of a pair of quotes, that a task has to have.
 #[derive(Debug, PartialEq)]
@@ -133,52 +135,36 @@ impl Kept {
         Kept(texts.into_iter().collect())
     }
 
-    /// Where the word is best found, as in `Closeness::place`.
-    fn place(&self, word: &str) -> Option<usize> {
-        best_place(self.0.iter().flat_map(|text| {
-            text.match_indices(word)
-                .map(move |(at, _)| place_at(text, at, at + word.len()))
-        }))
+    /// How many places have the word.
+    fn count(&self, word: &str) -> usize {
+        self.0
+            .iter()
+            .map(|text| text.match_indices(word).count())
+            .sum()
     }
 
-    /// The same for what an expression matches.
-    fn place_of(&self, expression: &Regex) -> Option<usize> {
-        best_place(self.0.iter().filter_map(|text| place_of(expression, text)))
+    fn has(&self, word: &str) -> bool {
+        self.0.iter().any(|text| text.contains(word))
     }
-}
 
-/// How good the part of `text` from `start` to `end` is as a place, as in
-/// `Closeness::place`.
-fn place_at(text: &str, start: usize, end: usize) -> usize {
-    let in_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-    if in_word(text[..start].chars().next_back()) {
-        2
-    } else {
-        usize::from(in_word(text[end..].chars().next()))
+    /// How many places an expression matches.
+    fn count_of(&self, expression: &Regex) -> usize {
+        self.0.iter().map(|text| count_of(expression, text)).sum()
     }
 }
 
-/// The best of some places, without looking at more once none can be better, so
-/// that a long text is not read to its end.
-fn best_place(places: impl Iterator<Item = usize>) -> Option<usize> {
-    let mut best = None;
-    for place in places {
-        best = Some(best.map_or(place, |least: usize| least.min(place)));
-        if place == 0 {
-            break;
-        }
+/// How many places in `text` `expression` matches. A match of no text, such as
+/// of `^`, is at every place and says nothing, but still finds the task.
+fn count_of(expression: &Regex, text: &str) -> usize {
+    let mut found = expression.find_iter(text).take(MATCHES_COUNTED).peekable();
+    if found.peek().is_none() {
+        return 0;
     }
-    best
+    found.filter(|found| !found.is_empty()).count().max(1)
 }
 
-/// Where `expression` is best found in `text`.
-fn place_of(expression: &Regex, text: &str) -> Option<usize> {
-    let matches = expression.find_iter(text).take(MATCHES_PLACED);
-    best_place(matches.map(|found| place_at(text, found.start(), found.end())))
-}
-
-/// The tasks that match `query`, the closest first and among equals the newest.
-/// `kept` gives what is kept of a task apart from the task itself. An expression
+/// The tasks that match `query`, those with the most matches first, as
+/// `Matches` counts them, and among equals the newest. `kept` gives what is kept of a task apart from the task itself. An expression
 /// is looked for in one such thing at a time, in any case of letters.
 pub fn matching<'a, 'k>(
     query: &Query,
@@ -188,67 +174,58 @@ pub fn matching<'a, 'k>(
     match &query.0 {
         Read::Words(typed) => find(typed, tasks, kept),
         Read::Nothing => Vec::new(),
-        Read::Expression(expression) => ranked(tasks, |task| {
-            let mut fields = fields(task);
-            // Also without its `#`, so that `^12$` finds the task.
-            fields.push((0, task.id.to_string()));
-            matched(expression, task, &fields, kept(task.id))
-        }),
+        Read::Expression(expression) => {
+            ranked(tasks, |task| matched(expression, task, kept(task.id)))
+        }
     }
 }
 
-/// The tasks that have a closeness, the closest first.
+/// The tasks that have matches counted, the most first.
 fn ranked<'a>(
     tasks: impl IntoIterator<Item = &'a Task>,
-    closeness: impl Fn(&Task) -> Option<Closeness>,
+    matches: impl Fn(&Task) -> Option<Matches>,
 ) -> Vec<u64> {
-    let mut found: Vec<(Closeness, Reverse<u64>)> = tasks
+    let mut found: Vec<(Reverse<Matches>, Reverse<u64>)> = tasks
         .into_iter()
-        .filter_map(|task| Some((closeness(task)?, Reverse(task.id))))
+        .filter_map(|task| Some((Reverse(matches(task)?), Reverse(task.id))))
         .collect();
     found.sort_unstable();
     found.into_iter().map(|(_, Reverse(id))| id).collect()
 }
 
-/// How close the task is to an expression, if it matches it.
-fn matched(
-    expression: &Expression,
-    task: &Task,
-    fields: &[(usize, String)],
-    kept: Option<&Kept>,
-) -> Option<Closeness> {
+/// What the task has of an expression, if it matches it.
+fn matched(expression: &Expression, task: &Task, kept: Option<&Kept>) -> Option<Matches> {
+    let anywhere = &expression.anywhere;
     let whole = |text: &str| {
         let whole = expression.whole.as_ref();
         whole.is_some_and(|whole| whole.is_match(text))
     };
-    let in_fields = fields
-        .iter()
-        .filter_map(|(rank, text)| Some((place_of(&expression.anywhere, text)?, *rank)))
-        .min();
+    let mut fields = fields(task);
+    // Also without its `#`, so that `^12$` finds the task, but not to count the
+    // number twice.
+    if !anywhere.is_match(&format!("#{}", task.id)) {
+        fields.push(Field {
+            text: task.id.to_string(),
+            shown: true,
+            typos: true,
+        });
+    }
+    let mut matches = Matches::default();
+    for field in &fields {
+        let found = count_of(anywhere, &field.text);
+        matches.add(field.shown, found, found);
+    }
     // As with words, the name of an inherited variable only as a whole.
-    let in_variables = variables(task)
-        .any(|name| whole(name))
-        .then_some((0, UNSHOWN));
-    let in_kept = kept
-        .and_then(|kept| kept.place_of(&expression.anywhere))
-        .map(|place| (place, KEPT));
-    let (place, field) = in_fields
-        .into_iter()
-        .chain(in_variables)
-        .chain(in_kept)
-        .min()?;
-    // Neither the name, the number nor the command.
-    let partly = !fields.iter().any(|(rank, text)| *rank <= 1 && whole(text));
-    Some(Closeness {
-        typos: 0,
-        partly,
-        place,
-        field,
-    })
+    let named = variables(task)
+        .filter(|name| whole(name) && !written(name, task))
+        .count();
+    let in_kept = kept.map_or(0, |kept| kept.count_of(anywhere));
+    matches.add(false, named + in_kept, named + in_kept);
+    (matches.all > 0 || variables(task).any(|name| whole(name))).then_some(matches)
 }
 
-/// The tasks that have the words of `query`, the closest first and among equals
-/// the newest. A space between words is "and", `+` is "or", `-` before a word leaves out the
+/// The tasks that have the words of `query`, those with the most matches first
+/// and among equals the newest. A space between words is "and", `+` is "or", `-` before a word leaves out the
 /// tasks that have it, and text in quotes is one word. A word has to be in
 /// something known about a task, in any case of letters. In what the queue view
 /// shows of one, longer words that are not quoted may have a few typos. `kept`
@@ -263,17 +240,55 @@ pub fn find<'a, 'k>(
     if groups.is_empty() {
         return Vec::new();
     }
+    // Each word once, however often it was typed, with a typo made up for
+    // unless it is only ever in quotes.
+    let mut words: BTreeMap<&[char], bool> = BTreeMap::new();
+    for term in groups.iter().flat_map(|group| &group.wanted) {
+        *words.entry(&term.word).or_default() |= !term.quoted;
+    }
     ranked(tasks, |task| {
-        let fields: Vec<(usize, Vec<char>)> = fields(task)
+        let fields: Vec<Field<Vec<char>>> = fields(task)
             .into_iter()
-            .map(|(rank, text)| (rank, lower(&text)))
+            .map(|field| Field {
+                text: lower(&field.text),
+                shown: field.shown,
+                typos: field.typos,
+            })
             .collect();
         let kept = kept(task.id);
-        // With `+`, the side that a task is closest to counts.
-        groups
+        let mut matches = Matches::default();
+        let found: BTreeMap<&[char], Matches> = words
             .iter()
-            .filter_map(|group| closeness(group, task, &fields, kept))
-            .min()
+            .map(|(&word, &typos)| {
+                let found = matches_of(word, typos, task, &fields, kept);
+                matches.shown_exact += found.shown_exact;
+                matches.shown += found.shown;
+                matches.exact += found.exact;
+                matches.all += found.all;
+                (word, found)
+            })
+            .collect();
+        let allowed = |group: &&Group| {
+            let left_out = |word: &Vec<char>| has(word, task, &fields, kept);
+            !group.unwanted.iter().any(left_out)
+        };
+        let has_term = |term: &Term| {
+            let found = found.get(&term.word[..]).copied().unwrap_or_default();
+            let found = if term.quoted { found.exact } else { found.all };
+            found > 0 || names_a_variable(&term.word, task)
+        };
+        // With `+`, one side that matches is enough.
+        let mut sides = groups.iter().filter(allowed);
+        if sides.any(|group| group.wanted.iter().all(has_term)) {
+            return Some(matches);
+        }
+        let mut sides = groups.iter().filter(allowed);
+        sides.any(|group| one_typo_in_all(group, &fields)).then(|| {
+            // What was typed is shown, though not as typed.
+            matches.shown = matches.shown.max(1);
+            matches.all = matches.all.max(1);
+            matches
+        })
     })
 }
 
@@ -330,29 +345,28 @@ fn parse(query: &str) -> Vec<Group> {
     groups
 }
 
-/// Everything a task says about itself, each with its field rank. No value of a
-/// variable that the task only inherited is here: it was not set for the task,
-/// may be secret and is gone once the task has finished.
-fn fields(task: &Task) -> Vec<(usize, String)> {
+/// Everything a task says about itself. No value of a variable that the task
+/// only inherited is here: it was not set for the task, may be secret and is
+/// gone once the task has finished.
+fn fields(task: &Task) -> Vec<Field> {
     let spec = &task.spec;
-    let mut fields = vec![
-        (0, format!("#{}", task.id)),
-        (1, spec.command_line()),
-        (3, spec.cwd.clone()),
-        (4, task.state.label().into()),
+    let mut shown = vec![
+        format!("#{}", task.id),
+        spec.command_line(),
+        task.state.label().into(),
     ];
-    fields.extend(spec.name.clone().map(|name| (0, name)));
-    fields.extend(spec.branch.clone().map(|branch| (2, branch)));
-    fields.extend(spec.worktree.clone().map(|folder| (3, folder)));
+    shown.extend(spec.name.clone());
+    shown.extend(spec.branch.clone());
+    shown.extend(spec.worktree.clone());
 
-    fields.extend(task.exit_code.map(|code| (4, format!("exit {code}"))));
-    fields.extend(task.note.clone().map(|note| (4, note)));
-    fields.extend(spec.needs.iter().map(|need| (4, need.label().into())));
-    fields.extend(task.finished_text().map(|time| (4, time)));
+    shown.extend(task.exit_code.map(|code| format!("exit {code}")));
+    shown.extend(task.note.clone());
+    shown.extend(spec.needs.iter().map(|need| need.label().into()));
+    shown.extend(task.finished_text());
     let mut rest = vec![task.added_text(), spec.key.clone()];
     match spec.priority {
         // Only a low priority is shown.
-        Priority::Low => fields.push((4, "low priority".into())),
+        Priority::Low => shown.push("low priority".into()),
         Priority::Normal => rest.push("normal".into()),
     }
     rest.extend(task.started_text());
@@ -395,7 +409,12 @@ fn fields(task: &Task) -> Vec<(usize, String)> {
         rest.push(format!("{name}={folder}"));
     }
     rest.extend(spec.changed_secrets.iter().flatten().cloned());
-    fields.extend(rest.into_iter().map(|text| (UNSHOWN, text)));
+
+    let field = |shown, typos| move |text| Field { text, shown, typos };
+    let mut fields: Vec<Field> = shown.into_iter().map(field(true, true)).collect();
+    // The queue view shows the folder only of a task that has no worktree.
+    fields.push(field(spec.worktree.is_none(), true)(spec.cwd.clone()));
+    fields.extend(rest.into_iter().map(field(false, false)));
     fields
 }
 
@@ -415,95 +434,64 @@ fn names_a_variable(word: &[char], task: &Task) -> bool {
     variables(task).any(|name| lower(name) == word)
 }
 
+/// Whether the variable `name` is among the fields too, with its value.
+fn written(name: &str, task: &Task) -> bool {
+    let spec = &task.spec;
+    spec.set_env.contains_key(name) || spec.prepended.iter().any(|(set, _)| set == name)
+}
+
 /// Whether the task has `word` as typed, anywhere that is searched.
-fn has(word: &[char], task: &Task, fields: &[(usize, Vec<char>)], kept: Option<&Kept>) -> bool {
+fn has(word: &[char], task: &Task, fields: &[Field<Vec<char>>], kept: Option<&Kept>) -> bool {
     let typed: String = word.iter().collect();
     fields
         .iter()
-        .any(|(_, text)| place_in(word, text).is_some())
+        .any(|field| occurrences(word, &field.text) > 0)
         || names_a_variable(word, task)
-        || kept.is_some_and(|kept| kept.place(&typed).is_some())
+        || kept.is_some_and(|kept| kept.has(&typed))
 }
 
-/// How close the task is to one side of a `+`, if it matches it.
-fn closeness(
-    group: &Group,
+/// The places in the task that have `word`, with `typos` also misspelled.
+fn matches_of(
+    word: &[char],
+    typos: bool,
     task: &Task,
-    fields: &[(usize, Vec<char>)],
+    fields: &[Field<Vec<char>>],
     kept: Option<&Kept>,
-) -> Option<Closeness> {
-    let left_out = |word: &Vec<char>| has(word, task, fields, kept);
-    if group.unwanted.iter().any(left_out) {
-        return None;
+) -> Matches {
+    let mut matches = Matches::default();
+    for field in fields {
+        let exact = occurrences(word, &field.text);
+        let all = if typos && field.typos {
+            places(word, &field.text)
+        } else {
+            exact
+        };
+        matches.add(field.shown, exact, all);
     }
+    let named = variables(task)
+        .filter(|name| lower(name) == word && !written(name, task))
+        .count();
+    let typed: String = word.iter().collect();
+    let in_kept = kept.map_or(0, |kept| kept.count(&typed));
+    matches.add(false, named + in_kept, named + in_kept);
+    matches
+}
+
+/// Whether what one side of a `+` wants is there as a whole with one typo, for
+/// one in a word too short to have any of its own, such as `run ct` for
+/// `run cat`.
+fn one_typo_in_all(group: &Group, fields: &[Field<Vec<char>>]) -> bool {
     let words: Vec<&[char]> = group.wanted.iter().map(|term| &term.word[..]).collect();
-    if words.is_empty() {
-        return Some(ONLY_LEFT_OUT);
-    }
     let phrase = &words.join(&' ')[..];
-    let id = lower(&task.id.to_string());
-    let partly = phrase.strip_prefix(&['#']).unwrap_or(phrase) != id
+    // Not with a number or a date among the words: see `allowed_in`. Nor with
+    // quoted text, which has to be right.
+    words.len() >= 2
+        && phrase.len() >= 5
+        && !group.wanted.iter().any(|term| term.quoted)
+        && words.iter().all(|word| has_letter(word))
         && fields
             .iter()
-            .all(|(rank, text)| *rank > 1 || text != phrase);
-    let by_words = group.wanted.iter().try_fold(
-        Closeness {
-            typos: 0,
-            partly,
-            place: 0,
-            field: 0,
-        },
-        |sum, Term { word, quoted }| {
-            let in_fields = fields
-                .iter()
-                .filter_map(|(rank, text)| {
-                    let (typos, place) = word_in(word, text)?;
-                    let typos_count = !quoted && *rank < UNSHOWN;
-                    (typos == 0 || typos_count).then_some((typos, place, *rank))
-                })
-                .min();
-            let in_variables = names_a_variable(word, task).then_some((0, 0, UNSHOWN));
-            let typed: String = word.iter().collect();
-            let in_kept = kept
-                .and_then(|kept| kept.place(&typed))
-                .map(|place| (0, place, KEPT));
-            let (typos, place, field) = in_fields
-                .into_iter()
-                .chain(in_variables)
-                .chain(in_kept)
-                .min()?;
-            Some(Closeness {
-                typos: sum.typos + typos,
-                partly,
-                place: sum.place + place,
-                field: sum.field + field,
-            })
-        },
-    );
-    // One typo in the line as a whole, for one in a word too short to have any
-    // of its own, such as `run ct` for `run cat`.
-    by_words.or_else(|| {
-        // Not with a number or a date among the words: see `allowed_in`. Nor
-        // with quoted text, which has to be right.
-        if words.len() < 2
-            || phrase.len() < 5
-            || group.wanted.iter().any(|term| term.quoted)
-            || !words.iter().all(|word| has_letter(word))
-        {
-            return None;
-        }
-        let (typos, field) = fields
-            .iter()
-            .filter(|(rank, _)| *rank < UNSHOWN)
-            .map(|(rank, text)| (edits(phrase, text, true), *rank))
-            .min()?;
-        (typos <= 1).then_some(Closeness {
-            typos,
-            partly,
-            place: 2,
-            field,
-        })
-    })
+            .any(|field| field.typos && edits(phrase, &field.text, true) <= 1)
 }
 
 /// How many typos a word of so many letters may have. More in a short word
@@ -530,57 +518,59 @@ fn allowed_in(word: &[char]) -> usize {
     }
 }
 
-/// Where `word` is in `text` as typed, as in `Closeness::place`.
-fn place_in(word: &[char], text: &[char]) -> Option<usize> {
-    let in_word = |at: usize| text.get(at).is_some_and(|c| c.is_alphanumeric());
-    text.windows(word.len())
-        .enumerate()
-        .filter(|(_, part)| *part == word)
-        .map(|(at, _)| {
-            if at > 0 && in_word(at - 1) {
-                2
-            } else {
-                usize::from(in_word(at + word.len()))
-            }
-        })
-        .min()
+/// How many times `word` is in `text` as typed, none over another.
+fn occurrences(word: &[char], text: &[char]) -> usize {
+    let (mut found, mut at) = (0, 0);
+    while let Some(part) = text.get(at..at + word.len()) {
+        if part == word {
+            found += 1;
+            at += word.len();
+        } else {
+            at += 1;
+        }
+    }
+    found
 }
 
-/// The typos it takes to find `word` in `text`, and where it then is, as in
-/// `Closeness::place`. A word of up to four letters with a typo has to be a whole
-/// word of the text, or it would be found inside most lines.
-fn word_in(word: &[char], text: &[char]) -> Option<(usize, usize)> {
-    if let Some(place) = place_in(word, text) {
-        return Some((0, place));
-    }
+/// How many places in `text` have `word`, as typed or with the typos it may
+/// have. A word of up to four letters with a typo has to be a whole word of the
+/// text, or it would be found inside most lines.
+fn places(word: &[char], text: &[char]) -> usize {
     let allowed = allowed_in(word);
     if allowed == 0 {
-        return None;
+        return occurrences(word, text);
     }
-    let whole = text
+    if word.len() > 4 {
+        // The place that ends first and then the next after it, which finds the
+        // most that do not overlap.
+        let (mut found, mut rest) = (0, text);
+        while let Some(end) = distances(word, rest, true).position(|typos| typos <= allowed) {
+            found += 1;
+            rest = &rest[end + 1..];
+        }
+        return found;
+    }
+    let misspelled = text
         .split(|c| !c.is_alphanumeric())
-        .filter(|other| !other.is_empty())
-        .map(|other| edits(word, other, false))
-        .min()
-        .map(|typos| (typos, 0));
-    let inside = (word.len() > 4).then(|| (edits(word, text, true), 2));
-    whole
-        .into_iter()
-        .chain(inside)
-        .min()
-        .filter(|(typos, _)| *typos <= allowed)
+        .filter(|other| !other.is_empty() && occurrences(word, other) == 0)
+        .filter(|other| edits(word, other, false) <= allowed)
+        .count();
+    occurrences(word, text) + misspelled
 }
 
-/// The edits that turn `word` into `text`, or with `anywhere` into the closest
-/// part of it. One letter left out, added or wrong is an edit, and so are two
-/// that have changed places.
-fn edits(word: &[char], text: &[char], anywhere: bool) -> usize {
+/// For each letter of `text`, the edits that turn `word` into the text up to it,
+/// or with `anywhere` into the closest part that ends there. One letter left
+/// out, added or wrong is an edit, and so are two that have changed places.
+fn distances<'a>(
+    word: &'a [char],
+    text: &'a [char],
+    anywhere: bool,
+) -> impl Iterator<Item = usize> + 'a {
     // The distances of each start of `word` to the text up to one letter, for
     // the two letters before the one at hand.
     let mut before = vec![0; word.len() + 1];
     let mut last: Vec<usize> = (0..=word.len()).collect();
-    let mut closest = word.len();
-    for (j, &letter) in text.iter().enumerate() {
+    text.iter().enumerate().map(move |(j, &letter)| {
         let mut next = Vec::with_capacity(word.len() + 1);
         next.push(if anywhere { 0 } else { j + 1 });
         for (i, &wanted) in word.iter().enumerate() {
@@ -592,10 +582,23 @@ fn edits(word: &[char], text: &[char], anywhere: bool) -> usize {
             }
             next.push(least);
         }
-        closest = closest.min(next[word.len()]);
+        let distance = next[word.len()];
         before = std::mem::replace(&mut last, next);
+        distance
+    })
+}
+
+/// The edits that turn `word` into `text`, or with `anywhere` into the closest
+/// part of it.
+fn edits(word: &[char], text: &[char], anywhere: bool) -> usize {
+    let distances = distances(word, text, anywhere);
+    if anywhere {
+        distances
+            .min()
+            .map_or(word.len(), |least| least.min(word.len()))
+    } else {
+        distances.last().unwrap_or(word.len())
     }
-    if anywhere { closest } else { last[word.len()] }
 }
 
 #[cfg(test)]
@@ -651,29 +654,25 @@ mod tests {
     }
 
     #[test]
-    fn a_word_is_found_whole_at_a_start_or_inside() {
-        let found = |word: &str, text: &str| word_in(&chars(word), &chars(text));
-        assert_eq!(found("lib", "a lib"), Some((0, 0)));
-        assert_eq!(found("lib", "lib.rs"), Some((0, 0)));
-        assert_eq!(found("lib", "a libs"), Some((0, 1)));
-        assert_eq!(found("lib", "zlib"), Some((0, 2)));
-        // The best of the places it is in.
-        assert_eq!(found("lib", "zlib lib"), Some((0, 0)));
-        assert_eq!(found("lib", ""), None);
+    fn a_word_is_found_in_each_place_that_has_it() {
+        let found = |word: &str, text: &str| places(&chars(word), &chars(text));
+        assert_eq!(found("lib", "zlib lib libs"), 3);
+        assert_eq!(found("lib", ""), 0);
+        assert_eq!(found("aa", "aaaaa"), 2);
         // Up to two letters have to be right.
-        assert_eq!(found("lb", "lab"), None);
+        assert_eq!(found("lb", "lab"), 0);
         // Three or four: one typo, against a whole word.
-        assert_eq!(found("lbs", "the libs"), Some((1, 0)));
-        assert_eq!(found("libz", "libs"), Some((1, 0)));
-        assert_eq!(found("lbs", "zlibsz"), None);
-        assert_eq!(found("libz", "zlibsz"), None);
+        assert_eq!(found("lbs", "the libs"), 1);
+        assert_eq!(found("libz", "libs zlib libz"), 2);
+        assert_eq!(found("lbs", "zlibsz"), 0);
+        assert_eq!(found("libz", "zlibsz"), 0);
         // Longer: also inside a word.
-        assert_eq!(found("relese", "cargo --release"), Some((1, 0)));
-        assert_eq!(found("relese", "prereleased"), Some((1, 2)));
-        assert_eq!(found("rlese", "release"), None);
-        assert_eq!(found("instalation", "installation"), Some((1, 0)));
-        assert_eq!(found("instalaton", "installation"), Some((2, 0)));
-        assert_eq!(found("instltn", "installation"), None);
+        assert_eq!(found("relese", "cargo --release prereleased"), 2);
+        assert_eq!(found("release", "release relese releasrelease"), 4);
+        assert_eq!(found("rlese", "release"), 0);
+        assert_eq!(found("instalation", "installation"), 1);
+        assert_eq!(found("instalaton", "installation"), 1);
+        assert_eq!(found("instltn", "installation"), 0);
     }
 
     #[test]
@@ -809,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn the_side_of_a_plus_that_a_task_is_closest_to_counts() {
+    fn a_task_has_to_match_one_side_of_a_plus() {
         let tasks = [
             task(1, "deploy", "make"),
             task(2, "deploi", "make"),
@@ -817,13 +816,13 @@ mod tests {
             task(4, "deploy docs", "make"),
         ];
         // Those that only lack a word come after those that have one.
-        assert_eq!(find("deploy + -zzz", &tasks), [1, 4, 2, 3]);
-        assert_eq!(find("-zzz + deploy", &tasks), [1, 4, 2, 3]);
+        assert_eq!(find("deploy + -zzz", &tasks), [4, 1, 2, 3]);
+        assert_eq!(find("-zzz + deploy", &tasks), [4, 1, 2, 3]);
         assert_eq!(find("-zzz", &tasks), [4, 3, 2, 1]);
-        // The better of two sides that match.
-        assert_eq!(find("deploi + deploy", &tasks), [2, 1, 4]);
+        // The words of both sides are counted.
+        assert_eq!(find("deploi + deploy", &tasks), [4, 2, 1]);
         assert_eq!(find("\"deploy docs\"", &tasks), [4]);
-        assert_eq!(find("\"deploy\"", &tasks), [1, 4]);
+        assert_eq!(find("\"deploy\"", &tasks), [4, 1]);
     }
 
     #[test]
@@ -1015,15 +1014,6 @@ mod tests {
     }
 
     #[test]
-    fn the_task_of_a_number_comes_before_those_that_only_hold_it() {
-        let mut waits = task(20, "12 things", "make");
-        waits.spec.after = Some(12);
-        let tasks = [task(12, "", "make"), waits, task(120, "", "make")];
-        assert_eq!(find("12", &tasks), [12, 20, 120]);
-        assert_eq!(find("#12", &tasks), [12, 20, 120]);
-    }
-
-    #[test]
     fn a_variable_a_task_was_only_given_is_found_by_its_whole_name() {
         let mut waiting = task(1, "", "make");
         waiting.spec.env = Some([("CARGO_HOME".into(), "/opt/inherited".into())].into());
@@ -1046,58 +1036,89 @@ mod tests {
         assert_eq!(found("zanzibar"), [1]);
         assert_eq!(found("ZANZ make"), [1]);
         assert_eq!(found("zanzibr"), [0u64; 0]);
-        // In the line of a task itself it comes first.
-        assert_eq!(found("make"), [2, 1]);
+        // What the queue view shows comes before what it does not.
         let named = [task(1, "", "make"), task(2, "zanzibar", "make")];
         let found = super::find("zanzibar", &named, |id| (id == 1).then_some(&kept));
         assert_eq!(found, [2, 1]);
     }
 
     #[test]
-    fn a_word_is_placed_in_what_is_kept() {
-        let place = |text: &str| Kept::new([text.to_string()]).place("lib");
-        assert_eq!(place("a lib"), Some(0));
-        assert_eq!(place("lib.rs"), Some(0));
-        assert_eq!(place("a libs"), Some(1));
-        assert_eq!(place("zlib"), Some(2));
-        assert_eq!(place("zlib libs lib"), Some(0));
-        assert_eq!(place("zlib libs"), Some(1));
-        assert_eq!(place("labs"), None);
-        let both = Kept::new(["zlib".to_string(), "a libs".to_string()]);
-        assert_eq!(both.place("lib"), Some(1));
+    fn each_place_in_what_is_kept_is_counted() {
+        let kept = Kept::new(["zlib lib".to_string(), "a libs".to_string()]);
+        assert_eq!(kept.count("lib"), 3);
+        assert_eq!(kept.count("labs"), 0);
+        assert!(kept.has("zlib") && !kept.has("labs"));
+    }
+
+    /// Each comes before the next by one count only, and is older, so that the
+    /// order is not that of the ids.
+    fn each_closer_by_one_count() -> Vec<Task> {
+        let set = |task: &mut Task, value: &str| {
+            task.spec.set_env.insert("V".into(), value.into());
+        };
+        let mut unshown = task(5, "", "make");
+        set(&mut unshown, "test test test");
+        let mut less = task(6, "", "make");
+        set(&mut less, "test test");
+        vec![
+            task(1, "test test", "make"),
+            task(2, "test tset", "make"),
+            {
+                let mut task = task(3, "test", "make");
+                set(&mut task, "test");
+                task
+            },
+            task(4, "test", "make"),
+            unshown,
+            less,
+        ]
     }
 
     #[test]
-    fn the_closest_come_first() {
-        // Each is closer than the next in one way only, and older, so that the
-        // order is not that of the ids.
-        let mut branch = task(5, "", "make");
-        branch.spec.branch = Some("test".into());
-        let mut folder = task(6, "", "make");
-        folder.spec.cwd = "/test".into();
-        let tasks = [
-            task(1, "test", "make"),
-            task(2, "test all", "make"),
-            task(3, "", "make test"),
-            branch,
-            folder,
-            task(7, "testing", "make"),
-            task(8, "contest", "make"),
-            task(9, "tset", "make"),
-        ];
-        assert_eq!(find("test", &tasks), [1, 2, 3, 5, 6, 7, 8, 9]);
+    fn the_tasks_with_the_most_matches_come_first() {
+        let tasks = each_closer_by_one_count();
+        assert_eq!(find("test", &tasks), [1, 2, 3, 4, 5, 6]);
+        // More typos than another has exact matches do not count first.
+        let tasks = [task(1, "test", "make"), task(2, "tset tset tset", "make")];
+        assert_eq!(find("test", &tasks), [1, 2]);
     }
 
     #[test]
-    fn a_command_typed_in_full_comes_before_a_longer_one() {
-        let tasks = [task(1, "", "make all"), task(2, "", "make all docs")];
-        assert_eq!(find("make all", &tasks), [1, 2]);
+    fn a_typo_in_what_is_shown_comes_before_exact_matches_elsewhere() {
+        let mut elsewhere = task(2, "", "make");
+        elsewhere.spec.key = "test test".into();
+        let tasks = [task(1, "tset", "make"), elsewhere];
+        assert_eq!(find("test", &tasks), [1, 2]);
     }
 
     #[test]
-    fn equally_close_tasks_come_newest_first() {
-        let tasks = [task(1, "lint", "make"), task(2, "lint", "make")];
+    fn the_folder_is_shown_only_without_a_worktree() {
+        let mut inside = task(1, "", "make");
+        inside.spec.cwd = "/test".into();
+        let mut hidden = task(2, "", "make");
+        hidden.spec.cwd = "/test".into();
+        hidden.spec.worktree = Some("/tree".into());
+        assert_eq!(find("test", &[inside, hidden]), [1, 2]);
+    }
+
+    #[test]
+    fn tasks_with_as_many_matches_come_newest_first() {
+        let tasks = [task(1, "lint", "make"), task(2, "", "make lint")];
         assert_eq!(find("lint", &tasks), [2, 1]);
+    }
+
+    #[test]
+    fn a_variable_set_for_a_task_is_counted_once() {
+        let mut set = task(1, "", "make");
+        set.spec.set_env.insert("FLAVOUR".into(), "umami".into());
+        set.spec.env_names = vec!["FLAVOUR".into()];
+        let mut other = task(2, "", "make");
+        other.spec.set_env.insert("FLAVOUR".into(), "salt".into());
+        let tasks = [set, other];
+        assert_eq!(find("flavour", &tasks), [2, 1]);
+        assert_eq!(matching("flavour", &tasks), [2, 1]);
+        // By the name alone, of the one that has it among those it was given.
+        assert_eq!(matching("^flavour$", &tasks), [1]);
     }
 
     fn matching(pattern: &str, tasks: &[Task]) -> Vec<u64> {
@@ -1208,45 +1229,21 @@ mod tests {
     }
 
     #[test]
-    fn what_an_expression_matches_best_comes_first() {
-        // Each is closer than the next in one way only, and older, so that the
-        // order is not that of the ids.
-        let mut branch = task(4, "", "make");
-        branch.spec.branch = Some("test".into());
-        let mut folder = task(5, "", "make");
-        folder.spec.cwd = "/test".into();
-        let tasks = [
-            task(1, "test", "make"),
-            task(2, "test all", "make"),
-            task(3, "", "make test"),
-            branch,
-            folder,
-            task(6, "testing", "make"),
-            task(7, "contest", "make"),
-        ];
-        assert_eq!(matching("te.t", &tasks), [1, 2, 3, 4, 5, 6, 7]);
-        // The best of its matches counts.
-        let tasks = [task(1, "libs zlib lib", "make"), task(2, "libs", "make")];
-        assert_eq!(matching("lib", &tasks), [1, 2]);
+    fn an_expression_orders_by_its_matches_too() {
+        let tasks = each_closer_by_one_count();
+        // All its matches are exact.
+        assert_eq!(matching("t(es|se)t", &tasks), [2, 1, 3, 4, 5, 6]);
+        // The number of a task counts once.
+        let tasks = [task(12, "", "make"), task(13, "12", "make")];
+        assert_eq!(matching("12", &tasks), [13, 12]);
+        assert_eq!(matching("^12$", &tasks), [13, 12]);
     }
 
     #[test]
-    fn a_whole_name_command_or_number_comes_before_a_part() {
-        // All three hold `12` as a word in the first place looked, and only the
-        // oldest is nothing else there.
-        let tasks = [task(1, "12", "make"), task(2, "12 things", "make")];
-        assert_eq!(matching("12", &tasks), [1, 2]);
-        let tasks = [task(1, "", "make all"), task(2, "", "make all docs")];
-        assert_eq!(matching("make all", &tasks), [1, 2]);
-        let mut named = task(20, "#12 things", "make");
-        named.spec.after = Some(12);
-        assert_eq!(matching("#?12", &[task(12, "", "make"), named]), [12, 20]);
-        // Being all of a folder is no matter.
-        let mut old = task(1, "", "make");
-        old.spec.cwd = "/a".into();
-        old.spec.branch = Some("b".into());
-        let new = task(2, "", "make /a");
-        assert_eq!(matching("/a", &[old, new]), [2, 1]);
+    fn a_match_of_no_text_finds_a_task_and_is_counted_once_in_each_text() {
+        let tasks = [task(1, "", "make make make"), task(2, "", "make")];
+        assert_eq!(matching("^", &tasks), [2, 1]);
+        assert_eq!(matching("x*$", &tasks), [2, 1]);
     }
 
     #[test]
@@ -1349,17 +1346,50 @@ mod properties {
             prop_assert!(find(&typed, &tasks).contains(&tasks[which].id), "{typed}");
         }
 
-        /// However many others have the words in them too.
+        /// Against counts of what each task was made with: exact and misspelled
+        /// words in its name, and exact ones in a value that is not shown.
         #[test]
-        fn a_task_searched_by_its_name_comes_first(
-            name in name(),
-            others in prop::collection::vec("[a-z]{1,6}", 0..6),
+        fn tasks_are_ordered_by_their_matches_and_then_newest_first(
+            word in prop::sample::select(vec!["αβγδ", "αβγδε", "αβγδεζη"]),
+            counts in prop::collection::vec((0usize..4, 0usize..4, 0usize..4), 1..10),
+            regex in any::<bool>(),
         ) {
-            let mut tasks = vec![task(1, &name)];
-            for (id, more) in (2..).zip(&others) {
-                tasks.push(task(id, &format!("{name} {more}")));
+            let mut misspelled: Vec<char> = word.chars().collect();
+            misspelled[2] = 'ж';
+            let misspelled: String = misspelled.into_iter().collect();
+            let mut tasks = Vec::new();
+            let mut expected = Vec::new();
+            for (id, &(exact, typos, unshown)) in (1..).zip(&counts) {
+                let name = [vec![word; exact], vec![&misspelled; typos]].concat();
+                let mut task = task(id, &name.join(" "));
+                let value = vec![word; unshown].join(" ");
+                task.spec.set_env.insert("GREEK".into(), value);
+                tasks.push(task);
+                // An expression finds no typos.
+                let typos = if regex { 0 } else { typos };
+                let shown = (exact, exact + typos);
+                let all = (exact + unshown, exact + typos + unshown);
+                if all.1 > 0 {
+                    expected.push((shown, all, id));
+                }
             }
-            prop_assert_eq!(find(&name, &tasks).first().copied(), Some(1));
+            expected.sort_unstable();
+            expected.reverse();
+            let expected: Vec<u64> = expected.into_iter().map(|(.., id)| id).collect();
+            let query = Query::new(word, regex).unwrap();
+            prop_assert_eq!(matching(&query, &tasks, |_| None), expected, "{:?}", counts);
+        }
+
+        #[test]
+        fn a_word_is_in_at_least_as_many_places_as_it_is_as_typed(
+            word in "[abc]{1,8}",
+            text in "[abc ]{0,30}",
+        ) {
+            let word: Vec<char> = word.chars().collect();
+            let text: Vec<char> = text.chars().collect();
+            let found = places(&word, &text);
+            prop_assert!(found >= occurrences(&word, &text));
+            prop_assert!(found <= text.len());
         }
 
         #[test]
