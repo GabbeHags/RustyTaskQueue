@@ -380,7 +380,8 @@ jobs:
   # `mutants` job at the end is their result, apart from `checks` above, so that
   # a maintainer can merge without it. Planned after the tests, as no shard of a
   # system can start when its tests fail, and only when there is Rust code to
-  # mutate, or when the job `tested` could not tell.
+  # mutate, or when the job `tested` could not tell. What an earlier push to the
+  # pull request already caught is not tried again.
   mutants-plan:
     name: plan mutation tests
     needs: [tested, test-linux, test-windows]
@@ -394,6 +395,7 @@ jobs:
       shards: ${{ steps.plan.outputs.shards }}
       windows-count: ${{ steps.plan.outputs.windows-count }}
       windows-shards: ${{ steps.plan.outputs.windows-shards }}
+      known: ${{ steps.known.outputs.cache-primary-key }}
     steps:
       # HEAD is the pull request merged into its base, so with its first parent
       # it holds exactly what the pull request changes.
@@ -407,9 +409,28 @@ jobs:
         uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-mutants@27.1.0
+      # The newest one that a run of this pull request saved, see `mutants` below:
+      # GitHub does not show it the caches of others. Not one from before a change
+      # to how the mutants are tried.
+      - name: restore what earlier pushes caught
+        id: known
+        uses: actions/cache/restore@v6
+        with:
+          path: mutants.out
+          key: mutants-${{ hashFiles('.cargo/**', '.config/**', 'scripts/mutants.*') }}-${{ github.run_id }}
+          restore-keys: mutants-${{ hashFiles('.cargo/**', '.config/**', 'scripts/mutants.*') }}-
       - name: count the mutants and shards
         id: plan
         run: .github/scripts/plan-mutants.sh
+      # The shards take it from here and not from the cache, as all of them have to
+      # leave out the same mutants.
+      - name: keep what is known for the shards
+        uses: actions/upload-artifact@v7
+        with:
+          name: mutants-known
+          path: mutants.out
+          if-no-files-found: error
+          overwrite: true
 
   # Code that both systems share, and the code for Unix.
   mutants-linux:
@@ -436,12 +457,18 @@ jobs:
         uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-mutants@27.1.0,nextest@0.9.154
+      - &known-mutants
+        name: get what earlier pushes caught
+        uses: actions/download-artifact@v8
+        with:
+          name: mutants-known
+          path: mutants.out
       - name: write the diff of the pull request
         run: git diff HEAD^1 HEAD --output=mutants.diff
       # In place, as this checkout is thrown away.
       - name: cargo mutants
         run: >-
-          scripts/mutants.sh --in-place --in-diff mutants.diff
+          scripts/mutants.sh --in-place --iterate --in-diff mutants.diff
           --shard ${{ matrix.shard }}/${{ needs.mutants-plan.outputs.count }}
           --baseline skip --timeout 60 --test-tool nextest --profile ci
       - name: upload the results
@@ -470,11 +497,12 @@ jobs:
         uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-mutants@27.1.0,nextest@0.9.154
+      - *known-mutants
       - name: write the diff of the pull request
         run: git diff HEAD^1 HEAD --output=mutants.diff
       - name: cargo mutants
         run: >-
-          scripts/mutants.ps1 --in-place --in-diff mutants.diff
+          scripts/mutants.ps1 --in-place --iterate --in-diff mutants.diff
           --file '**/windows.rs' --file '**/windows/**'
           --shard ${{ matrix.shard }}/${{ needs.mutants-plan.outputs.windows-count }}
           --baseline skip --timeout 60 --test-tool nextest --profile ci
@@ -513,3 +541,40 @@ jobs:
           LINUX_COUNT: ${{ needs.mutants-plan.outputs.count }}
           WINDOWS: ${{ needs.mutants-windows.result }}
           WINDOWS_COUNT: ${{ needs.mutants-plan.outputs.windows-count }}
+      # For the next push to the pull request, also when this one missed mutants.
+      # These steps do not decide the check: without them the next push only tries
+      # more mutants again.
+      - name: get what earlier pushes caught
+        if: ${{ always() && needs.mutants-plan.result == 'success' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: mutants-known
+          path: mutants.out
+      - name: get what the shards caught
+        if: ${{ always() && needs.mutants-plan.result == 'success' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: mutants-{linux,windows}-*
+          path: results
+      # Only from shards that came to their end. In one that was stopped, a test
+      # that was ended with it looks like one that caught the mutant.
+      - name: put them together
+        if: ${{ always() && needs.mutants-plan.result == 'success' }}
+        continue-on-error: true
+        run: |
+          mkdir -p results
+          find results -name outcomes.json | while read -r outcomes; do
+            if jq -e .end_time "$outcomes" > /dev/null; then
+              cat "${outcomes%/*}"/{caught,unviable}.txt >> mutants.out/previously_caught.txt
+            fi
+          done
+          wc -l mutants.out/previously_caught.txt
+      - name: save them for the next push
+        if: ${{ always() && needs.mutants-plan.result == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: mutants.out
+          key: ${{ needs.mutants-plan.outputs.known }}-${{ github.run_attempt }}
