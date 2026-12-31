@@ -351,6 +351,22 @@ mod tests {
         );
     }
 
+    /// Its processes are not seen, so a time of the same command line here is
+    /// not one of it.
+    #[test]
+    fn a_program_that_runs_elsewhere_is_unknown() {
+        let job = script(
+            "w/job.ps1",
+            "lint\nInvoke-Command -ComputerName other -FilePath lint",
+            Vec::new(),
+        );
+        let found: Vec<_> = programs(&job, &spec(), &history(&[(program("lint"), 5)]))
+            .into_iter()
+            .map(|e| (e.line, e.ms))
+            .collect();
+        assert_eq!(found, [(1, Some(5)), (2, None)]);
+    }
+
     #[test]
     fn each_script_keeps_its_own_number_of_runs() {
         let job = job("w/a.cmd");
