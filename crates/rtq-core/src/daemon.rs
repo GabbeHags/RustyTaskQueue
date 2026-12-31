@@ -1172,8 +1172,9 @@ impl Daemon {
                     },
                 )
             };
-            if let Some(before) = before {
-                release(before.tree);
+            // Lets go of the tree of the run before, which no thread watches.
+            if let Some(tree) = before.and_then(|r| Arc::into_inner(r.tree)) {
+                tree.release();
             }
             // On a thread of its own, so that the end of the task is seen at
             // once.
@@ -1237,8 +1238,8 @@ impl Daemon {
         }
         let running = self.core().running.remove(&id);
         let cancelled = running.as_ref().is_some_and(|r| r.cancelled);
-        if let Some(running) = running {
-            release(running.tree);
+        if let Some(tree) = running.and_then(|r| Arc::into_inner(r.tree)) {
+            tree.release();
         }
         let note = spec.repeat.map(|_| tally.summary());
         if ran && spec.repeat.is_some() {
@@ -1381,13 +1382,6 @@ fn open_log(log: &std::path::Path, repeat: Option<u32>, run: u32) -> Result<File
     let mut out = OpenOptions::new().append(true).open(log).context(failed)?;
     writeln!(out, "rtq: run {run} of {times}")?;
     Ok(out)
-}
-
-/// Lets go of a tree that no thread watches any longer.
-fn release(tree: Arc<ProcessTree>) {
-    if let Ok(tree) = Arc::try_unwrap(tree) {
-        tree.release();
-    }
 }
 
 #[cfg(test)]
