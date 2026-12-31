@@ -246,6 +246,8 @@ pub(crate) fn one_box(task: &Task, tree: Option<&Tree>, now: u64) -> Graph {
         guessed: false,
         more: 0,
         calls: None,
+        expected_ms: None,
+        expected_at_least: false,
         seen_only: false,
         found: false,
     };
@@ -530,6 +532,8 @@ pub(crate) fn boxes(
     for (i, (step, here)) in steps.iter().zip(found).enumerate() {
         let (node, shows) = calls[i];
         let mut program = Program {
+            expected_ms: None,
+            expected_at_least: false,
             seen_only: false,
             found: false,
             script: 0,

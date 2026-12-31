@@ -1230,8 +1230,11 @@ function howFar(n) {
   if (n.runs > 1) how += ', ' + n.runs + ' times';
   if (n.expected_ms != null) {
     how += ', est. ' + (n.expected_at_least ? '≥' : '') + span(Math.ceil(n.expected_ms / 1000));
-    // The time it ran is that of all its runs together.
-    if (n.runs > 1) how += ' each';
+    // The time it ran is that of all its runs together. The box that stands
+    // for several programs has their sum, and no time for each.
+    if (n.runs > 1 && !n.more) how += ' each';
+  } else if (n.expected_at_least) {
+    how += ', est. unknown';
   }
   return how;
 }

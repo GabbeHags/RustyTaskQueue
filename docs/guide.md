@@ -581,11 +581,11 @@ the estimator's are in `own_estimates`.
 When the command names a script, `rtq` estimates it and every script it calls
 when the task is added:
 
-- A script that ran before takes the median of its last five successful runs,
-  the scripts it calls included. It is recognised by its name and contents, with
-  long numbers left out, so a generated `job-20261226-152449.cmd` is the same
-  script every time.
-- Any other script takes what the programs it runs and the scripts it calls
+- A script that calls no other script and ran before takes the median of its
+  last five successful runs. It is recognised by its name and contents, with long
+  numbers left out, so a generated `job-20261226-152449.cmd` is the same script
+  every time.
+- Any other script, so also one that calls others however often it ran, takes what the programs it runs and the scripts it calls
   take, one after the other. A program is recognised by its command line and the
   folder of the task, and counts as often as the script names it. A script
   counts as often as it usually runs in a task, or once if it never ran.
@@ -848,8 +848,12 @@ read then, and can be opened from its box, marked as found afterwards, as it may
 have changed since it ran. It cannot be opened when two files fit, or when a
 folder changes to one that the text does not say.
 
-Where [it is known](#time-estimates), each box also shows what the script was
-expected to take, as `est. 2m 10s`.
+Each box also shows what its script or program was
+[expected to take](#time-estimates) when the task was added, as `est. 2m 10s`.
+`est. ≥2m 10s` means that a part of it was unknown, and `est. unknown` that
+nothing of it was known: a program is known once the same command line has run in
+a successful task. The commands of a line joined with `&&`, and what only the
+processes show, have no estimate.
 
 ### The programs of a script
 
