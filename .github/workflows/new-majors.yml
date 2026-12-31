@@ -1,0 +1,30 @@
+# Opens an issue when a crate that rtq depends on gets a new major version:
+# Dependabot can only open pull requests. See .github/scripts/new-majors.sh.
+name: New major versions
+on:
+  schedule:
+    # Mondays.
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+# Two runs at once could each open the same issue.
+concurrency:
+  group: new-majors
+
+jobs:
+  new-majors:
+    name: new major versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: check out
+        uses: actions/checkout@v7
+      - name: open an issue for each new one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+        run: .github/scripts/new-majors.sh

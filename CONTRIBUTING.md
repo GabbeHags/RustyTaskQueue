@@ -318,6 +318,12 @@ it, run the checks and say what you did not verify.
   pull requests, issues, comments or docs.
 - Agents do not merge unless the owner asks.
 
+## New major versions of dependencies
+
+Every Monday a workflow opens an issue for each crate we depend on that has a new
+major version, or a new minor one before 1.0. Closing the issue keeps it from
+being opened again for that version.
+
 ## Conduct
 
 Everyone who takes part follows the [code of conduct](CODE_OF_CONDUCT.md).
