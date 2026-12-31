@@ -46,7 +46,7 @@ rtq list
 | `rtq wait <id>... [--any] [--timeout 9m] [--follow]` | Wait for tasks: all of them, or with `--any` the first to finish |
 | `rtq status <id> [--json]` | Where one task stands |
 | `rtq list [--json]` | Running, waiting and recently finished tasks |
-| `rtq search <words> [--limit 20] [--json]` | Find tasks, finished ones too; see [searching](#searching) |
+| `rtq search <words> [--regex] [--limit 20] [--json]` | Find tasks, finished ones too; see [searching](#searching) |
 | `rtq logs <id> [--tail 50]` | A task's output |
 | `rtq cancel <id>...` | Remove a waiting task or stop a running one |
 | `rtq web` | Open the queue page |
@@ -116,6 +116,16 @@ text that starts with `-` or has a `+` in it, quote it, as in `"--release"` or
 space after it does nothing. On the command line, put `--` before a word that
 starts with `-`, as in `rtq search cargo -- -test`, and quote as your shell
 needs for the quotes to reach `rtq`.
+
+For a regular expression, use `rtq search --regex` or turn on the `.*` toggle in
+the search box. All that is typed is then one expression in
+[the syntax of Rust's regex crate](https://docs.rs/regex/latest/regex/#syntax),
+so spaces, `+`, `-` and quotes mean what they mean there, and there are no typos.
+The case of letters does not matter. An expression is looked for in one thing
+about a task at a time, and `^` and `$` are also the start and end of a line of a
+script or env file. As the shell reads some of the same characters, quote it:
+`rtq search --regex "cargo (test|clippy)"`. The page keeps the toggle over a
+reload only while there is text in the box.
 
 A word is looked for in all that is known about a task:
 

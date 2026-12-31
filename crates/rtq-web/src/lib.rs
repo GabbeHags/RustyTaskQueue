@@ -12,6 +12,7 @@ use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, ResponseBox, Server, StatusCode};
 
+use rtq_core::Query;
 use rtq_core::daemon::Daemon;
 use rtq_core::events::Next;
 use rtq_core::journal::Cursor as LogCursor;
@@ -130,6 +131,9 @@ struct Control {
 #[derive(Deserialize)]
 struct Search {
     query: String,
+    /// Read `query` as a regular expression.
+    #[serde(default)]
+    regex: bool,
 }
 
 /// The most tasks a search on the page shows.
@@ -449,7 +453,12 @@ fn search(daemon: &Daemon, hosts: &[String; 2], request: &mut Request) -> Respon
     let Some(search) = read_body::<Search>(request) else {
         return text(400, "expected a query");
     };
-    let (tasks, total) = daemon.search(&search.query, SEARCH_SHOWN);
+    let query = match Query::new(&search.query, search.regex) {
+        Ok(query) => query,
+        // The page shows it in place of the results.
+        Err(error) => return text(422, &error),
+    };
+    let (tasks, total) = daemon.search(&query, SEARCH_SHOWN);
     json(&serde_json::json!({ "tasks": tasks, "total": total }))
 }
 

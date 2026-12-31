@@ -3876,7 +3876,21 @@ fn the_web_page_searches_every_task_as_the_command_does() {
 
 /// The ids of the tasks that the search box of the page finds for `query`.
 fn page_searched(address: &str, query: &str) -> Vec<String> {
-    let body = serde_json::json!({ "query": query }).to_string();
+    let (status, body) = page_search(address, &serde_json::json!({ "query": query }));
+    assert_eq!(status, "200", "{body}");
+    ids_of(&body)
+}
+
+/// The ids in what the page was answered.
+fn ids_of(answer: &str) -> Vec<String> {
+    let found: serde_json::Value = serde_json::from_str(answer).unwrap();
+    let tasks = found["tasks"].as_array().unwrap().iter();
+    tasks.map(|task| task["id"].to_string()).collect()
+}
+
+/// The status and body that the page gets for what it sends to search.
+fn page_search(address: &str, body: &serde_json::Value) -> (String, String) {
+    let body = body.to_string();
     let mut stream = TcpStream::connect(address).unwrap();
     write!(
         stream,
@@ -3888,10 +3902,9 @@ fn page_searched(address: &str, query: &str) -> Vec<String> {
     .unwrap();
     let mut answer = String::new();
     stream.read_to_string(&mut answer).unwrap();
-    let (_, body) = answer.split_once("\r\n\r\n").unwrap();
-    let found: serde_json::Value = serde_json::from_str(body).unwrap();
-    let tasks = found["tasks"].as_array().unwrap().iter();
-    tasks.map(|task| task["id"].to_string()).collect()
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap();
+    (status.into(), body.into())
 }
 
 /// A task is found by whatever is known about it: its number, outcome, times,
@@ -4061,6 +4074,82 @@ fn the_command_and_the_page_read_and_or_not_and_quotes_alike() {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn the_command_and_the_page_read_a_regular_expression_alike() {
+    let rtq = Rtq::new("search-regex");
+    let names = [
+        "Quince Yarrow",
+        "quince-sorrel",
+        "tansy +yarrow",
+        "Åke \"sorrel\"",
+    ];
+    let ids: Vec<String> = names
+        .iter()
+        .map(|name| rtq.ok(&["submit", "--name", name, "--shell", "echo done"]))
+        .collect();
+    rtq.ok(&["wait", ids.last().unwrap()]);
+    let url = rtq.ok(&["web", "--print"]);
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let asked = |pattern: &str| {
+        let body = serde_json::json!({ "query": pattern, "regex": true });
+        page_search(address, &body)
+    };
+
+    // Each with the names that it matches, counted from the first.
+    let patterns: [(&str, &[usize]); 8] = [
+        ("quince yarrow", &[0]),
+        ("-SORREL", &[1]),
+        (" \\+yarrow", &[2]),
+        ("\"sorrel\"", &[3]),
+        ("ÅKE", &[3]),
+        ("^quince\\b", &[0, 1]),
+        ("y\\w+w$", &[0, 2]),
+        ("tansy|sorrel", &[1, 2, 3]),
+    ];
+    let pairs = (select(patterns.to_vec()), select(patterns.to_vec()));
+    let config = ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(32)
+    };
+    TestRunner::new(config)
+        .run(&pairs, |((one, has_one), (other, has_other))| {
+            let pattern = format!("{one}|{other}");
+            let expected: Vec<&String> = ids
+                .iter()
+                .enumerate()
+                .filter(|(at, _)| has_one.contains(at) || has_other.contains(at))
+                .map(|(_, id)| id)
+                .collect();
+            let found = searched(&rtq, &["--regex", "--", &pattern]);
+            let mut sorted: Vec<&String> = found.iter().collect();
+            sorted.sort_by_key(|id| id.parse::<u64>().unwrap());
+            prop_assert_eq!(sorted, expected, "{}", pattern);
+            let (status, body) = asked(&pattern);
+            prop_assert_eq!(status, "200", "{}", body);
+            prop_assert_eq!(ids_of(&body), found, "{}", pattern);
+            Ok(())
+        })
+        .unwrap();
+
+    // Words apart are one expression, with the space between them.
+    assert_eq!(
+        searched(&rtq, &["--regex", "quince", "yarrow"]),
+        [ids[0].clone()]
+    );
+    assert!(searched(&rtq, &["--regex", "yarrow quince"]).is_empty());
+
+    let (status, why) = asked("quince(");
+    assert_eq!(status, "422", "{why}");
+    assert!(why.contains("unclosed group"), "{why}");
+    let refused = rtq.run(&["search", "--regex", "quince("]);
+    assert!(!refused.status.success());
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(said.contains(why.trim()), "{said}");
+    assert!(refused.stdout.is_empty());
+    // Without the option it is a word like any other.
+    searched(&rtq, &["quince("]);
 }
 
 #[test]

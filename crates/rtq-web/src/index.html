@@ -51,7 +51,15 @@
     #ties { display: none; }
   }
   .warn { color: var(--late); }
-  #search { font: inherit; padding: .3rem .5rem; width: 100%; box-sizing: border-box; }
+  #search { font: inherit; padding: .3rem 3rem .3rem .5rem; width: 100%; box-sizing: border-box; }
+  /* The toggle lies over the end of the box, in room that the text stays out of. */
+  .search { position: relative; }
+  #search-regex { position: absolute; top: 3px; bottom: 3px; right: 3px; min-width: 2.2rem; font: 600 .85rem ui-monospace, monospace; color: var(--muted); background: transparent; border: 1px solid transparent; border-radius: 4px; cursor: pointer; }
+  #search-regex:hover { border-color: var(--line); }
+  /* Filled and framed, so that on is not told by color alone. */
+  #search-regex[aria-pressed=true] { color: Canvas; background: CanvasText; border-color: CanvasText; }
+  /* The message points at a place in what was typed, so its columns count. */
+  #results-note.error { color: light-dark(#c62828, #ff7b72); font-family: ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
   .card { cursor: pointer; }
   .card:hover { border-top-color: var(--muted); border-bottom-color: var(--muted); border-right-color: var(--muted); }
   a.title { color: inherit; text-decoration: none; }
@@ -138,7 +146,7 @@
 </header>
 <nav><a href="#queue" id="tab-queue">Queue</a><a href="#logs" id="tab-logs">Logs</a><a href="#settings" id="tab-settings">Settings</a></nav>
 <main id="page-queue">
-<p><input type="search" id="search" maxlength="200" placeholder="Search all tasks" aria-label="Search all tasks" autocomplete="off"></p>
+<p class="search"><input type="search" id="search" maxlength="200" placeholder="Search all tasks" aria-label="Search all tasks" autocomplete="off"><button type="button" id="search-regex" aria-pressed="false" aria-label="Regular expression" title="Regular expression">.*</button></p>
 <section id="results" hidden>
 <p class="meta" id="results-note" role="status"></p>
 <div id="result-list"></div>
@@ -518,8 +526,13 @@ $('more').addEventListener('click', () => { showAll = !showAll; fillFinished(new
 // not shown over it.
 let searched = 0;
 
+const regexOn = () => $('search-regex').getAttribute('aria-pressed') === 'true';
+// Spaces are part of a regular expression, also those at its ends.
+const typed = () => regexOn() ? $('search').value : $('search').value.trim();
+
 async function search() {
-  const query = $('search').value.trim();
+  const query = typed();
+  const regex = regexOn();
   const mine = ++searched;
   if (!query) {
     $('results').hidden = true;
@@ -532,17 +545,21 @@ async function search() {
     const answer = await fetch('/api/search', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query }),
+      body: JSON.stringify({ query, regex }),
     });
-    if (!answer.ok) throw new Error();
-    found = await answer.json();
+    // Not a valid expression: the answer says why.
+    if (answer.status === 422) found = { error: await answer.text() };
+    else if (!answer.ok) throw new Error();
+    else found = await answer.json();
   } catch {
     // The status line says when rtq is not running.
     return;
   }
   if (mine !== searched) return;
-  const { tasks, total } = found;
-  const note = !total ? 'No task matches.'
+  const { tasks = [], total = 0, error } = found;
+  $('results-note').classList.toggle('error', !!error);
+  const note = error ? error
+    : !total ? 'No task matches.'
     : total > tasks.length ? 'The ' + tasks.length + ' closest of ' + total + ' matches.'
     : total === 1 ? '1 match.' : total + ' matches, the closest first.';
   // Written only on a change, or a screen reader could say it at every read.
@@ -556,9 +573,30 @@ async function search() {
 // Not at every letter of a word typed quickly.
 let searchTimer;
 $('search').addEventListener('input', () => {
+  keepSearch();
   clearTimeout(searchTimer);
   searchTimer = setTimeout(search, 150);
 });
+$('search-regex').addEventListener('click', () => {
+  $('search-regex').setAttribute('aria-pressed', !regexOn());
+  keepSearch();
+  clearTimeout(searchTimer);
+  search();
+});
+
+// The text and the toggle stay over a reload of this tab, only while there is
+// text: an empty box starts as usual, with the toggle off.
+const SEARCH_KEPT = 'rtq-search';
+function keepSearch() {
+  const query = $('search').value;
+  if (query) sessionStorage.setItem(SEARCH_KEPT, JSON.stringify({ query, regex: regexOn() }));
+  else sessionStorage.removeItem(SEARCH_KEPT);
+}
+const kept = JSON.parse(sessionStorage.getItem(SEARCH_KEPT));
+if (kept) {
+  $('search').value = kept.query;
+  $('search-regex').setAttribute('aria-pressed', kept.regex);
+}
 
 // Set while waiting for a restart, so that the status line is left alone.
 let restarting = false;
@@ -575,7 +613,7 @@ async function refresh() {
     stopped = false;
     drawQueue();
     await fillFinished(q);
-    if ($('search').value.trim()) await search();
+    if (typed()) await search();
     $('status').textContent = (q.stopping ? pendingText(q.stopping) + ' ' : '') +
       'Order: ' + (q.order === 'fifo' ? 'first in, first out' : 'shortest first') +
       '. Updated ' + q.generated_at + '.';

@@ -34,6 +34,7 @@ pub mod release;
 pub mod sched;
 pub mod script;
 mod search;
+pub use search::Query;
 pub mod store;
 #[cfg(test)]
 mod testing;
