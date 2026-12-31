@@ -3,8 +3,9 @@
 #
 # Opens an issue for each crate the workspace depends on that has a major version
 # newer than the one asked for. Before 1.0 the first number that is not 0 counts,
-# as cargo takes a change of it to break things too. Each crate and major gets
-# one issue ever: one that was closed is not opened again.
+# as cargo takes a change of it to break things too. A crate has at most one open
+# issue, which a still newer major takes over. A new issue links the closed ones
+# of its crate, and a major that has had an issue gets no other.
 #
 # Needs cargo, curl, jq, gh with GH_TOKEN, and OWNER, who the issues are for.
 set -euo pipefail
@@ -34,7 +35,9 @@ wanted=$(cargo metadata --no-deps --format-version 1 | jq -r '
 # The newest of those for each crate, as two parts of the workspace can differ.
 wanted=$(sort -k1,1 -k2,2Vr <<< "$wanted" | awk '!seen[$1]++')
 
-titles=$("$retry" gh issue list --state all --limit 100000 --json title --jq '.[].title')
+# Every issue as `number state title`, the newest first.
+issues=$("$retry" gh issue list --state all --limit 100000 --json number,state,title \
+  --jq '.[] | "\(.number) \(.state) \(.title)"')
 
 while read -r name version; do
   # Where the index of crates.io keeps a crate.
@@ -55,13 +58,25 @@ while read -r name version; do
     continue
   fi
   title="Update $name to $new"
-  if grep -qxF "$title" <<< "$titles"; then
+  # Those of this crate, of any major.
+  mine=$(grep -E "^[0-9]+ [A-Z]+ Update $name to [0-9.]+$" <<< "$issues" || true)
+  if cut -d ' ' -f 3- <<< "$mine" | grep -qxF "$title"; then
     echo "$name $newest: there is an issue already."
     continue
   fi
-  # Not retried, as a request that only seemed to fail would open a second one.
-  gh issue create --title "$title" --assignee "$OWNER" --body "\
-[$name $newest](https://crates.io/crates/$name/$newest) is out, a new major version. rtq asks for $version.
-
-Closing this issue keeps it from being opened again for $name $new."
+  open=$(awk '$2 == "OPEN" { print $1; exit }' <<< "$mine")
+  earlier=$(awk '$2 == "CLOSED" { printf " #%s", $1 }' <<< "$mine")
+  body="[$name $newest](https://crates.io/crates/$name/$newest) is out, a new major version. rtq asks for $version."
+  if [ -n "$earlier" ]; then
+    body+=$'\n\n'"Earlier issues for $name:$earlier"
+  fi
+  body+=$'\n\n'"Closing this issue keeps it from being opened again for $name $new."
+  if [ -n "$open" ]; then
+    "$retry" gh issue edit "$open" --title "$title" --body "$body"
+    # An edit tells nobody. Not retried, like the request below, as one that only
+    # seemed to fail would be made twice.
+    gh issue comment "$open" --body "$name $newest is out, so this issue is now for $new."
+  else
+    gh issue create --title "$title" --assignee "$OWNER" --body "$body"
+  fi
 done <<< "$wanted"
