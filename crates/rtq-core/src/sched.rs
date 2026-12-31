@@ -224,6 +224,9 @@ pub struct View {
     /// Whether that one has yet to end.
     #[serde(default)]
     pub after_pending: bool,
+    /// How that one is doing. None when it is gone.
+    #[serde(default)]
+    pub after_state: Option<State>,
     /// The tasks that wait for this one.
     #[serde(default)]
     pub followers: Vec<u64>,
@@ -318,6 +321,7 @@ pub fn view(task: &Task, history: &History, log: String, now: u64) -> View {
         resubmit_of: task.spec.resubmit_of,
         after: task.spec.after,
         after_pending: false,
+        after_state: None,
         followers: Vec::new(),
         chain: None,
         set_env: task.spec.set_env.clone(),
@@ -364,12 +368,10 @@ fn tie<'a>(tasks: &[&Task], views: impl IntoIterator<Item = &'a mut View>) {
             followers.entry(after).or_default().push(task.id);
         }
     }
-    let pending: BTreeSet<u64> = (tasks.iter())
-        .filter(|t| !t.state.is_finished())
-        .map(|t| t.id)
-        .collect();
+    let states: BTreeMap<u64, State> = tasks.iter().map(|t| (t.id, t.state)).collect();
     for view in views {
-        view.after_pending = view.after.is_some_and(|id| pending.contains(&id));
+        view.after_state = view.after.and_then(|id| states.get(&id).copied());
+        view.after_pending = view.after_state.is_some_and(|s| !s.is_finished());
         view.followers = followers.get(&view.id).cloned().unwrap_or_default();
         view.chain = first.get(&view.id).copied();
     }
@@ -697,6 +699,29 @@ mod tests {
             assert!(start(4) > start(3), "{order:?}");
             assert!(snap.find(4).unwrap().after_pending);
         }
+    }
+
+    #[test]
+    fn a_view_says_how_the_task_it_waits_for_is_doing() {
+        let mut failed = task(1, None, 0);
+        failed.state = State::Failed;
+        // Task 9 has been deleted.
+        let tasks = [failed, then(2, 1, 1), then(3, 1, 2), then(4, 1, 9)];
+        let snap = snapshot(
+            &tasks,
+            &History::default(),
+            &Config::default(),
+            |_| String::new(),
+            0,
+            0,
+            &[],
+        );
+        // Also when the task it names is left out of the finished ones.
+        assert!(snap.find(1).is_none());
+        let after = |id| snap.find(id).unwrap().after_state;
+        assert_eq!(after(2), Some(State::Failed));
+        assert_eq!(after(3), Some(State::Queued));
+        assert_eq!(after(4), None);
     }
 
     #[test]
@@ -1099,6 +1124,38 @@ mod properties {
                         prop_assert_eq!(at, Some(task));
                     }
                 }
+            }
+        }
+
+        #[test]
+        fn each_view_says_how_the_task_it_waits_for_is_doing(
+            (tasks, states, limit) in (
+                queued(true),
+                proptest::collection::vec(proptest::sample::select(&STATES[..]), 12),
+                0..12usize,
+            )
+        ) {
+            let mut tasks = tasks;
+            for (task, state) in tasks.iter_mut().zip(states) {
+                task.state = state;
+                // They play no part here, and the largest do not add up.
+                task.spec.estimate_secs = None;
+            }
+            let snap = snapshot(
+                &tasks,
+                &History::default(),
+                &Config::default(),
+                |_| String::new(),
+                0,
+                limit,
+                &[],
+            );
+            let shown = snap.running.iter().chain(&snap.waiting).chain(&snap.finished);
+            for view in shown {
+                // Also of a task that is over the limit and so not shown.
+                let after = view.after.and_then(|id| tasks.iter().find(|t| t.id == id));
+                prop_assert_eq!(view.after_state, after.map(|t| t.state));
+                prop_assert_eq!(view.after_pending, after.is_some_and(|t| !t.state.is_finished()));
             }
         }
 
