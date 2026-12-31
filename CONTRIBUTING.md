@@ -196,11 +196,13 @@ did not pass, and when the tests of both fail. With no `.rs` file changed outsid
 
 A second push to a pull request does not try the mutants again that were caught
 or did not compile before. A mutant that was missed or timed out is tried again,
-and so is one whose line or column moved. A push that changes or removes a line
-of the unit tests has every mutant tried again, as does a change to `.cargo/`,
-`.config/` or `scripts/mutants.*`. A mutant is recognised by its file, line,
-column and description, so a rewrite of the code around one that was caught can
-go unnoticed. To try everything again, delete the caches of the pull request
+and so is one whose line or column moved. When the pull request itself changes or
+removes a line of the unit tests or a stored file between two pushes, every mutant
+is tried again, as after a change to `.cargo/`, `.config/` or `scripts/mutants.*`.
+Such a change on `main` does not count, so a mutant that only a test changed there
+caught can go unnoticed. A mutant is recognised by its file, line, column and
+description, so a rewrite of the code around one that was caught can go unnoticed
+too. To try everything again, delete the caches of the pull request
 whose names start with `mutants-`, under Actions, and push.
 
 To run it yourself, install it once:
