@@ -29,7 +29,10 @@ permissions:
 # a whole, as `recheck` and `save caches` have to finish. Its release builds and
 # tests are: a newer push cannot leave any out while these go on, so it does them
 # all again. Each of those jobs has a group of its own for that, which only the
-# pushes to main share. `checks` then fails on the older commit.
+# pushes to main share. A group keeps the job that came last, also when its commit
+# is the older one, so a run does not start them when main has moved past it.
+# `checks` then fails on the older commit. A run that is repeated on purpose tests
+# its commit after all, in groups of its own, so that it cancels nothing.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
@@ -63,6 +66,7 @@ jobs:
       rust: ${{ steps.code.outputs.rust }}
       caches-saved: ${{ steps.caches.outputs.saved }}
       caches-note: ${{ steps.caches.outputs.note }}
+      superseded: ${{ steps.main.outputs.superseded }}
     steps:
       - name: check out
         uses: actions/checkout@v7
@@ -111,6 +115,21 @@ jobs:
           REPO: ${{ github.repository }}
           NEWEST: ${{ steps.rust.outputs.newest }}
         run: .github/scripts/caches.sh
+
+      # The last step, to leave a newer push as little time as can be to get its
+      # jobs into their groups first. A failure here has everything tested.
+      - name: has main moved past this push?
+        id: main
+        if: github.event_name == 'push'
+        continue-on-error: true
+        shell: bash
+        run: |
+          newest=$(.github/scripts/retry.sh git ls-remote origin refs/heads/main)
+          newest=${newest%%[[:space:]]*}
+          if [ -n "$newest" ] && [ "$newest" != "$GITHUB_SHA" ]; then
+            echo "main is at $newest, whose run tests it. The tests are left to that one."
+            echo "superseded=true" >> "$GITHUB_OUTPUT"
+          fi
 
   # Saves the Rust toolchain and the built dependencies that the jobs below start
   # from. A pull request can read a cache saved on main, but not one saved by
@@ -196,11 +215,11 @@ jobs:
     name: release build (linux)
     needs: tested
     concurrency:
-      group: release-build-linux-${{ github.event_name == 'push' && 'main' || github.run_id }}
+      group: release-build-linux-${{ github.event_name == 'push' && github.run_attempt == 1 && 'main' || github.run_id }}
       cancel-in-progress: true
     # Runs unless the job above said to skip, so also when it fails. Not on a
     # draft, where that job does not run.
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' && needs.tested.outputs.only != 'Windows' && needs.tested.outputs.tests-only != 'true' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' && (needs.tested.outputs.superseded != 'true' || github.run_attempt != 1) && needs.tested.outputs.only != 'Windows' && needs.tested.outputs.tests-only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps: &release-steps
@@ -232,9 +251,9 @@ jobs:
     name: release build (windows)
     needs: tested
     concurrency:
-      group: release-build-windows-${{ github.event_name == 'push' && 'main' || github.run_id }}
+      group: release-build-windows-${{ github.event_name == 'push' && github.run_attempt == 1 && 'main' || github.run_id }}
       cancel-in-progress: true
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' && needs.tested.outputs.only != 'Linux' && needs.tested.outputs.tests-only != 'true' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' && (needs.tested.outputs.superseded != 'true' || github.run_attempt != 1) && needs.tested.outputs.only != 'Linux' && needs.tested.outputs.tests-only != 'true' }}
     runs-on: windows-latest
     timeout-minutes: 15
     steps: *release-steps
@@ -266,9 +285,9 @@ jobs:
     name: test (linux)
     needs: tested
     concurrency:
-      group: test-linux-${{ github.event_name == 'push' && 'main' || github.run_id }}
+      group: test-linux-${{ github.event_name == 'push' && github.run_attempt == 1 && 'main' || github.run_id }}
       cancel-in-progress: true
-    if: &if-needed ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' }}
+    if: &if-needed ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' && (needs.tested.outputs.superseded != 'true' || github.run_attempt != 1) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Most tests wait for tasks rather than use the CPU, so more run at once than
@@ -305,7 +324,7 @@ jobs:
     name: test (windows)
     needs: tested
     concurrency:
-      group: test-windows-${{ github.event_name == 'push' && 'main' || github.run_id }}
+      group: test-windows-${{ github.event_name == 'push' && github.run_attempt == 1 && 'main' || github.run_id }}
       cancel-in-progress: true
     if: *if-needed
     runs-on: windows-latest

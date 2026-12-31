@@ -261,8 +261,9 @@ release build and no update check.
 A push to `main` leaves tests out only when `checks` passed on what `main` was
 before it. When that commit failed, or is still being tested, the new one is
 tested in full on both systems. The release builds and tests still going on for
-the older commit are then cancelled, so `checks` fails on it and it cannot be
-released.
+the older commit are then cancelled, or not started when `main` had moved on
+before they could be, so `checks` fails on it and it cannot be released. Running
+all its jobs again tests it, and cancels nothing.
 
 When `main` changes the workflows, `.github/actions/`, `.github/scripts/`, `scripts/`, `.cargo/`, `.config/`, a `Cargo.toml` or
 `Cargo.lock`, the runs
