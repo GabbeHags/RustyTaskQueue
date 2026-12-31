@@ -22,19 +22,23 @@ read -r number head <<< "$pr" || true
 status=$("$retry" gh api "repos/$REPO/compare/$BEFORE...$head" --jq .status)
 [ "$status" = ahead ] || { echo "#$number was behind main."; exit 0; }
 
-# A pull request that once had another base may have been tested with
-# commits that are not on main.
-rebased=$("$retry" gh api --paginate "repos/$REPO/issues/$number/timeline" \
-  --jq '.[] | select(.event == "base_ref_changed" or .event == "automatic_base_change_succeeded") | .event')
-[ -z "$rebased" ] || { echo "#$number changed its base."; exit 0; }
-
 landed=$("$retry" gh api "repos/$REPO/git/commits/$AFTER" --jq .tree.sha)
 proposed=$("$retry" gh api "repos/$REPO/git/commits/$head" --jq .tree.sha)
 [ "$landed" = "$proposed" ] || { echo "main differs from #$number."; exit 0; }
 
-passed=$("$retry" gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=pull_request&status=success&head_sha=$head" \
-  --jq .total_count)
-[ "$passed" -gt 0 ] || { echo "#$number has no successful run."; exit 0; }
+# When the newest run that passed was started. A run that is repeated keeps this
+# time, and also the commit it tested.
+tested=$("$retry" gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=pull_request&status=success&head_sha=$head" \
+  --jq '[.workflow_runs[].created_at] | max // empty')
+[ -n "$tested" ] || { echo "#$number has no successful run."; exit 0; }
+
+# A run started while the pull request had another base may have tested it with
+# commits that are not on main.
+changed=$("$retry" gh api --paginate "repos/$REPO/issues/$number/timeline" \
+  --jq '.[] | select(.event == "base_ref_changed" or .event == "automatic_base_change_succeeded") | .created_at' |
+  sort | tail -n 1)
+[[ -z "$changed" || "$changed" < "$tested" ]] ||
+  { echo "#$number changed its base after its last successful run started."; exit 0; }
 
 echo "#$number already tested these files."
 echo "skip=true" >> "$GITHUB_OUTPUT"
