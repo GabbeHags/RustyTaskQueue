@@ -1,6 +1,6 @@
-# Only the actions: the versions of the tools in `tool:` are not looked at.
 version: 2
 updates:
+  # The versions of the tools in `tool:` are not looked at.
   - package-ecosystem: github-actions
     # "/" is the workflows alone, so the actions of this repository are named too.
     directories:
@@ -16,3 +16,15 @@ updates:
     # So that the title passes `pr-title`.
     commit-message:
       prefix: ci
+
+  # Rust dependencies are updated for security alone.
+  - package-ecosystem: cargo
+    directory: /
+    # Has to be there, though only version updates follow it.
+    schedule:
+      interval: monthly
+    # No pull requests for new versions. Security updates are not counted here.
+    open-pull-requests-limit: 0
+    # A fix changes the program, so it raises the patch number.
+    commit-message:
+      prefix: build(deps)
