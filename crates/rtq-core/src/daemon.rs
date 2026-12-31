@@ -27,7 +27,7 @@ use crate::model::{OwnEstimates, Spec, State, Stopping, Task, now_ms};
 use crate::processes::{Ask, Tracker, Tree, View};
 use crate::sched::{self, Snapshot};
 use crate::script::{self, Script};
-use crate::search;
+use crate::search::{self, Query};
 use crate::store::{self, Config, DaemonInfo, History, Store, write_replace};
 use crate::update;
 use crate::usage::{self, Usage};
@@ -557,7 +557,7 @@ impl Daemon {
 
     /// The tasks that match `query`, the closest first: at most `limit` of
     /// them, and how many there are in all.
-    pub fn search(&self, query: &str, limit: usize) -> (Vec<sched::View>, usize) {
+    pub fn search(&self, query: &Query, limit: usize) -> (Vec<sched::View>, usize) {
         let unread: Vec<(u64, bool)> = {
             let core = self.core();
             let unread = core
@@ -585,7 +585,7 @@ impl Daemon {
                     core.kept.insert(id, kept);
                 }
             }
-            search::find(query, core.tasks.values(), |id| {
+            search::matching(query, core.tasks.values(), |id| {
                 let kept = core.kept.get(&id).or_else(|| unfinished.get(&id));
                 kept.map(Arc::as_ref)
             })
@@ -1996,8 +1996,8 @@ mod tests {
         add(&daemon, 1, State::Succeeded, home.spec("lint"));
         add(&daemon, 2, State::Queued, home.spec("lint"));
         add(&daemon, 3, State::Queued, home.spec("docs"));
-        let found = |query, limit| {
-            let (views, total) = daemon.search(query, limit);
+        let found = |typed, limit| {
+            let (views, total) = daemon.search(&Query::new(typed, false).unwrap(), limit);
             (views.iter().map(|v| v.id).collect::<Vec<_>>(), total)
         };
         assert_eq!(found("lint", 5), (vec![2, 1], 2));
@@ -2020,7 +2020,7 @@ mod tests {
             daemon.store.save_env_file(id, &file).unwrap();
         };
         let found = |word: &str| -> Vec<u64> {
-            let (views, _) = daemon.search(word, 9);
+            let (views, _) = daemon.search(&Query::new(word, false).unwrap(), 9);
             views.iter().map(|v| v.id).collect()
         };
         keep(1, "walrus");

@@ -1,15 +1,75 @@
-//! Finding tasks by words that may be misspelled or cut short. No side effects.
+//! Finding tasks by words that may be misspelled or cut short, or by a regular
+//! expression. No side effects.
 //!
-//! Written here because the common fuzzy matchers only allow letters to be left
-//! out, so they would not find `build` by `biuld`.
+//! The words are matched here because the common fuzzy matchers only allow
+//! letters to be left out, so they would not find `build` by `biuld`.
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
+
+use regex::{Regex, RegexBuilder};
 
 use crate::model::{Priority, Task, format_secs};
 
 /// What is typed past this many characters is not searched for.
 const LONGEST_QUERY: usize = 200;
+
+/// The most matches in one text that are looked at to say how good the best is.
+/// Each one is another search, which a long text could make very many of.
+const MATCHES_PLACED: usize = 100;
+
+/// What to search for: the words that were typed, or one regular expression.
+#[derive(Debug)]
+pub struct Query(Read);
+
+#[derive(Debug)]
+enum Read {
+    Words(String),
+    /// Nothing typed, which an expression would find everywhere.
+    Nothing,
+    Expression(Box<Expression>),
+}
+
+#[derive(Debug)]
+struct Expression {
+    anywhere: Regex,
+    /// Only for all of a text. `None` when what was typed cannot be held
+    /// between two others, such as when it ends in a comment of `(?x)`.
+    whole: Option<Regex>,
+}
+
+impl Query {
+    /// Reads what was typed. The error says why it is no regular expression, in
+    /// a few lines that point at the place.
+    pub fn new(typed: &str, regex: bool) -> Result<Query, String> {
+        if !regex {
+            return Ok(Query(Read::Words(typed.into())));
+        }
+        if typed.is_empty() {
+            return Ok(Query(Read::Nothing));
+        }
+        // Cutting it off, as is done with words, would change what it means.
+        if typed.chars().count() > LONGEST_QUERY {
+            return Err(format!(
+                "a regular expression can have at most {LONGEST_QUERY} characters"
+            ));
+        }
+        // Lines of a script or an env file, which on Windows end in `\r\n`.
+        let build = |pattern: &str| {
+            RegexBuilder::new(pattern)
+                .case_insensitive(true)
+                .multi_line(true)
+                .crlf(true)
+                .build()
+        };
+        let anywhere = build(typed).map_err(|error| error.to_string())?;
+        let whole = build(&format!("\\A(?:{typed})\\z")).ok();
+        Ok(Query(Read::Expression(Box::new(Expression {
+            anywhere,
+            whole,
+        }))))
+    }
+}
 
 /// How close a task is to what was typed. The smallest is the closest, and the
 /// fields count in the order they are written.
@@ -75,30 +135,120 @@ impl Kept {
 
     /// Where the word is best found, as in `Closeness::place`.
     fn place(&self, word: &str) -> Option<usize> {
-        let in_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-        let places = self.0.iter().flat_map(|text| {
-            text.match_indices(word).map(move |(at, _)| {
-                if in_word(text[..at].chars().next_back()) {
-                    2
-                } else {
-                    usize::from(in_word(text[at + word.len()..].chars().next()))
-                }
-            })
-        });
-        let mut best = None;
-        for place in places {
-            best = Some(best.map_or(place, |least: usize| least.min(place)));
-            // None is better, so a long text is not read to its end.
-            if place == 0 {
-                break;
-            }
-        }
-        best
+        best_place(self.0.iter().flat_map(|text| {
+            text.match_indices(word)
+                .map(move |(at, _)| place_at(text, at, at + word.len()))
+        }))
+    }
+
+    /// The same for what an expression matches.
+    fn place_of(&self, expression: &Regex) -> Option<usize> {
+        best_place(self.0.iter().filter_map(|text| place_of(expression, text)))
     }
 }
 
+/// How good the part of `text` from `start` to `end` is as a place, as in
+/// `Closeness::place`.
+fn place_at(text: &str, start: usize, end: usize) -> usize {
+    let in_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    if in_word(text[..start].chars().next_back()) {
+        2
+    } else {
+        usize::from(in_word(text[end..].chars().next()))
+    }
+}
+
+/// The best of some places, without looking at more once none can be better, so
+/// that a long text is not read to its end.
+fn best_place(places: impl Iterator<Item = usize>) -> Option<usize> {
+    let mut best = None;
+    for place in places {
+        best = Some(best.map_or(place, |least: usize| least.min(place)));
+        if place == 0 {
+            break;
+        }
+    }
+    best
+}
+
+/// Where `expression` is best found in `text`.
+fn place_of(expression: &Regex, text: &str) -> Option<usize> {
+    let matches = expression.find_iter(text).take(MATCHES_PLACED);
+    best_place(matches.map(|found| place_at(text, found.start(), found.end())))
+}
+
 /// The tasks that match `query`, the closest first and among equals the newest.
-/// A space between words is "and", `+` is "or", `-` before a word leaves out the
+/// `kept` gives what is kept of a task apart from the task itself. An expression
+/// is looked for in one such thing at a time, in any case of letters.
+pub fn matching<'a, 'k>(
+    query: &Query,
+    tasks: impl IntoIterator<Item = &'a Task>,
+    kept: impl Fn(u64) -> Option<&'k Kept>,
+) -> Vec<u64> {
+    match &query.0 {
+        Read::Words(typed) => find(typed, tasks, kept),
+        Read::Nothing => Vec::new(),
+        Read::Expression(expression) => ranked(tasks, |task| {
+            let mut fields = fields(task);
+            // Also without its `#`, so that `^12$` finds the task.
+            fields.push((0, task.id.to_string()));
+            matched(expression, task, &fields, kept(task.id))
+        }),
+    }
+}
+
+/// The tasks that have a closeness, the closest first.
+fn ranked<'a>(
+    tasks: impl IntoIterator<Item = &'a Task>,
+    closeness: impl Fn(&Task) -> Option<Closeness>,
+) -> Vec<u64> {
+    let mut found: Vec<(Closeness, Reverse<u64>)> = tasks
+        .into_iter()
+        .filter_map(|task| Some((closeness(task)?, Reverse(task.id))))
+        .collect();
+    found.sort_unstable();
+    found.into_iter().map(|(_, Reverse(id))| id).collect()
+}
+
+/// How close the task is to an expression, if it matches it.
+fn matched(
+    expression: &Expression,
+    task: &Task,
+    fields: &[(usize, String)],
+    kept: Option<&Kept>,
+) -> Option<Closeness> {
+    let whole = |text: &str| {
+        let whole = expression.whole.as_ref();
+        whole.is_some_and(|whole| whole.is_match(text))
+    };
+    let in_fields = fields
+        .iter()
+        .filter_map(|(rank, text)| Some((place_of(&expression.anywhere, text)?, *rank)))
+        .min();
+    // As with words, the name of an inherited variable only as a whole.
+    let in_variables = variables(task)
+        .any(|name| whole(name))
+        .then_some((0, UNSHOWN));
+    let in_kept = kept
+        .and_then(|kept| kept.place_of(&expression.anywhere))
+        .map(|place| (place, KEPT));
+    let (place, field) = in_fields
+        .into_iter()
+        .chain(in_variables)
+        .chain(in_kept)
+        .min()?;
+    // Neither the name, the number nor the command.
+    let partly = !fields.iter().any(|(rank, text)| *rank <= 1 && whole(text));
+    Some(Closeness {
+        typos: 0,
+        partly,
+        place,
+        field,
+    })
+}
+
+/// The tasks that have the words of `query`, the closest first and among equals
+/// the newest. A space between words is "and", `+` is "or", `-` before a word leaves out the
 /// tasks that have it, and text in quotes is one word. A word has to be in
 /// something known about a task, in any case of letters. In what the queue view
 /// shows of one, longer words that are not quoted may have a few typos. `kept`
@@ -113,24 +263,18 @@ pub fn find<'a, 'k>(
     if groups.is_empty() {
         return Vec::new();
     }
-    let mut found: Vec<(Closeness, Reverse<u64>)> = tasks
-        .into_iter()
-        .filter_map(|task| {
-            let fields: Vec<(usize, Vec<char>)> = fields(task)
-                .into_iter()
-                .map(|(rank, text)| (rank, lower(&text)))
-                .collect();
-            let kept = kept(task.id);
-            // With `+`, the side that a task is closest to counts.
-            let closeness = groups
-                .iter()
-                .filter_map(|group| closeness(group, task, &fields, kept))
-                .min()?;
-            Some((closeness, Reverse(task.id)))
-        })
-        .collect();
-    found.sort_unstable();
-    found.into_iter().map(|(_, Reverse(id))| id).collect()
+    ranked(tasks, |task| {
+        let fields: Vec<(usize, Vec<char>)> = fields(task)
+            .into_iter()
+            .map(|(rank, text)| (rank, lower(&text)))
+            .collect();
+        let kept = kept(task.id);
+        // With `+`, the side that a task is closest to counts.
+        groups
+            .iter()
+            .filter_map(|group| closeness(group, task, &fields, kept))
+            .min()
+    })
 }
 
 fn lower(text: &str) -> Vec<char> {
@@ -255,16 +399,20 @@ fn fields(task: &Task) -> Vec<(usize, String)> {
     fields
 }
 
-/// Whether `word` is the whole name of a variable the task was given. Only as a
-/// whole: nearly every task has the same inherited ones, such as `CARGO_HOME`,
-/// which would otherwise be found by every `cargo`.
-fn names_a_variable(word: &[char], task: &Task) -> bool {
+/// The names of the variables that the task was given.
+fn variables(task: &Task) -> impl Iterator<Item = &String> {
     let spec = &task.spec;
     spec.env
         .iter()
         .flat_map(|env| env.keys())
         .chain(&spec.env_names)
-        .any(|name| lower(name) == word)
+}
+
+/// Whether `word` is the whole name of a variable the task was given. Only as a
+/// whole: nearly every task has the same inherited ones, such as `CARGO_HOME`,
+/// which would otherwise be found by every `cargo`.
+fn names_a_variable(word: &[char], task: &Task) -> bool {
+    variables(task).any(|name| lower(name) == word)
 }
 
 /// Whether the task has `word` as typed, anywhere that is searched.
@@ -952,6 +1100,155 @@ mod tests {
         assert_eq!(find("lint", &tasks), [2, 1]);
     }
 
+    fn matching(pattern: &str, tasks: &[Task]) -> Vec<u64> {
+        super::matching(&Query::new(pattern, true).unwrap(), tasks, |_| None)
+    }
+
+    #[test]
+    fn a_query_reads_words_unless_an_expression_is_asked_for() {
+        let tasks = [task(1, "", "make all"), task(2, "", "a.c")];
+        let found =
+            |typed, regex| super::matching(&Query::new(typed, regex).unwrap(), &tasks, |_| None);
+        assert_eq!(found("all make", false), [1]);
+        assert_eq!(found("all make", true), [0u64; 0]);
+        assert_eq!(found("a.c", false), [2]);
+        assert_eq!(found("m.ke", true), [1]);
+        for regex in [false, true] {
+            assert_eq!(found("", regex), [0u64; 0]);
+        }
+    }
+
+    #[test]
+    fn spaces_plus_minus_and_quotes_mean_what_an_expression_makes_of_them() {
+        let tasks = [
+            task(1, "", "make  -j"),
+            task(2, "", "echo \"hi\""),
+            task(3, "", "cc"),
+        ];
+        assert_eq!(matching("  ", &tasks), [1]);
+        assert_eq!(matching("-j", &tasks), [1]);
+        assert_eq!(matching("\"hi\"", &tasks), [2]);
+        assert_eq!(matching("^c+$", &tasks), [3]);
+        assert_eq!(matching("make|cc", &tasks), [3, 1]);
+    }
+
+    #[test]
+    fn an_expression_takes_no_notice_of_the_case_of_any_letter() {
+        let mut noted = task(2, "x", "make");
+        noted.note = Some("ÄNGEN ÄR ÖPPEN".into());
+        let tasks = [task(1, "Åke Bygger", "make"), noted];
+        assert_eq!(matching("åKE b", &tasks), [1]);
+        assert_eq!(matching(r"\bäNGEN\b \w+ öppen", &tasks), [2]);
+        let kept = Kept::new(["echo Örn".to_string()]);
+        let query = Query::new("ÖRN", true).unwrap();
+        assert_eq!(super::matching(&query, &tasks[..1], |_| Some(&kept)), [1]);
+    }
+
+    #[test]
+    fn what_is_no_expression_says_why() {
+        let error = Query::new("make(", true).unwrap_err();
+        assert!(error.contains("unclosed group"), "{error}");
+        // Too large once built.
+        let error = Query::new(r"\w{1000}{1000}", true).unwrap_err();
+        assert!(error.contains("size limit"), "{error}");
+        // Only valid with more around it.
+        assert!(Query::new("a)|(b", true).is_err());
+        // As words it is only text.
+        assert!(Query::new("make(", false).is_ok());
+    }
+
+    #[test]
+    fn a_very_long_expression_is_refused_rather_than_cut_short() {
+        let longest = "å".repeat(LONGEST_QUERY);
+        assert!(Query::new(&longest, true).is_ok());
+        let error = Query::new(&format!("{longest}å"), true).unwrap_err();
+        assert!(error.contains("at most 200 characters"), "{error}");
+    }
+
+    #[test]
+    fn all_that_a_task_says_about_itself_is_searched_by_an_expression() {
+        let tasks = [full()];
+        for pattern in [
+            "^7$",
+            "^#7$",
+            "NIGHTLY",
+            "make.all",
+            "kestrel",
+            "flavour=um",
+            "lint\\.ps1",
+            "^cargo_home$",
+            "(?x) walnuts # a comment",
+        ] {
+            assert_eq!(matching(pattern, &tasks), [7], "{pattern}");
+        }
+    }
+
+    #[test]
+    fn an_expression_finds_an_inherited_variable_only_by_its_whole_name() {
+        let mut waiting = task(1, "", "make");
+        waiting.spec.env = Some([("CARGO_HOME".into(), "/opt/inherited".into())].into());
+        let tasks = [waiting];
+        assert_eq!(matching("cargo.home", &tasks), [1]);
+        for pattern in ["cargo", "argo_home", "inherited"] {
+            assert_eq!(matching(pattern, &tasks), [0u64; 0], "{pattern}");
+        }
+    }
+
+    #[test]
+    fn an_expression_matches_the_lines_of_what_is_kept() {
+        let tasks = [task(1, "", "make")];
+        let kept = Kept::new(["first\r\nsecond line\r\nlast".to_string()]);
+        let found = |pattern| {
+            let query = Query::new(pattern, true).unwrap();
+            super::matching(&query, &tasks, |_| Some(&kept))
+        };
+        assert_eq!(found("^second line$"), [1]);
+        assert_eq!(found("^first$"), [1]);
+        assert_eq!(found("^line"), [0u64; 0]);
+    }
+
+    #[test]
+    fn what_an_expression_matches_best_comes_first() {
+        // Each is closer than the next in one way only, and older, so that the
+        // order is not that of the ids.
+        let mut branch = task(4, "", "make");
+        branch.spec.branch = Some("test".into());
+        let mut folder = task(5, "", "make");
+        folder.spec.cwd = "/test".into();
+        let tasks = [
+            task(1, "test", "make"),
+            task(2, "test all", "make"),
+            task(3, "", "make test"),
+            branch,
+            folder,
+            task(6, "testing", "make"),
+            task(7, "contest", "make"),
+        ];
+        assert_eq!(matching("te.t", &tasks), [1, 2, 3, 4, 5, 6, 7]);
+        // The best of its matches counts.
+        let tasks = [task(1, "libs zlib lib", "make"), task(2, "libs", "make")];
+        assert_eq!(matching("lib", &tasks), [1, 2]);
+    }
+
+    #[test]
+    fn a_whole_name_command_or_number_comes_before_a_part() {
+        // All three hold `12` as a word in the first place looked, and only the
+        // oldest is nothing else there.
+        let tasks = [task(1, "12", "make"), task(2, "12 things", "make")];
+        assert_eq!(matching("12", &tasks), [1, 2]);
+        let tasks = [task(1, "", "make all"), task(2, "", "make all docs")];
+        assert_eq!(matching("make all", &tasks), [1, 2]);
+        let mut named = task(20, "#12 things", "make");
+        named.spec.after = Some(12);
+        assert_eq!(matching("#?12", &[task(12, "", "make"), named]), [12, 20]);
+        // Being all of a folder is no matter.
+        let mut old = task(1, "", "make");
+        old.spec.cwd = "/a".into();
+        old.spec.branch = Some("b".into());
+        let new = task(2, "", "make /a");
+        assert_eq!(matching("/a", &[old, new]), [2, 1]);
+    }
+
     #[test]
     fn only_the_start_of_a_very_long_search_is_read() {
         let tasks = [task(1, "lint", "make")];
@@ -1181,6 +1478,38 @@ mod properties {
                 let part: String = word[at.index(word.len())..].iter().collect();
                 let found = super::find(&part, &tasks, |id| (id == 1).then_some(&kept));
                 prop_assert_eq!(found, [1], "{}", part);
+            }
+        }
+
+        /// Against what the names alone say, in either case of letters.
+        #[test]
+        fn an_expression_of_plain_letters_finds_the_names_that_have_them(
+            names in prop::collection::vec("[αβγΑΒΓ.+*(]{1,8}", 1..8),
+            wanted in "[αβγΑΒΓ.+*(]{1,3}",
+        ) {
+            let tasks: Vec<Task> =
+                (1..).zip(&names).map(|(id, name)| task(id, name)).collect();
+            let expected: Vec<u64> = (1..)
+                .zip(&names)
+                .filter_map(|(id, name)| {
+                    name.to_lowercase().contains(&wanted.to_lowercase()).then_some(id)
+                })
+                .collect();
+            let query = Query::new(&regex::escape(&wanted), true).unwrap();
+            let mut found = matching(&query, &tasks, |_| None);
+            found.sort_unstable();
+            prop_assert_eq!(found, expected, "{} in {:?}", wanted, names);
+        }
+
+        #[test]
+        fn any_text_is_an_expression_or_says_why_not(
+            typed in crate::testing::text(&[" ", "a", "é", "(", ")", "[", "*", "|", "\\", "?x", "#"]),
+        ) {
+            match Query::new(&typed, true) {
+                Ok(query) => {
+                    prop_assert!(matching(&query, &[task(1, &typed)], |_| None).len() <= 1);
+                }
+                Err(error) => prop_assert!(!error.is_empty()),
             }
         }
 

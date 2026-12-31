@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use clap::parser::ValueSource;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use rtq_core::Query;
 use rtq_core::check;
 use rtq_core::client::{self, Listened, Stopped, SubmitOptions};
 use rtq_core::daemon;
@@ -191,12 +192,17 @@ enum Commands {
     #[command(
         after_help = "A space between words means and, `+` means or, and `-` before a word \
                       leaves out the tasks that have it. Text in quotes has to be there as typed. \
+                      With `--regex` all of it is one regular expression instead, in which \
+                      these have their regex meaning. \
                       The closest matches come first. Put a word that starts with a dash after `--`."
     )]
     Search {
         /// What to look for
         #[arg(required = true)]
         words: Vec<String>,
+        /// Read what is typed as one regular expression, in any case of letters
+        #[arg(long)]
+        regex: bool,
         /// The most tasks to show
         #[arg(long, default_value_t = 20)]
         limit: usize,
@@ -724,8 +730,17 @@ fn execute(command: Commands) -> Result<i32> {
                 say!("{}", report::list_line(view, None));
             }
         }
-        Commands::Search { words, limit, json } => {
-            let query = words.join(" ");
+        Commands::Search {
+            words,
+            regex,
+            limit,
+            json,
+        } => {
+            let typed = words.join(" ");
+            let query = match Query::new(&typed, regex) {
+                Ok(query) => query,
+                Err(error) => bail!("{error}"),
+            };
             let (snapshot, ids) = client::search(&store, &query, limit)?;
             let found = ids.iter().filter_map(|&id| snapshot.find(id));
             if json {
@@ -736,7 +751,7 @@ fn execute(command: Commands) -> Result<i32> {
                 return Ok(0);
             }
             if ids.is_empty() {
-                say!("No task matches {query:?}.");
+                say!("No task matches {typed:?}.");
             }
             for view in found {
                 let place = client::position(&snapshot, view.id);
