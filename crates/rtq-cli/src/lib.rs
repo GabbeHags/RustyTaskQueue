@@ -189,7 +189,8 @@ enum Commands {
     },
     /// Find tasks, finished ones too, by words that may be misspelled
     #[command(
-        after_help = "Every word has to be in the name, command, branch or folder of a task. \
+        after_help = "A space between words means and, `+` means or, and `-` before a word \
+                      leaves out the tasks that have it. Text in quotes has to be there as typed. \
                       The closest matches come first. Put a word that starts with a dash after `--`."
     )]
     Search {

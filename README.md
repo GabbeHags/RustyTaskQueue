@@ -96,8 +96,28 @@ above, is refused; see [refusing commands](docs/guide.md#refusing-commands).
 ### Searching
 
 `rtq search` and the search box on the queue page look through every task that is
-kept, for example `rtq search relese` for a `cargo build --release`. Every word
-has to be found in something known about the task, and both find the same:
+kept, for example `rtq search relese` for a `cargo build --release`. Both read
+what is typed the same way:
+
+| Typed | Meaning |
+| --- | --- |
+| `cargo test` | and: both words |
+| `build + docs` | or: either word, with or without spaces around the `+` |
+| `cargo -test` | not: `cargo`, leaving out the tasks that have `test` |
+| `"cargo build"` | exactly this text, with no typos |
+
+Not binds before and, and and before or: `a b + c` is `(a and b) or c`, and
+`a + b -c` is `a or (b and not c)`. Quoted text counts as one word, so it works
+with all three: `"cargo build" + "cargo test"`, `-"cargo build"`. To search for
+text that starts with `-` or has a `+` in it, quote it, as in `"--release"` or
+`"c++"`. There are no parentheses.
+
+`-` leaves out only what has the word as typed, without typos, and a `-` with a
+space after it does nothing. On the command line, put `--` before a word that
+starts with `-`, as in `rtq search cargo -- -test`, and quote as your shell
+needs for the quotes to reach `rtq`.
+
+A word is looked for in all that is known about a task:
 
 - its number (`12` or `#12`), name, command, folder, branch and worktree
 - its state, such as `succeeded` or `failed`, exit code and note
@@ -115,11 +135,12 @@ logs, or the record of its processes and of what it used.
 
 The case of letters does not matter. In what the queue view shows of a task (its
 number, name, command, folder, branch, needs, state, exit code, note and low
-priority) a longer word may be misspelled: one typo from three letters on, two
+priority) a longer word that is not quoted may be misspelled: one typo from three letters on, two
 from nine, and in a word of three or four letters only against a whole word. A
 typo is a letter left out, added or wrong, or two that have changed places.
 Everything else, and every number, date and time, has to be typed right. The
-closest matches come first, and among equals the newest.
+closest matches come first, those found only by what they lack last, and among
+equals the newest.
 
 ### Exit codes of `run` and `wait`
 

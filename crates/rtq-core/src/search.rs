@@ -33,6 +33,30 @@ const UNSHOWN: usize = 5;
 /// The field rank of what is kept of a task in files of its own.
 const KEPT: usize = 6;
 
+/// How close a task is when all that was asked of it is what it must not have.
+/// It comes after every task that has something that was typed.
+const ONLY_LEFT_OUT: Closeness = Closeness {
+    typos: usize::MAX,
+    partly: true,
+    place: 0,
+    field: 0,
+};
+
+/// A word, or the text of a pair of quotes, that a task has to have.
+#[derive(Debug, PartialEq)]
+struct Term {
+    word: Vec<char>,
+    /// In quotes, so it has to be there as typed.
+    quoted: bool,
+}
+
+/// What is asked of a task on one side of a `+`.
+#[derive(Debug, Default, PartialEq)]
+struct Group {
+    wanted: Vec<Term>,
+    unwanted: Vec<Vec<char>>,
+}
+
 /// What is kept of a task in files of its own, such as its scripts and its env
 /// file. It is long, so a word has to be there as typed: with typos almost any
 /// word would be found in it.
@@ -74,25 +98,34 @@ impl Kept {
 }
 
 /// The tasks that match `query`, the closest first and among equals the newest.
-/// Every word of it has to be in something known about a task, in any case of
-/// letters. In what the queue view shows of one, longer words may have a few
-/// typos. `kept` gives what is kept of a
-/// task apart from the task itself.
+/// A space between words is "and", `+` is "or", `-` before a word leaves out the
+/// tasks that have it, and text in quotes is one word. A word has to be in
+/// something known about a task, in any case of letters. In what the queue view
+/// shows of one, longer words that are not quoted may have a few typos. `kept`
+/// gives what is kept of a task apart from the task itself.
 pub fn find<'a, 'k>(
     query: &str,
     tasks: impl IntoIterator<Item = &'a Task>,
     kept: impl Fn(u64) -> Option<&'k Kept>,
 ) -> Vec<u64> {
     let query: String = query.chars().take(LONGEST_QUERY).collect();
-    let words: Vec<Vec<char>> = query.split_whitespace().map(lower).collect();
-    if words.is_empty() {
+    let groups = parse(&query);
+    if groups.is_empty() {
         return Vec::new();
     }
-    let phrase = words.join(&' ');
     let mut found: Vec<(Closeness, Reverse<u64>)> = tasks
         .into_iter()
         .filter_map(|task| {
-            let closeness = closeness(&words, &phrase, task, kept(task.id))?;
+            let fields: Vec<(usize, Vec<char>)> = fields(task)
+                .into_iter()
+                .map(|(rank, text)| (rank, lower(&text)))
+                .collect();
+            let kept = kept(task.id);
+            // With `+`, the side that a task is closest to counts.
+            let closeness = groups
+                .iter()
+                .filter_map(|group| closeness(group, task, &fields, kept))
+                .min()?;
             Some((closeness, Reverse(task.id)))
         })
         .collect();
@@ -102,6 +135,55 @@ pub fn find<'a, 'k>(
 
 fn lower(text: &str) -> Vec<char> {
     text.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// The sides of the `+`s of what was typed, without those that ask for nothing,
+/// such as what follows a `+` that is the last thing typed so far.
+fn parse(query: &str) -> Vec<Group> {
+    let mut groups = vec![Group::default()];
+    let mut letters = query.chars().peekable();
+    let in_word = |c: &char| !c.is_whitespace() && *c != '+' && *c != '"';
+    // Each turn takes a letter here, so that the loop ends whatever it then does.
+    while let Some(first) = letters.next() {
+        if first == '+' {
+            groups.push(Group::default());
+            continue;
+        }
+        if first.is_whitespace() {
+            continue;
+        }
+        let not = first == '-';
+        let first = if not {
+            letters.next_if(|c| *c == '"' || in_word(c))
+        } else {
+            Some(first)
+        };
+        let quoted = first == Some('"');
+        let mut word = String::new();
+        if quoted {
+            // One that is not closed, as while it is typed, goes to the end.
+            word.extend(letters.by_ref().take_while(|&c| c != '"'));
+        } else {
+            word.extend(first);
+            while let Some(c) = letters.next_if(in_word) {
+                word.push(c);
+            }
+        }
+        // A `-` or a pair of quotes with nothing to it asks for nothing.
+        if word.is_empty() {
+            continue;
+        }
+        let word = lower(&word);
+        if let Some(group) = groups.last_mut() {
+            if not {
+                group.unwanted.push(word);
+            } else {
+                group.wanted.push(Term { word, quoted });
+            }
+        }
+    }
+    groups.retain(|group| *group != Group::default());
+    groups
 }
 
 /// Everything a task says about itself, each with its field rank. No value of a
@@ -185,34 +267,51 @@ fn names_a_variable(word: &[char], task: &Task) -> bool {
         .any(|name| lower(name) == word)
 }
 
+/// Whether the task has `word` as typed, anywhere that is searched.
+fn has(word: &[char], task: &Task, fields: &[(usize, Vec<char>)], kept: Option<&Kept>) -> bool {
+    let typed: String = word.iter().collect();
+    fields
+        .iter()
+        .any(|(_, text)| place_in(word, text).is_some())
+        || names_a_variable(word, task)
+        || kept.is_some_and(|kept| kept.place(&typed).is_some())
+}
+
+/// How close the task is to one side of a `+`, if it matches it.
 fn closeness(
-    words: &[Vec<char>],
-    phrase: &[char],
+    group: &Group,
     task: &Task,
+    fields: &[(usize, Vec<char>)],
     kept: Option<&Kept>,
 ) -> Option<Closeness> {
-    let fields: Vec<(usize, Vec<char>)> = fields(task)
-        .into_iter()
-        .map(|(rank, text)| (rank, lower(&text)))
-        .collect();
+    let left_out = |word: &Vec<char>| has(word, task, fields, kept);
+    if group.unwanted.iter().any(left_out) {
+        return None;
+    }
+    let words: Vec<&[char]> = group.wanted.iter().map(|term| &term.word[..]).collect();
+    if words.is_empty() {
+        return Some(ONLY_LEFT_OUT);
+    }
+    let phrase = &words.join(&' ')[..];
     let id = lower(&task.id.to_string());
     let partly = phrase.strip_prefix(&['#']).unwrap_or(phrase) != id
         && fields
             .iter()
             .all(|(rank, text)| *rank > 1 || text != phrase);
-    let by_words = words.iter().try_fold(
+    let by_words = group.wanted.iter().try_fold(
         Closeness {
             typos: 0,
             partly,
             place: 0,
             field: 0,
         },
-        |sum, word| {
+        |sum, Term { word, quoted }| {
             let in_fields = fields
                 .iter()
                 .filter_map(|(rank, text)| {
                     let (typos, place) = word_in(word, text)?;
-                    (typos == 0 || *rank < UNSHOWN).then_some((typos, place, *rank))
+                    let typos_count = !quoted && *rank < UNSHOWN;
+                    (typos == 0 || typos_count).then_some((typos, place, *rank))
                 })
                 .min();
             let in_variables = names_a_variable(word, task).then_some((0, 0, UNSHOWN));
@@ -236,8 +335,13 @@ fn closeness(
     // One typo in the line as a whole, for one in a word too short to have any
     // of its own, such as `run ct` for `run cat`.
     by_words.or_else(|| {
-        // Not with a number or a date among the words: see `allowed_in`.
-        if words.len() < 2 || phrase.len() < 5 || !words.iter().all(|word| has_letter(word)) {
+        // Not with a number or a date among the words: see `allowed_in`. Nor
+        // with quoted text, which has to be right.
+        if words.len() < 2
+            || phrase.len() < 5
+            || group.wanted.iter().any(|term| term.quoted)
+            || !words.iter().all(|word| has_letter(word))
+        {
             return None;
         }
         let (typos, field) = fields
@@ -278,13 +382,10 @@ fn allowed_in(word: &[char]) -> usize {
     }
 }
 
-/// The typos it takes to find `word` in `text`, and where it then is, as in
-/// `Closeness::place`. A word of up to four letters with a typo has to be a whole
-/// word of the text, or it would be found inside most lines.
-fn word_in(word: &[char], text: &[char]) -> Option<(usize, usize)> {
+/// Where `word` is in `text` as typed, as in `Closeness::place`.
+fn place_in(word: &[char], text: &[char]) -> Option<usize> {
     let in_word = |at: usize| text.get(at).is_some_and(|c| c.is_alphanumeric());
-    let exact = text
-        .windows(word.len())
+    text.windows(word.len())
         .enumerate()
         .filter(|(_, part)| *part == word)
         .map(|(at, _)| {
@@ -294,8 +395,14 @@ fn word_in(word: &[char], text: &[char]) -> Option<(usize, usize)> {
                 usize::from(in_word(at + word.len()))
             }
         })
-        .min();
-    if let Some(place) = exact {
+        .min()
+}
+
+/// The typos it takes to find `word` in `text`, and where it then is, as in
+/// `Closeness::place`. A word of up to four letters with a typo has to be a whole
+/// word of the text, or it would be found inside most lines.
+fn word_in(word: &[char], text: &[char]) -> Option<(usize, usize)> {
+    if let Some(place) = place_in(word, text) {
         return Some((0, place));
     }
     let allowed = allowed_in(word);
@@ -439,6 +546,139 @@ mod tests {
     }
 
     #[test]
+    fn what_is_typed_is_read_as_sides_of_a_plus() {
+        let term = |word: &str, quoted| Term {
+            word: chars(word),
+            quoted,
+        };
+        let group = |wanted, unwanted: &[&str]| Group {
+            wanted,
+            unwanted: unwanted.iter().map(|word| chars(word)).collect(),
+        };
+        let a = || term("a", false);
+        let b = || term("b", false);
+        let either = vec![group(vec![a()], &[]), group(vec![b()], &[])];
+        for typed in ["a+b", "a + b", "a +b", "a+ b", "a++b", "+a + + b+"] {
+            assert_eq!(parse(typed), either, "{typed}");
+        }
+        assert_eq!(
+            parse("a B+c"),
+            [
+                group(vec![a(), b()], &[]),
+                group(vec![term("c", false)], &[]),
+            ]
+        );
+        assert_eq!(
+            parse("a + b -C"),
+            [group(vec![a()], &[]), group(vec![b()], &["c"]),]
+        );
+        // A dash inside a word is part of it, and only the first of two leaves out.
+        assert_eq!(
+            parse("fix-it --release"),
+            [group(vec![term("fix-it", false)], &["-release"],)]
+        );
+        assert_eq!(
+            parse("\"C++\" \"-x  y\" -\"a b\""),
+            [group(
+                vec![term("c++", true), term("-x  y", true)],
+                &["a b"],
+            )]
+        );
+        // A quote also ends the word before it.
+        assert_eq!(
+            parse("a\"b\"c"),
+            [group(vec![a(), term("b", true), term("c", false)], &[],)]
+        );
+        assert_eq!(parse("\"a b"), [group(vec![term("a b", true)], &[])]);
+        assert_eq!(parse("a - b"), [group(vec![a(), b()], &[])]);
+        for nothing in ["", " ", "+", "-", "\"", "\"\"", "-\"\"", "- + -"] {
+            assert_eq!(parse(nothing), [], "{nothing}");
+        }
+    }
+
+    #[test]
+    fn words_are_joined_by_and_or_and_not() {
+        let tasks = [
+            task(1, "", "cargo build"),
+            task(2, "", "cargo test"),
+            task(3, "", "cargo build test"),
+            task(4, "", "make docs"),
+        ];
+        let found = |typed: &str| {
+            let mut ids = find(typed, &tasks);
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(found("\"cargo build\" test"), [3]);
+        assert_eq!(found("\"cargo build\" + \"cargo test\""), [1, 2, 3]);
+        assert_eq!(found("-\"cargo build\""), [2, 4]);
+        assert_eq!(found("cargo -build"), [2]);
+        // Not before and, and and before or.
+        assert_eq!(found("cargo build + docs"), [1, 3, 4]);
+        assert_eq!(found("docs + test -build"), [2, 4]);
+        assert_eq!(found("-cargo + -docs"), [1, 2, 3, 4]);
+        assert_eq!(found("cargo - build"), [1, 3]);
+    }
+
+    #[test]
+    fn quoted_text_has_to_be_there_as_typed() {
+        let tasks = [task(1, "Build Libs", "make")];
+        for typed in ["\"build libs\"", "\"uild li\"", "\"LIBS\""] {
+            assert_eq!(find(typed, &tasks), [1], "{typed}");
+        }
+        for typed in [
+            "\"biuld\"",
+            "\"libs build\"",
+            "\"build  libs\"",
+            "\"biuld\" libs",
+            // Also not as one typo in the line as a whole.
+            "biuld \"libs\"",
+            "\"buld\" make",
+        ] {
+            let expected: &[u64] = if typed == "biuld \"libs\"" { &[1] } else { &[] };
+            assert_eq!(find(typed, &tasks), expected, "{typed}");
+        }
+        let short = [task(2, "run it", "make")];
+        assert_eq!(find("run ot", &short), [2]);
+        assert_eq!(find("run \"ot\"", &short), [0u64; 0]);
+    }
+
+    #[test]
+    fn a_word_is_left_out_wherever_it_is_as_typed() {
+        let mut one = task(1, "lint", "make");
+        one.spec.set_env.insert("FLAVOUR".into(), "umami".into());
+        one.spec.env_names = vec!["CARGO_HOME".into()];
+        let tasks = [one, task(2, "link", "make")];
+        let kept = Kept::new(["echo zanzibar".to_string()]);
+        let found = |typed: &str| super::find(typed, &tasks, |id| (id == 1).then_some(&kept));
+        for typed in ["-lint", "-INT", "-umami", "-cargo_home", "-zanzibar"] {
+            assert_eq!(found(typed), [2], "{typed}");
+        }
+        // Neither a typo nor a part of the name of an inherited variable.
+        for typed in ["-lont", "-cargo", "-zanzibr"] {
+            assert_eq!(found(typed), [2, 1], "{typed}");
+        }
+    }
+
+    #[test]
+    fn the_side_of_a_plus_that_a_task_is_closest_to_counts() {
+        let tasks = [
+            task(1, "deploy", "make"),
+            task(2, "deploi", "make"),
+            task(3, "", "make"),
+            task(4, "deploy docs", "make"),
+        ];
+        // Those that only lack a word come after those that have one.
+        assert_eq!(find("deploy + -zzz", &tasks), [1, 4, 2, 3]);
+        assert_eq!(find("-zzz + deploy", &tasks), [1, 4, 2, 3]);
+        assert_eq!(find("-zzz", &tasks), [4, 3, 2, 1]);
+        // The better of two sides that match.
+        assert_eq!(find("deploi + deploy", &tasks), [2, 1, 4]);
+        assert_eq!(find("\"deploy docs\"", &tasks), [4]);
+        assert_eq!(find("\"deploy\"", &tasks), [1, 4]);
+    }
+
+    #[test]
     fn a_typo_in_a_short_word_is_made_up_for_by_the_rest() {
         let tasks = [task(1, "run it", "make")];
         assert_eq!(find("run ot", &tasks), [1]);
@@ -527,9 +767,9 @@ mod tests {
             "kestrel",
             "1m 01s",
             "ask-oracle",
-            "--retain",
+            "\"--retain\"",
             "mauve",
-            "--colour",
+            "\"--colour\"",
             "#3",
             "#4",
             "umami",
@@ -599,7 +839,7 @@ mod tests {
             "ask-oraclf",
             "lint.pz1",
             "flavour=umamj",
-            "--retain mauvf",
+            "\"--retain\" mauvf",
             // Also not as one typo in the line as a whole.
             "rtq submix",
         ] {
@@ -767,6 +1007,35 @@ mod properties {
         chars.into_iter().collect()
     }
 
+    /// No two share a letter, so that none is taken for another with typos.
+    const WORDS: [&str; 4] = ["αααα", "ββββ", "γγγγ", "δδδδ"];
+
+    /// One thing typed: a word, or a quoted pair of them, which may be left out.
+    #[derive(Clone, Debug)]
+    struct Part {
+        not: bool,
+        quoted: bool,
+        text: String,
+    }
+
+    impl Part {
+        fn typed(&self) -> String {
+            let not = if self.not { "-" } else { "" };
+            let quote = if self.quoted { "\"" } else { "" };
+            format!("{not}{quote}{}{quote}", self.text)
+        }
+    }
+
+    fn part() -> impl Strategy<Value = Part> {
+        let words = prop::collection::vec(prop::sample::select(&WORDS[..]), 1..3);
+        (any::<bool>(), any::<bool>(), words).prop_map(|(not, quoted, words)| Part {
+            not,
+            // Only quotes keep two words together.
+            quoted: quoted || words.len() > 1,
+            text: words.join(" "),
+        })
+    }
+
     proptest! {
         #[test]
         fn one_typo_still_finds_the_task(
@@ -809,11 +1078,57 @@ mod properties {
 
         #[test]
         fn any_text_is_searched_for(
-            typed in crate::testing::text(&[" ", "a", "é", "İ", "-", "build"]),
-            name in crate::testing::text(&[" ", "a", "é", "İ", "-", "build"]),
+            typed in crate::testing::text(&[" ", "a", "é", "İ", "-", "+", "\"", "build"]),
+            name in crate::testing::text(&[" ", "a", "é", "İ", "-", "+", "\"", "build"]),
         ) {
             let tasks = [task(1, &name)];
             prop_assert!(find(&typed, &tasks).len() <= 1);
+        }
+
+        /// Against what the words of a name alone say.
+        #[test]
+        fn and_or_not_and_quotes_find_what_they_say(
+            names in prop::collection::vec(prop::sample::subsequence(&WORDS[..], 0..=4).prop_shuffle(), 1..8),
+            sides in prop::collection::vec(prop::collection::vec(part(), 1..4), 1..4),
+            spaces in prop::collection::vec(" {0,2}", 6),
+        ) {
+            let names: Vec<String> = names.iter().map(|words| words.join(" ")).collect();
+            let tasks: Vec<Task> =
+                (1..).zip(&names).map(|(id, name)| task(id, name)).collect();
+            let mut typed = String::new();
+            for (at, side) in sides.iter().enumerate() {
+                if at > 0 {
+                    typed += &format!("{}+{}", spaces[at * 2], spaces[at * 2 + 1]);
+                }
+                let side: Vec<String> = side.iter().map(Part::typed).collect();
+                typed += &side.join(" ");
+            }
+            let matches = |name: &str| {
+                sides.iter().any(|side| {
+                    side.iter().all(|part| name.contains(&part.text) != part.not)
+                })
+            };
+            let expected: Vec<u64> = (1..)
+                .zip(&names)
+                .filter_map(|(id, name)| matches(name).then_some(id))
+                .collect();
+            let mut found = find(&typed, &tasks);
+            found.sort_unstable();
+            prop_assert_eq!(found, expected, "{} in {:?}", typed, names);
+        }
+
+        #[test]
+        fn a_word_left_out_is_in_no_result(
+            names in prop::collection::vec("[a-c]{1,5}( [a-c]{1,5}){0,2}", 1..8),
+            wanted in "[a-c]{0,3}",
+            unwanted in "[a-c]{1,3}",
+        ) {
+            let tasks: Vec<Task> =
+                (1..).zip(&names).map(|(id, name)| task(id, name)).collect();
+            for id in find(&format!("{wanted} -{unwanted}"), &tasks) {
+                let name = &names[id as usize - 1];
+                prop_assert!(!name.contains(&unwanted), "{}", name);
+            }
         }
 
         #[test]
