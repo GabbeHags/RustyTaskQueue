@@ -104,6 +104,8 @@ fn asked(old: &Spec, new: &Spec, same_after: bool) -> Vec<Row> {
         both("Priority", &|s| {
             Some(format!("{:?}", s.priority).to_lowercase())
         }),
+        both("--repeat", &|s| s.repeat.map(|times| times.to_string())),
+        // Last, as it is the one looked at below.
         both("Waits for", &|s| s.after.map(|id| format!("task #{id}"))),
     ];
     // Arguments that join to the same line can still be split differently.

@@ -29,6 +29,8 @@ pub fn expected(task: &Task, history: &History) -> (Option<u64>, Source) {
     } else if let Some(secs) = task.own_estimates.and_then(|own| own.scripts_secs) {
         (Some(secs), Source::Scripts)
     } else if let Some(secs) = history.estimate(&task.spec.key) {
+        // The history is of one run.
+        let secs = secs.saturating_mul(u64::from(task.spec.runs()));
         (Some(secs), Source::History)
     } else {
         (None, Source::Unknown)

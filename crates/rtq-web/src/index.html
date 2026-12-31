@@ -330,7 +330,8 @@ function card(t, position) {
     c.append(link);
   }
   if (t.title !== t.command) c.append(el('div', 'meta', t.command));
-  if (t.note) c.append(el('div', 'meta warn', t.note));
+  // A note of a task that succeeded, such as its count of runs, warns of nothing.
+  if (t.note) c.append(el('div', t.state === 'succeeded' ? 'meta' : 'meta warn', t.note));
   if (t.state === 'running' && t.expected_secs) {
     const bar = el('progress');
     bar.max = t.expected_secs;

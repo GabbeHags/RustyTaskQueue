@@ -25,6 +25,10 @@ pub enum Request {
     /// A task that waits for another. A request of its own, so that an older
     /// background process turns it down instead of starting it too soon.
     SubmitAfter(Box<Spec>),
+    /// A task that runs several times, which may also wait for another. A
+    /// request of its own, so that an older background process turns it down
+    /// instead of running it once.
+    SubmitRepeat(Box<Spec>),
     Cancel(u64),
     /// `id` and `more` add those tasks to the answer even when they are old.
     Snapshot {

@@ -31,6 +31,7 @@ pub mod processes;
 pub mod programs;
 mod project;
 pub mod release;
+mod repeat;
 pub mod sched;
 pub mod script;
 mod search;

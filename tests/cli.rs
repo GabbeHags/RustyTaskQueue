@@ -307,6 +307,32 @@ impl Between {
 /// A reader that keeps only the end of what `wait` prints, with both streams
 /// joined, still learns how each task went.
 #[test]
+fn a_repeated_command_is_run_that_often_and_says_how_many_runs_passed() {
+    let rtq = Rtq::new("repeat");
+    let line = "echo again&& exit 3";
+    let out = rtq.run(&["run", "--repeat", "3", "--shell", line]);
+    assert_eq!(out.status.code(), Some(3));
+    let said = String::from_utf8_lossy(&out.stderr);
+    let last = said.lines().last().unwrap();
+    assert!(last.ends_with(": 0 of 3 runs passed"), "{said}");
+    assert!(rtq.ok(&["status", "1"]).contains("0 of 3 runs passed"));
+    let log = rtq.ok(&["logs", "1"]);
+    assert_eq!(
+        log.lines().filter(|l| l.trim() == "again").count(),
+        3,
+        "{log}"
+    );
+
+    // Added again, it runs as often.
+    let again = rtq.ok(&["resubmit", "1", "--shell", "echo fine"]);
+    rtq.ok(&["wait", &again]);
+    assert!(rtq.ok(&["status", &again]).contains("3 of 3 runs passed"));
+
+    let none = rtq.run(&["submit", "--repeat", "0", "--shell", line]);
+    assert!(!none.status.success());
+}
+
+#[test]
 fn a_wait_ends_with_how_each_task_went() {
     let rtq = Rtq::new("wait-verdict");
     let succeeded = rtq.ok(&["submit", "--shell", "echo one"]);
