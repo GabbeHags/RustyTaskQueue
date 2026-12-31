@@ -1,8 +1,8 @@
 # The checks in CONTRIBUTING.md, on every system rtq is built for. Merging into
 # main requires the job `checks`, so it runs on every pull request. Building and
-# testing are left out when only documentation or files of a release changed, and
-# after a merge when what landed on main was already tested. A draft pull request
-# is not tested until it is marked ready. When only code for one system changed,
+# testing are left out when only documentation or files that no test uses changed,
+# and after a merge when what landed on main was already tested. A draft pull
+# request is not tested until it is marked ready. When only code for one system changed,
 # clippy still runs on both, and the release build, the tests and the update check
 # run on that system alone. When the files of CI or of cargo change on main, the
 # open pull requests have to run it again.
@@ -30,9 +30,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Says when the tests can be left out: only documentation or files of a release
-  # changed, or a push to main holds files that its pull request already tested.
-  # A rebase merge of a branch that already contained main does that. Anything
+  # Says when the tests can be left out: only documentation or files that no test
+  # uses changed, or a push to main holds files that its pull request already
+  # tested. A rebase merge of a branch that already contained main does that. Anything
   # less certain than either is tested. It also says when the tests of one system
   # are enough: a file in `unix.rs`, `unix/`, `windows.rs` or `windows/` is
   # compiled for that system alone. A push to main leaves tests out only when
