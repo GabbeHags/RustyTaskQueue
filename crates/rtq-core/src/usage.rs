@@ -192,28 +192,31 @@ impl Usage {
 /// dropped. It has a thread of its own, as asking the GPU counters takes a
 /// while, and the watching of processes must not wait for that.
 ///
-/// The looks are counted from `started`, which the caller gives so that a test
-/// does not depend on how soon its thread gets to run.
+/// The times are counted from `started`, when the task did, and the looks from
+/// `since`, when this tree did: later for a run of a repeated task after the
+/// first. The caller gives both so that a test does not depend on how soon its
+/// thread gets to run.
 pub(crate) fn measure(
     tree: &ProcessTree,
     usage: &Mutex<Usage>,
     ended: &Receiver<()>,
     started: Instant,
+    since: Instant,
 ) {
     let running = |wait| ended.recv_timeout(wait) == Err(RecvTimeoutError::Timeout);
     // A task that is over before a look can say anything is left alone.
-    if let Some(left) = SHORTEST.checked_sub(started.elapsed())
+    if let Some(left) = SHORTEST.checked_sub(since.elapsed())
         && !running(left)
     {
         return;
     }
     let mut meter = Meter::new();
-    let mut looked = started;
+    let mut looked = since;
     // The most CPU time seen, so that none is counted twice.
     let mut cpu_time = Duration::ZERO;
     // The processes of the last look, to find those that leave the group.
     let mut known = Vec::new();
-    let mut due = started + FIRST_LOOK;
+    let mut due = since + FIRST_LOOK;
     loop {
         let going = running(due.saturating_duration_since(Instant::now()));
         let now = Instant::now();
@@ -476,7 +479,7 @@ mod tests {
             let usage = &usage;
             scope.spawn(move || {
                 let started = Instant::now().checked_sub(before).unwrap();
-                measure(tree, usage, &ended, started);
+                measure(tree, usage, &ended, started, started);
                 let _ = done.send(());
             });
             meanwhile(usage);

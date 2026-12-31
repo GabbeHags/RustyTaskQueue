@@ -169,6 +169,9 @@ pub struct Spec {
     /// one, so tasks cannot wait for each other in a circle.
     #[serde(default)]
     pub after: Option<u64>,
+    /// How many times to run the command. None runs it once, without counting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<u32>,
     /// The env file as it may be shown. Only carried to the background process,
     /// which keeps it apart, as only the view of one task needs it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,6 +183,11 @@ pub struct Spec {
 }
 
 impl Spec {
+    /// How many times the command runs.
+    pub fn runs(&self) -> u32 {
+        self.repeat.map_or(1, |times| times.max(1))
+    }
+
     pub fn command_line(&self) -> String {
         self.command.join(" ")
     }

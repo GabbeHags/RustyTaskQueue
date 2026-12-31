@@ -288,6 +288,8 @@ pub struct SubmitOptions {
     pub key: Option<String>,
     /// The task that must succeed before this one starts.
     pub after: Option<u64>,
+    /// How many times to run the command.
+    pub repeat: Option<u32>,
     /// A file of variables for the command, instead of the one that would be
     /// found.
     pub env_file: Option<PathBuf>,
@@ -431,6 +433,7 @@ fn inherit(given: SubmitOptions, old: &Spec) -> SubmitOptions {
         estimator_shell,
         priority: given.priority.or(Some(old.priority)),
         after: given.after.or(old.after),
+        repeat: given.repeat.or(old.repeat),
         key: given
             .key
             .or_else(|| Some(old.key.clone()).filter(|k| *k != made)),
@@ -607,6 +610,7 @@ fn build_spec(
         resubmit_of: None,
         changed_secrets: None,
         after: options.after,
+        repeat: options.repeat,
         env_file: env.file,
         refusal,
     })
@@ -722,19 +726,23 @@ fn add(store: &Store, mut spec: Spec) -> Result<u64> {
 
 /// Hands a task to the background process.
 fn send(info: &DaemonInfo, spec: Spec) -> Result<u64> {
-    let answer = match spec.after {
-        None => ipc::call(info, Request::Submit(Box::new(spec))),
-        Some(_) => ipc::call(info, Request::SubmitAfter(Box::new(spec))).map_err(|e| {
-            // An older one drops the request without a word.
-            if e.to_string() == ipc::CLOSED {
-                e.context(
-                    "the running rtq cannot make a task wait for another; an older version \
-                     needs `rtq stop` and `rtq start`",
-                )
-            } else {
-                e
-            }
-        }),
+    // An older one drops a request it does not know without a word.
+    let unknown = |e: anyhow::Error, cannot: &str| {
+        if e.to_string() == ipc::CLOSED {
+            e.context(format!(
+                "the running rtq cannot {cannot}; an older version needs `rtq stop` and \
+                 `rtq start`"
+            ))
+        } else {
+            e
+        }
+    };
+    let answer = match (spec.repeat, spec.after) {
+        (Some(_), _) => ipc::call(info, Request::SubmitRepeat(Box::new(spec)))
+            .map_err(|e| unknown(e, "run a task several times")),
+        (None, Some(_)) => ipc::call(info, Request::SubmitAfter(Box::new(spec)))
+            .map_err(|e| unknown(e, "make a task wait for another")),
+        (None, None) => ipc::call(info, Request::Submit(Box::new(spec))),
     };
     match answer? {
         Response::Submitted(id) => Ok(id),
@@ -881,6 +889,7 @@ fn for_the_rest(old: &Spec, given: &SubmitOptions) -> SubmitOptions {
         priority: None,
         key: None,
         after: None,
+        repeat: None,
         env_file: given.env_file.clone().filter(|_| !lost.is_empty()),
         env: needed(&given.env),
         secret_env: needed(&given.secret_env),
@@ -1256,6 +1265,7 @@ mod tests {
             priority: None,
             key: None,
             after: None,
+            repeat: None,
             env_file: None,
             env: Vec::new(),
             secret_env: Vec::new(),
@@ -1645,7 +1655,7 @@ mod tests {
         let added = Arc::new(Mutex::new(Vec::new()));
         let kept = added.clone();
         serve(store, CONFIG_VERSION, move |request| match request {
-            Request::Submit(spec) | Request::SubmitAfter(spec) => {
+            Request::Submit(spec) | Request::SubmitAfter(spec) | Request::SubmitRepeat(spec) => {
                 let mut kept = kept.lock().unwrap();
                 kept.push(*spec);
                 Act::Answer(Response::Submitted(100 + kept.len() as u64))

@@ -69,6 +69,7 @@ run the real program are in `tests/cli.rs`.
 | `formats.rs` | The version of each stored file, the steps between versions and why one cannot be read |
 | `lookup.rs` | Which env file or other such file a task takes |
 | `estimator.rs` | Asking the line given with `--estimator-shell` |
+| `repeat.rs` | What the runs of a task given with `--repeat` add up to. No side effects |
 | `launch.rs` | Starting a task or an estimator: the one way to run what the user named |
 | `envfile.rs` | The format of an env file |
 | `deny.rs` | The patterns of commands that are refused |

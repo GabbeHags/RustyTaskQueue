@@ -80,6 +80,7 @@ Everything after `--` is the program and its arguments. The `--` is required.
 | `--name <title>` | A short title for the queue. Without it the command is shown |
 | `--estimate <time>` | Your guess of the run time: `45s`, `5m`, `1h30m`, or seconds |
 | `--estimator-shell "<line>"` | A [command line that says how long it will take](#asking-a-program-for-the-estimate), instead of `--estimate` |
+| `--repeat <N>` | [Run the command N times](#running-a-command-many-times) and count the runs that passed |
 | `--after <number>` | Start only once [that task has succeeded](#tasks-that-wait-for-another) |
 | `--needs cpu,gpu,disk` | What the task is heavy on. It is only shown, and does not change what runs |
 | `--priority <normal\|low>` | A `low` task [waits for the normal ones](#which-task-runs-next). Default: `normal` |
@@ -107,6 +108,27 @@ To run PowerShell, name it:
 ```powershell
 rtq run -- powershell -NoProfile -File .\build.ps1
 ```
+
+### Running a command many times
+
+To find out whether a test is flaky, run it many times:
+
+```powershell
+rtq run --repeat 50 -- cargo test the_flaky_one
+```
+
+`rtq` runs the command 50 times and goes on after a failed run. How many runs
+passed, such as `48 of 50 runs passed`, is said by `wait`, `run` and `status`,
+and shown on the web page. If any run failed, the task has failed, with the exit
+code of the first run that did.
+
+- The log has a line `rtq: run 7 of 50` before the output of each run, one that
+  says so after a run that failed, and at the end the numbers of the failed runs.
+- All runs are one task: it keeps its turn until the last has ended.
+- A task that is cancelled says how many runs passed before that. One that a
+  forced stop puts back in the queue starts again from the first run.
+- `--estimate` and `--estimator-shell` are about the whole task. What `rtq` knows
+  from earlier runs is of one run, and is counted once for each.
 
 ### Naming a program
 

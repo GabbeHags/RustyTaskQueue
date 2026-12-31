@@ -99,6 +99,10 @@ struct TaskArgs {
     /// Start only once this task has succeeded; if it does not, never run
     #[arg(long, value_name = "ID")]
     after: Option<u64>,
+    /// Run the command this many times, go on after a failed run and count the
+    /// runs that passed
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    repeat: Option<u32>,
     /// Add the variables of this file instead of those of `.rtq.env`
     #[arg(long, value_name = "PATH")]
     env_file: Option<PathBuf>,
@@ -321,6 +325,7 @@ fn options(task: TaskArgs) -> SubmitOptions {
         priority: task.priority.map(Priority::from),
         key: task.key,
         after: task.after,
+        repeat: task.repeat,
         env_file: task.env_file,
         env: task.env,
         secret_env: task.secret_env,

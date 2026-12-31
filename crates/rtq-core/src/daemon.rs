@@ -1,9 +1,10 @@
 //! The background process. It owns the queue and runs one task at a time.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::process::ExitStatus;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,7 @@ use crate::launch;
 use crate::lookup::FileCopy;
 use crate::model::{OwnEstimates, Spec, State, Stopping, Task, now_ms};
 use crate::processes::{Ask, Tracker, Tree, View};
+use crate::repeat;
 use crate::sched::{self, Snapshot};
 use crate::script::{self, Script};
 use crate::search::{self, Query};
@@ -257,11 +259,15 @@ pub(crate) fn new_task(
         sum.filter(|e| e.complete == complete)
             .map(|e| e.ms.div_ceil(1000))
     };
+    // What rtq knows is of one run. What the submitter or the estimator says is
+    // of the whole task.
+    let runs = u64::from(task.spec.runs());
+    let all = |one: Option<u64>| one.map(|secs| secs.saturating_mul(runs));
     task.own_estimates = Some(OwnEstimates {
         estimator_secs: task.spec.estimator_secs.take(),
-        history_secs: history.estimate(&task.spec.key),
-        scripts_secs: secs(true),
-        scripts_at_least_secs: secs(false),
+        history_secs: all(history.estimate(&task.spec.key)),
+        scripts_secs: all(secs(true)),
+        scripts_at_least_secs: all(secs(false)),
     });
     task
 }
@@ -932,7 +938,12 @@ impl Daemon {
         let Some(tree) = self.store.load_processes(task.id) else {
             return;
         };
-        let script = self.store.load_script(task.id);
+        // The scripts of a repeated task ran several times in the time of one
+        // task, so only its programs are learned from.
+        let script = match task.spec.repeat {
+            None => self.store.load_script(task.id),
+            Some(_) => None,
+        };
         let learned = estimate::learned(script.as_ref(), &tree, task);
         if let Err(e) = self.store.record_parts(&learned, now_ms()) {
             self.warn(&format!("cannot write history: {e:#}"));
@@ -1115,62 +1126,100 @@ impl Daemon {
 
     fn run(&self, id: u64, spec: Spec) {
         self.keep_script(id, &spec);
-        let started = start(&spec, self.store.log_path(id).as_path());
-        let (mut child, tree) = match started {
-            Ok((child, tree)) => (child, Arc::new(tree)),
-            Err(e) => {
-                // Without the reason, which may name the command. The task has it.
-                self.warn(&format!("task {id} could not start"));
-                let message = format!("could not start: {e:#}");
-                if let Ok(mut log) = File::create(self.store.log_path(id)) {
-                    let _ = writeln!(log, "rtq: {message}");
-                }
-                self.complete(id, State::Failed, None, Some(message));
-                return;
-            }
-        };
+        let times = spec.runs();
+        let mut tally = repeat::Tally::new(times);
         let processes = Arc::new(Mutex::new(Tracker::new(&spec)));
         let usage = Arc::new(Mutex::new(Usage::new()));
-        {
-            let mut core = self.core();
-            // A cancel or a forced stop may have arrived while the process
-            // started.
-            let cancelled = core.cancel_early.remove(&id);
-            if cancelled || !is_running(&core, id) {
-                tree.kill();
+        let began = Instant::now();
+        // How the last run that started ended.
+        let mut status = None;
+        for run in 1..=times {
+            let out = open_log(&self.store.log_path(id), spec.repeat, run);
+            let (mut child, tree) = match out.and_then(|out| start_into(&spec, out)) {
+                Ok((child, tree)) => (child, Arc::new(tree)),
+                Err(e) => {
+                    // Without the reason, which may name the command. The task
+                    // or its log has it.
+                    self.warn(&format!("task {id} could not start"));
+                    let message = format!("could not start: {e:#}");
+                    self.add_to_log(id, &message);
+                    if run == 1 {
+                        self.complete(id, State::Failed, None, Some(message));
+                        return;
+                    }
+                    tally.add(run, false, None);
+                    continue;
+                }
+            };
+            let before = {
+                let mut core = self.core();
+                // A cancel or a forced stop may have arrived while the process
+                // started, or since the run before.
+                let cancelled = core.cancel_early.remove(&id)
+                    || core.running.get(&id).is_some_and(|r| r.cancelled);
+                if cancelled || !is_running(&core, id) {
+                    tree.kill();
+                }
+                core.starting = None;
+                core.running.insert(
+                    id,
+                    Running {
+                        tree: tree.clone(),
+                        cancelled,
+                        ended: false,
+                        processes: processes.clone(),
+                        usage: usage.clone(),
+                    },
+                )
+            };
+            if let Some(before) = before {
+                release(before.tree);
             }
-            core.starting = None;
-            core.running.insert(
-                id,
-                Running {
-                    tree: tree.clone(),
-                    cancelled,
-                    ended: false,
-                    processes: processes.clone(),
-                    usage: usage.clone(),
-                },
-            );
+            // On a thread of its own, so that the end of the task is seen at
+            // once.
+            let watcher = {
+                let (tree, processes) = (tree.clone(), processes.clone());
+                std::thread::spawn(move || watch(&tree, &processes))
+            };
+            let (task_ended, ended) = std::sync::mpsc::channel();
+            let sampler = {
+                let (tree, usage) = (tree.clone(), usage.clone());
+                let since = Instant::now();
+                std::thread::spawn(move || usage::measure(&tree, &usage, &ended, began, since))
+            };
+            let ended_as = child.wait();
+            // Between two runs the task has not ended, so a forced stop puts it
+            // back in the queue.
+            if run == times
+                && let Some(running) = self.core().running.get_mut(&id)
+            {
+                running.ended = true;
+            }
+            drop(task_ended);
+            tree.wake();
+            let _ = watcher.join();
+            let _ = sampler.join();
+            // Once more, for what the task leaves behind.
+            look(&tree, &processes);
+            let over = {
+                let core = self.core();
+                core.running.get(&id).is_some_and(|r| r.cancelled) || !is_running(&core, id)
+            };
+            // A run that rtq ended says nothing about the command.
+            if spec.repeat.is_some() && !over {
+                let passed = ended_as.as_ref().is_ok_and(ExitStatus::success);
+                let code = ended_as.as_ref().ok().and_then(ExitStatus::code);
+                tally.add(run, passed, code);
+                if !passed {
+                    let how = code.map_or(String::new(), |code| format!(" (exit {code})"));
+                    self.add_to_log(id, &format!("run {run} of {times} failed{how}"));
+                }
+            }
+            status = Some(ended_as);
+            if over {
+                break;
+            }
         }
-        // On a thread of its own, so that the end of the task is seen at once.
-        let watcher = {
-            let (tree, processes) = (tree.clone(), processes.clone());
-            std::thread::spawn(move || watch(&tree, &processes))
-        };
-        let (task_ended, ended) = std::sync::mpsc::channel();
-        let sampler = {
-            let (tree, usage) = (tree.clone(), usage.clone());
-            std::thread::spawn(move || usage::measure(&tree, &usage, &ended, Instant::now()))
-        };
-        let status = child.wait();
-        if let Some(running) = self.core().running.get_mut(&id) {
-            running.ended = true;
-        }
-        drop(task_ended);
-        tree.wake();
-        let _ = watcher.join();
-        let _ = sampler.join();
-        // Once more, for what the task leaves behind.
-        look(&tree, &processes);
         // What was recorded is saved before the task stops being running, so
         // the page never finds neither.
         let (cancelled, state) = {
@@ -1180,29 +1229,52 @@ impl Daemon {
         };
         // A task that was put back in the queue has not run, as far as it is
         // concerned.
-        if state != Some(State::Queued) {
+        let ran = state != Some(State::Queued);
+        if ran {
             self.keep_processes(id, &processes, cancelled);
             self.keep_usage(id, &usage);
             self.keep_found(id, &spec, &processes);
         }
         let running = self.core().running.remove(&id);
-        let cancelled = running.is_some_and(|r| r.cancelled);
-        if let Ok(tree) = Arc::try_unwrap(tree) {
-            tree.release();
+        let cancelled = running.as_ref().is_some_and(|r| r.cancelled);
+        if let Some(running) = running {
+            release(running.tree);
+        }
+        let note = spec.repeat.map(|_| tally.summary());
+        if ran && spec.repeat.is_some() {
+            self.add_to_log(id, &tally.log_line());
         }
         match status {
-            Ok(status) => {
-                let code = status.code();
-                let state = if cancelled {
-                    State::Cancelled
+            Some(Ok(status)) => {
+                let (state, code) = if cancelled {
+                    (State::Cancelled, status.code())
+                } else if spec.repeat.is_some() {
+                    let state = match tally.all_passed() {
+                        true => State::Succeeded,
+                        false => State::Failed,
+                    };
+                    (state, Some(tally.code()))
                 } else if status.success() {
-                    State::Succeeded
+                    (State::Succeeded, status.code())
                 } else {
-                    State::Failed
+                    (State::Failed, status.code())
                 };
-                self.complete(id, state, code, None);
+                self.complete(id, state, code, note);
             }
-            Err(e) => self.complete(id, State::Failed, None, Some(e.to_string())),
+            Some(Err(e)) => self.complete(id, State::Failed, None, Some(e.to_string())),
+            // Every task runs at least once, or has returned above.
+            None => {}
+        }
+    }
+
+    /// Puts a line of rtq's in the log of a task, among what the task prints.
+    fn add_to_log(&self, id: u64, text: &str) {
+        let log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.store.log_path(id));
+        if let Ok(mut log) = log {
+            let _ = writeln!(log, "rtq: {text}");
         }
     }
 
@@ -1222,7 +1294,10 @@ impl Daemon {
         finish(task, state, code);
         task.note = note;
         if state == State::Succeeded {
+            // Of one run, so that the history is the same with and without
+            // `--repeat`.
             let secs = task.run_secs(now_ms()).unwrap_or(0);
+            let secs = secs.div_ceil(u64::from(task.spec.runs()));
             core.history.add(task.spec.key.clone(), secs);
             if let Err(e) = self.store.record_run(&task.spec.key, secs, now_ms()) {
                 self.warn(&format!("cannot write history: {e:#}"));
@@ -1292,13 +1367,42 @@ pub(crate) fn removed(id: u64, ended: &[u64]) -> String {
     message
 }
 
+/// The log, ready for what one run prints. A repeated task keeps the runs
+/// before, each under a line that names it.
+fn open_log(log: &std::path::Path, repeat: Option<u32>, run: u32) -> Result<File> {
+    let failed = "cannot create the log file";
+    let Some(times) = repeat else {
+        return File::create(log).context(failed);
+    };
+    if run == 1 {
+        File::create(log).context(failed)?;
+    }
+    // Appending, as a helper left by an earlier run may still write.
+    let mut out = OpenOptions::new().append(true).open(log).context(failed)?;
+    writeln!(out, "rtq: run {run} of {times}")?;
+    Ok(out)
+}
+
+/// Lets go of a tree that no thread watches any longer.
+fn release(tree: Arc<ProcessTree>) {
+    if let Ok(tree) = Arc::try_unwrap(tree) {
+        tree.release();
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn start(
     spec: &Spec,
     log: &std::path::Path,
 ) -> Result<(std::process::Child, ProcessTree)> {
+    let out = File::create(log).context("cannot create the log file")?;
+    start_into(spec, out)
+}
+
+/// Starts one run of a task, with what it prints going to `out`.
+fn start_into(spec: &Spec, out: File) -> Result<(std::process::Child, ProcessTree)> {
     let cwd = std::path::Path::new(&spec.cwd);
     let mut command = launch::command(&spec.command, spec.shell, cwd, spec.env.as_ref())?;
-    let out = File::create(log).context("cannot create the log file")?;
     command.stdout(out.try_clone()?).stderr(out);
     Ok(ProcessTree::spawn(&mut command)?)
 }
@@ -1316,7 +1420,9 @@ fn serve(daemon: Arc<Daemon>, listener: TcpListener, token: String) {
             let response = match request {
                 Request::Events { since_ms } => return stream_events(&daemon, &stream, since_ms),
                 Request::Ping => Response::Ok,
-                Request::Submit(spec) | Request::SubmitAfter(spec) => {
+                Request::Submit(spec)
+                | Request::SubmitAfter(spec)
+                | Request::SubmitRepeat(spec) => {
                     // So that a task that is saved is also said to be.
                     stopping = Some(daemon.hold());
                     daemon
@@ -2182,6 +2288,166 @@ mod tests {
         let graph = daemon.graph(id).unwrap();
         assert_eq!(graph.nodes[1].path, call.path);
         assert_eq!(graph.nodes[1].runs, 1);
+    }
+
+    /// A line that succeeds the first `passes` times it is run here, and then
+    /// exits with 3.
+    fn passing(passes: u32) -> String {
+        let mut line: String = (0..passes).map(|n| format!("mkdir run{n} || ")).collect();
+        line.push_str("exit 3");
+        line
+    }
+
+    fn repeated(mut spec: Spec, times: u32) -> Spec {
+        spec.repeat = Some(times);
+        spec
+    }
+
+    /// Runs the next task and returns it as it then is.
+    fn run_next(daemon: &Daemon) -> Task {
+        let (id, spec) = daemon.take_next().unwrap();
+        daemon.run(id, spec);
+        daemon.core().tasks[&id].clone()
+    }
+
+    fn task_log(daemon: &Daemon, id: u64) -> String {
+        std::fs::read_to_string(daemon.store.log_path(id)).unwrap()
+    }
+
+    #[test]
+    fn a_repeated_task_goes_on_after_a_failed_run_and_counts_those_that_passed() {
+        let _limit = crate::testing::time_limit();
+        let home = Home::new();
+        let daemon = home.daemon();
+        daemon.submit(repeated(home.spec(&passing(1)), 3)).unwrap();
+
+        let task = run_next(&daemon);
+        assert_eq!((task.state, task.exit_code), (State::Failed, Some(3)));
+        assert_eq!(task.note.as_deref(), Some("1 of 3 runs passed"));
+        let log = task_log(&daemon, task.id);
+        let ours: Vec<&str> = log.lines().filter(|l| l.starts_with("rtq: ")).collect();
+        assert_eq!(
+            ours,
+            [
+                "rtq: run 1 of 3",
+                "rtq: run 2 of 3",
+                "rtq: run 2 of 3 failed (exit 3)",
+                "rtq: run 3 of 3",
+                "rtq: run 3 of 3 failed (exit 3)",
+                "rtq: 1 of 3 runs passed; failed: 2, 3",
+            ]
+        );
+        assert!(daemon.core().running.is_empty());
+        // A task that failed teaches nothing.
+        assert_eq!(daemon.core().history.estimate(&task.spec.key), None);
+    }
+
+    #[test]
+    fn the_history_and_estimates_of_a_repeated_task_are_of_each_of_its_runs() {
+        let _limit = crate::testing::time_limit();
+        let home = Home::new();
+        let daemon = home.daemon();
+        let line = home.script(&sleep(1));
+        daemon.submit(repeated(home.spec(&line), 3)).unwrap();
+        let task = run_next(&daemon);
+        assert_eq!((task.state, task.exit_code), (State::Succeeded, Some(0)));
+        assert_eq!(task.note.as_deref(), Some("3 of 3 runs passed"));
+        let whole = task.run_secs(now_ms()).unwrap();
+        let one = daemon.core().history.estimate(&line).unwrap();
+        assert_eq!(one, whole.div_ceil(3));
+        // The script ran thrice, so its own time is not learned from this.
+        daemon.submit(home.spec(&line)).unwrap();
+        let next = daemon.core().tasks[&2].clone();
+        assert_eq!(next.script_estimates[0].path, task.script_estimates[0].path);
+        assert_eq!(next.own_estimates.unwrap().history_secs, Some(one));
+
+        daemon.submit(repeated(home.spec(&line), 10)).unwrap();
+        let tenfold = daemon.core().tasks[&3].clone();
+        let own = tenfold.own_estimates.unwrap();
+        assert_eq!(own.history_secs, Some(10 * one));
+        // What its programs took is of one run too.
+        let single = next.own_estimates.unwrap().scripts_secs.unwrap();
+        assert_eq!(own.scripts_secs, Some(10 * single));
+        // And so is the history that is looked up for a task that has no more.
+        let bare = Task::new(4, repeated(home.spec(&line), 10));
+        let history = daemon.core().history.clone();
+        assert_eq!(sched::expected(&bare, &history).0, Some(10 * one));
+    }
+
+    #[test]
+    fn a_run_that_cannot_start_counts_as_failed() {
+        let _limit = crate::testing::time_limit();
+        let home = Home::new();
+        let daemon = home.daemon();
+        std::fs::create_dir(home.0.join("sub")).unwrap();
+        // The first run removes the folder that the next ones are to run in.
+        let mut spec = repeated(home.spec("cd .. && rmdir sub"), 3);
+        spec.cwd = home.0.join("sub").display().to_string();
+        daemon.submit(spec).unwrap();
+        let task = run_next(&daemon);
+        assert_eq!((task.state, task.exit_code), (State::Failed, Some(1)));
+        assert_eq!(task.note.as_deref(), Some("1 of 3 runs passed"));
+        assert!(task_log(&daemon, task.id).contains("rtq: could not start: "));
+    }
+
+    #[test]
+    fn a_repeated_task_whose_first_run_cannot_start_runs_no_other() {
+        let _limit = crate::testing::time_limit();
+        let home = Home::new();
+        let daemon = home.daemon();
+        let mut spec = repeated(home.spec("rtq-no-such-program"), 3);
+        spec.shell = false;
+        daemon.submit(spec).unwrap();
+        let task = run_next(&daemon);
+        assert_eq!((task.state, task.exit_code), (State::Failed, None));
+        assert!(task.note.unwrap().starts_with("could not start: "));
+    }
+
+    /// Runs a task of three long runs on a thread, and returns once the first
+    /// has begun.
+    fn long_runs(home: &Home, daemon: &Arc<Daemon>) -> std::thread::JoinHandle<()> {
+        daemon.submit(repeated(home.spec(&sleep(30)), 3)).unwrap();
+        let (id, spec) = daemon.take_next().unwrap();
+        let runner = daemon.clone();
+        let running = std::thread::spawn(move || runner.run(id, spec));
+        while !daemon.core().running.contains_key(&id) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        running
+    }
+
+    #[test]
+    fn a_cancel_ends_a_repeated_task_with_the_runs_that_it_had() {
+        let _limit = crate::testing::time_limit();
+        let home = Home::new();
+        let daemon = home.daemon();
+        let running = long_runs(&home, &daemon);
+        daemon.cancel(1).unwrap();
+        running.join().unwrap();
+        let task = daemon.core().tasks[&1].clone();
+        assert_eq!(task.state, State::Cancelled);
+        assert_eq!(
+            task.note.as_deref(),
+            Some("0 of 0 runs passed, stopped before all 3")
+        );
+        assert!(!task_log(&daemon, 1).contains("rtq: run 2 of 3"));
+    }
+
+    #[test]
+    fn a_forced_stop_puts_a_repeated_task_back_without_a_count() {
+        let _limit = crate::testing::time_limit();
+        let home = Home::new();
+        let daemon = home.daemon();
+        let running = long_runs(&home, &daemon);
+        drop(daemon.stop(Stopping::Stop, true, false));
+        running.join().unwrap();
+        let task = daemon.core().tasks[&1].clone();
+        assert_eq!(task.state, State::Queued);
+        assert_eq!(
+            task.note.as_deref(),
+            Some("killed to stop rtq; runs again first")
+        );
+        assert!(!task_log(&daemon, 1).contains("runs passed"));
     }
 
     #[test]
@@ -3243,6 +3509,52 @@ mod properties {
             prop_assert_eq!(answer, there.then_some(secs));
             prop_assert_eq!(kept.text, there.then_some(text));
             prop_assert_eq!(kept.note.is_some(), !there);
+        }
+    }
+
+    proptest! {
+        // Each case starts up to five processes.
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        /// Whatever the number of runs and however many of them pass, the task
+        /// has run that often, counts them, and fails if one of them did.
+        #[test]
+        fn a_repeated_task_counts_its_runs(
+            (times, passes) in (1..=5u32).prop_flat_map(|times| (Just(times), 0..=times)),
+        ) {
+            let _limit = crate::testing::time_limit();
+            let home = std::env::temp_dir()
+                .join(format!("rtq-test-repeat-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            // Each run that passes takes the next folder that is not there yet.
+            let mut line: String = (0..passes).map(|n| format!("mkdir run{n} || ")).collect();
+            line.push_str("exit 3");
+
+            let daemon = tests::daemon_in(&home);
+            let spec = Spec {
+                command: vec![line],
+                shell: true,
+                cwd: home.display().to_string(),
+                repeat: Some(times),
+                ..Spec::default()
+            };
+            let id = daemon.submit(spec).unwrap();
+            let (_, spec) = daemon.take_next().unwrap();
+            daemon.run(id, spec);
+            let task = daemon.core().tasks[&id].clone();
+            let log = std::fs::read_to_string(daemon.store.log_path(id)).unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+
+            let all = passes == times;
+            prop_assert_eq!(task.state, if all { State::Succeeded } else { State::Failed });
+            prop_assert_eq!(task.exit_code, Some(if all { 0 } else { 3 }));
+            prop_assert_eq!(task.note, Some(format!("{passes} of {times} runs passed")));
+            for run in 1..=times {
+                prop_assert!(log.contains(&format!("rtq: run {run} of {times}")), "{}", log);
+                let failed = format!("rtq: run {run} of {times} failed (exit 3)");
+                prop_assert_eq!(log.contains(&failed), run > passes, "{}", log);
+            }
         }
     }
 
