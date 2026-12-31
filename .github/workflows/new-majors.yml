@@ -23,6 +23,9 @@ jobs:
     steps:
       - name: check out
         uses: actions/checkout@v7
+      # The Rust of the machine can be too old to read Cargo.toml.
+      - name: install Rust
+        uses: ./.github/actions/rust
       - name: open an issue for each new one
         env:
           GH_TOKEN: ${{ github.token }}
