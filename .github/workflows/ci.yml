@@ -25,7 +25,11 @@ permissions:
   contents: read
 
 # A new push to a pull request makes the run for the old one useless, so cancel
-# it. Each push to main has a group of its own and is never cancelled.
+# it. The run of a push to main has a group of its own and is never cancelled as
+# a whole, as `recheck` and `save caches` have to finish. Its release builds and
+# tests are: a newer push cannot leave any out while these go on, so it does them
+# all again. Each of those jobs has a group of its own for that, which only the
+# pushes to main share. `checks` then fails on the older commit.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
@@ -158,6 +162,9 @@ jobs:
   release-build-linux:
     name: release build (linux)
     needs: tested
+    concurrency:
+      group: release-build-linux-${{ github.event_name == 'push' && 'main' || github.run_id }}
+      cancel-in-progress: true
     # Runs unless the job above said to skip, so also when it fails. Not on a
     # draft, where that job does not run.
     if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' && needs.tested.outputs.only != 'Windows' && needs.tested.outputs.tests-only != 'true' }}
@@ -191,6 +198,9 @@ jobs:
   release-build-windows:
     name: release build (windows)
     needs: tested
+    concurrency:
+      group: release-build-windows-${{ github.event_name == 'push' && 'main' || github.run_id }}
+      cancel-in-progress: true
     if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' && needs.tested.outputs.only != 'Linux' && needs.tested.outputs.tests-only != 'true' }}
     runs-on: windows-latest
     timeout-minutes: 15
@@ -222,6 +232,9 @@ jobs:
   test-linux:
     name: test (linux)
     needs: tested
+    concurrency:
+      group: test-linux-${{ github.event_name == 'push' && 'main' || github.run_id }}
+      cancel-in-progress: true
     if: &if-needed ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -258,6 +271,9 @@ jobs:
   test-windows:
     name: test (windows)
     needs: tested
+    concurrency:
+      group: test-windows-${{ github.event_name == 'push' && 'main' || github.run_id }}
+      cancel-in-progress: true
     if: *if-needed
     runs-on: windows-latest
     timeout-minutes: 20
