@@ -14,6 +14,9 @@ paths=(.github/workflows .github/actions .github/scripts scripts .cargo .config 
 # about how one would be checked today.
 paths+=(':(exclude).github/workflows/release.yml' ':(exclude).github/scripts/release-version.sh')
 paths+=(':(exclude).github/workflows/new-majors.yml' ':(exclude).github/scripts/new-majors.sh')
+# Run after a push to main alone.
+paths+=(':(exclude).github/scripts/recheck.sh' ':(exclude).github/scripts/already-tested.sh')
+paths+=(':(exclude).github/scripts/before-passed.sh' ':(exclude).github/scripts/caches.sh')
 
 # Along the first parents, so that a merge commit counts as the change, and not
 # the commits it brought in.
