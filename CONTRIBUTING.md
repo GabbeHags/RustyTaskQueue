@@ -247,8 +247,8 @@ A change to documentation alone (Markdown files, `LICENSE`, `.gitignore` and
 `CODEOWNERS`) is not tested: `checks` passes once its title does. The same goes
 for the files that no build or test of a pull request uses: `release.yml`,
 `release-version.sh`, `new-majors.yml`, `new-majors.sh`, `dependabot.yml`,
-`title.sh`, `recheck.sh`, `already-tested.sh`, `before-passed.sh`, `notices.sh`
-and `.github/about.*`. A change to the last two is still checked by "licence
+`title.sh`, `recheck.sh`, `already-tested.sh`, `before-passed.sh`, `caches.sh`,
+`notices.sh` and `.github/about.*`. A change to the last two is still checked by "licence
 notices". A change only to code that one system compiles (`unix.rs`, `unix/`, `windows.rs`, `windows/`),
 with or without documentation, is checked with clippy on both systems. The
 release build, the tests and the update check run on that one alone.

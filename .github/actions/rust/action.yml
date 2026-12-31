@@ -7,6 +7,10 @@ inputs:
   save:
     description: Whether to save the toolchain when it was not in the cache.
     default: "false"
+outputs:
+  cached:
+    description: Whether the toolchain is one to cache.
+    value: ${{ steps.rust.outputs.cached }}
 runs:
   using: composite
   steps:

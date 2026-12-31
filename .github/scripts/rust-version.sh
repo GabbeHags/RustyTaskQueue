@@ -2,7 +2,8 @@
 # Usage: rust-version.sh
 #
 # Says in the outputs of its step which toolchain to install (`toolchain`),
-# whether it is one to cache (`cached`), and where rustup keeps it (`home`).
+# whether it is one to cache (`cached`), where rustup keeps it (`home`), and
+# the version of the newest release (`newest`).
 # That is `stable` when the machine holds the newest release, and otherwise the
 # version of that release: its folder does not clash with the older `stable` of
 # the machine.
@@ -37,4 +38,5 @@ fi
   echo "toolchain=$toolchain"
   echo "cached=$cached"
   echo "home=$home"
+  echo "newest=$newest"
 } >> "$GITHUB_OUTPUT"

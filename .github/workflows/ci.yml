@@ -61,6 +61,8 @@ jobs:
       tests-only: ${{ steps.code.outputs.tests-only }}
       licences: ${{ steps.code.outputs.licences }}
       rust: ${{ steps.code.outputs.rust }}
+      caches-saved: ${{ steps.caches.outputs.saved }}
+      caches-note: ${{ steps.caches.outputs.note }}
     steps:
       - name: check out
         uses: actions/checkout@v7
@@ -93,15 +95,34 @@ jobs:
           AFTER: ${{ github.sha }}
         run: .github/scripts/already-tested.sh
 
+      # Only spare the job `save caches` a start: a failure here just has it
+      # run, and does not have everything tested.
+      - name: which Rust is the newest?
+        id: rust
+        if: github.event_name == 'push'
+        continue-on-error: true
+        run: .github/scripts/rust-version.sh
+      - name: are the caches saved already?
+        id: caches
+        if: github.event_name == 'push'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NEWEST: ${{ steps.rust.outputs.newest }}
+        run: .github/scripts/caches.sh
+
   # Saves the Rust toolchain and the built dependencies that the jobs below start
   # from. A pull request can read a cache saved on main, but not one saved by
   # another pull request.
-  # The other jobs cannot save it, as most pushes to main skip them.
+  # The other jobs cannot save it, as most pushes to main skip them. Not started
+  # when the job `tested` sees that they are saved: see .github/scripts/caches.sh.
   cache:
     # GitHub adds the system to the name. An expression here would show as it is
     # written when the job is skipped.
     name: save caches
-    if: github.event_name == 'push'
+    needs: tested
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.tested.outputs.caches-saved != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -113,6 +134,7 @@ jobs:
         name: check out
         uses: actions/checkout@v7
       - name: install Rust
+        id: rust
         uses: ./.github/actions/rust
         with:
           save: true
@@ -134,6 +156,17 @@ jobs:
       - name: build for release
         if: steps.cache.outputs.cache-hit != 'true'
         run: cargo build --locked --profile ci-release
+      # An empty cache that is never restored: its name is what counts.
+      - name: write the note
+        if: needs.tested.outputs.caches-note != ''
+        run: echo saved > saved-caches
+      - name: note that they are saved
+        if: needs.tested.outputs.caches-note != ''
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: saved-caches
+          key: ${{ needs.tested.outputs.caches-note }}-${{ runner.os }}-${{ steps.rust.outputs.cached }}
 
   # The title is the line of the pull request in the changelog, and says what the
   # next version is. So this runs also when only documentation changed.
