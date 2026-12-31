@@ -101,6 +101,12 @@ fn run_passes_output_and_exit_code_through() {
     let out = rtq.run(&["run", "--shell", "echo hello from the task && exit 3"]);
     assert_eq!(out.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&out.stdout).contains("hello from the task"));
+    let said = String::from_utf8_lossy(&out.stderr);
+    let last = said.lines().last().unwrap();
+    assert!(
+        last.starts_with("rtq: task 1 failed (exit 3) after "),
+        "{said}"
+    );
     assert_eq!(rtq.state("1"), "failed");
 }
 
@@ -296,6 +302,81 @@ impl Between {
             real,
         }
     }
+}
+
+/// A reader that keeps only the end of what `wait` prints, with both streams
+/// joined, still learns how each task went.
+#[test]
+fn a_wait_ends_with_how_each_task_went() {
+    let rtq = Rtq::new("wait-verdict");
+    let succeeded = rtq.ok(&["submit", "--shell", "echo one"]);
+    let failed = rtq.ok(&["submit", "--shell", "echo two&& exit 3"]);
+    rtq.run(&["wait", &succeeded, &failed]);
+    let running = rtq.ok(&["submit", "--shell", &sleep_command(600)]);
+    let cancelled = rtq.ok(&["submit", "--shell", "echo never"]);
+    rtq.ok(&["cancel", &cancelled]);
+    rtq.ok(&["cancel", &running]);
+    rtq.until(&running, "cancelled");
+    let tasks = [
+        (succeeded, "succeeded (exit 0) after ", 0),
+        (failed, "failed (exit 3) after ", 3),
+        (cancelled, "cancelled", 125),
+    ];
+    let joined = rtq.home.join("joined");
+
+    let waited = (
+        proptest::collection::vec(0..tasks.len(), 1..6),
+        select(vec![None, Some("0"), Some("1")]),
+        any::<bool>(),
+        any::<bool>(),
+    );
+    // Each case starts a program, so fewer are tried than usual. Nowhere to keep
+    // a failing case, as above.
+    let config = ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(32)
+    };
+    TestRunner::new(config)
+        .run(&waited, |(waited, tail, follow, any)| {
+            let mut args = vec!["wait"];
+            args.extend(waited.iter().map(|&i| tasks[i].0.as_str()));
+            if let Some(lines) = tail {
+                args.extend(["--tail", lines]);
+            }
+            args.extend(follow.then_some("--follow"));
+            args.extend(any.then_some("--any"));
+            let file = std::fs::File::create(&joined).unwrap();
+            let status = rtq
+                .command(&args)
+                .stdout(file.try_clone().unwrap())
+                .stderr(file)
+                .status()
+                .unwrap();
+            let said = std::fs::read_to_string(&joined).unwrap();
+
+            // In the order given and each once; only the first with `--any`.
+            let mut told: Vec<usize> = Vec::new();
+            for &i in &waited {
+                if !told.contains(&i) {
+                    told.push(i);
+                }
+            }
+            if any {
+                told.truncate(1);
+            }
+            let lines: Vec<&str> = said.lines().collect();
+            prop_assert!(lines.len() > told.len(), "{}", said);
+            let end = &lines[lines.len() - told.len()..];
+            for (line, &i) in end.iter().zip(&told) {
+                let (id, verdict, _) = &tasks[i];
+                let start = format!("rtq: task {id} {verdict}");
+                prop_assert!(line.starts_with(&start), "{}", said);
+            }
+            let code = told.iter().map(|&i| tasks[i].2).find(|&c| c != 0);
+            prop_assert_eq!(status.code(), Some(code.unwrap_or(0)), "{}", said);
+            Ok(())
+        })
+        .unwrap();
 }
 
 /// Every pass of a wait opens new connections, and each port stays taken for a

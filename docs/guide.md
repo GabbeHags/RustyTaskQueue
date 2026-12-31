@@ -443,6 +443,23 @@ from another terminal. `run` prints it before it starts waiting. If you lost it,
 | `--follow` | Print the output while the task runs |
 | `--tail <lines>` | How many lines of output to print at the end. Default 20, `0` for none |
 
+When a task ends, `run` and `wait` say how it went, print the end of its output
+and where the full log is, and say how it went once more:
+
+```text
+rtq: task 7 failed (exit 8) after 40s
+The following tests FAILED:
+        2999 - example_test (Exit code 0xc0000409)
+Errors while running CTest
+rtq: full log: C:\Users\you\.rtq\tasks\7\output.log
+rtq: task 7 failed (exit 8) after 40s
+```
+
+So the last line is enough, also with `--tail 0`. These lines go to stderr and
+the output of the task to stdout, so join the two before cutting, as with
+`rtq wait 7 2>&1 | tail -n 1`. The exit code of that pipeline is the one of
+`tail`; the line has the one of the task.
+
 When `--timeout` passes, `rtq` says how far the task has got. For a running task
 that is how long it has run, how long it is expected to take, and the last two
 lines of its output that are not blank (none with `--tail 0`, and `--follow` has
@@ -466,8 +483,8 @@ rtq wait 7 8 9 --any
 ```
 
 With `--any`, `wait` ends as soon as one of the tasks has finished. The line
-`rtq: task 8 failed (exit 1) ...` says which, the end of its output follows, and
-the exit code is the one `rtq wait 8` would give. If several have finished
+`rtq: task 8 failed (exit 1) ...` says which, the end of its output follows, the
+line is repeated last, and the exit code is the one `rtq wait 8` would give. If several have finished
 already, it takes the first one given. Leave that number out to wait for the
 next one.
 
