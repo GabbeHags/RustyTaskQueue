@@ -48,7 +48,7 @@ while IFS= read -r file; do
     .github/dependabot.yml) ;;
     # Run after a push to main alone.
     .github/scripts/recheck.sh | .github/scripts/already-tested.sh) ;;
-    .github/scripts/before-passed.sh) ;;
+    .github/scripts/before-passed.sh | .github/scripts/caches.sh) ;;
     tests/*) tests=true ;;
     crates/*/unix.rs | crates/*/unix/*) linux=true ;;
     crates/*/windows.rs | crates/*/windows/*) windows=true ;;
