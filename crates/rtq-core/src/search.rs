@@ -520,15 +520,15 @@ fn allowed_in(word: &[char]) -> usize {
 
 /// How many times `word` is in `text` as typed, none over another.
 fn occurrences(word: &[char], text: &[char]) -> usize {
-    let (mut found, mut at) = (0, 0);
-    while let Some(part) = text.get(at..at + word.len()) {
-        if part == word {
-            found += 1;
-            at += word.len();
+    // With where the next one may start.
+    let parts = text.windows(word.len()).enumerate();
+    let (found, _) = parts.fold((0, 0), |(found, free), (at, part)| {
+        if at >= free && part == word {
+            (found + 1, at + word.len())
         } else {
-            at += 1;
+            (found, free)
         }
-    }
+    });
     found
 }
 
@@ -673,6 +673,8 @@ mod tests {
         assert_eq!(found("instalation", "installation"), 1);
         assert_eq!(found("instalaton", "installation"), 1);
         assert_eq!(found("instltn", "installation"), 0);
+        // No letter is in two places.
+        assert_eq!(found("aaaaa", "aaaaaaa"), 1);
     }
 
     #[test]
@@ -1089,6 +1091,40 @@ mod tests {
         elsewhere.spec.key = "test test".into();
         let tasks = [task(1, "tset", "make"), elsewhere];
         assert_eq!(find("test", &tasks), [1, 2]);
+    }
+
+    #[test]
+    fn exact_matches_in_the_whole_task_come_before_all_of_them() {
+        // A typo counts in what is not shown only in such a folder.
+        let hidden = |id, cwd: &str| {
+            let mut task = task(id, "", "make");
+            task.spec.worktree = Some("/tree".into());
+            task.spec.cwd = cwd.into();
+            task
+        };
+        let set = |id, value: &str| {
+            let mut task = task(id, "", "make");
+            task.spec.set_env.insert("V".into(), value.into());
+            task
+        };
+        let tasks = [
+            hidden(1, "/test/tset/tset"),
+            set(2, "test"),
+            set(3, "test test"),
+        ];
+        assert_eq!(find("test", &tasks), [3, 1, 2]);
+    }
+
+    #[test]
+    fn a_variable_a_task_was_given_counts_as_an_exact_match() {
+        let mut set = task(1, "", "make");
+        set.spec.set_env.insert("X".into(), "flavour".into());
+        let mut given = task(2, "", "make");
+        given.spec.env_names = vec!["FLAVOUR".into()];
+        given.spec.prepended = vec![("LIB".into(), "/opt".into())];
+        let tasks = [set, given];
+        assert_eq!(find("flavour", &tasks), [2, 1]);
+        assert_eq!(matching("flavour", &tasks), [2, 1]);
     }
 
     #[test]

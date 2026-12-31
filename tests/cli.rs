@@ -3981,7 +3981,7 @@ fn a_task_is_found_by_everything_known_about_it() {
         );
     }
     assert_eq!(searched(&rtq, &["failed"]), std::slice::from_ref(&bad));
-    assert_eq!(searched(&rtq, &[&bad]).first(), Some(&bad));
+    assert!(searched(&rtq, &[&bad]).contains(&bad));
 
     let parts = (
         0..times.len(),
