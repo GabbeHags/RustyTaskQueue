@@ -631,6 +631,15 @@ mod tests {
         assert!(PAGE.contains(&link), "no {link}");
     }
 
+    /// The graph says how far a task has got, so it is high up and never closed.
+    #[test]
+    fn the_script_graph_is_an_open_section_below_the_resource_use() {
+        let at = |part: &str| PAGE.find(part).unwrap_or_else(|| panic!("no {part}"));
+        let graph = at("<section id=\"task-graph\"");
+        assert!(at("<section id=\"task-usage\"") < graph);
+        assert!(graph < at("<details id=\"task-variables\""));
+    }
+
     /// A state without a color would leave its card with no left edge.
     #[test]
     fn every_state_has_a_color() {
