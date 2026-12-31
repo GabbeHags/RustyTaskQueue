@@ -312,8 +312,9 @@ it, run the checks and say what you did not verify.
 ## New major versions of dependencies
 
 Every Monday a workflow opens an issue for each crate we depend on that has a new
-major version, or a new minor one before 1.0. Closing the issue keeps it from
-being opened again for that version.
+major version, or a new minor one before 1.0. A crate has at most one open issue,
+which moves on to a still newer version, and a new issue links the closed ones.
+Closing an issue keeps it from being opened again for that version.
 
 ## Conduct
 
