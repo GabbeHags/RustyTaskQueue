@@ -7,9 +7,9 @@
 #
 # mutants.out holds what is known from earlier pushes, or does not exist:
 # previously_caught.txt, which `cargo mutants --iterate` reads, and tests.txt, the
-# test code it is true for. Both are brought up to date here. Every shard needs
-# this same previously_caught.txt, as cargo-mutants leaves out what is in it
-# before it divides the rest into shards.
+# test code and stored files it is true for. Both are brought up to date here.
+# Every shard needs this same previously_caught.txt, as cargo-mutants leaves out
+# what is in it before it divides the rest into shards.
 #
 # Needs cargo-mutants, and a checkout of a pull request merged into its base that
 # holds the parent of HEAD.
@@ -28,12 +28,14 @@ git ls-files -z 'crates/*.rs' | xargs -0 awk '
   whole || test { print FILENAME ": " $0 }
   /^}/ || /^(pub(\([a-z]+\))? )?mod [a-z_]+;/ { test = 0 }
 ' > tests.new
+# The unit tests read these too: a line with the hash and name of each.
+git ls-files -s crates/rtq-core/stored-files >> tests.new
 if [ -f "$known" ] && [ -f "$tests" ]; then
-  # New tests cannot let a mutant through that the old ones caught, but a test
-  # that is gone or different can.
+  # New tests and stored files cannot let a mutant through that the old ones
+  # caught, but one that is gone or different can.
   gone=$(diff -d "$tests" tests.new | grep -c '^<' || true)
   if [ "$gone" != 0 ]; then
-    echo "Lines of the tests that were changed or removed: $gone. Every mutant is tried again."
+    echo "Lines about the tests and stored files that were changed or removed: $gone. Every mutant is tried again."
     : > "$known"
   fi
 else
