@@ -149,7 +149,8 @@ and keeps `rtq` stopped. Run `rtq start --end-update` afterwards.
 
 On every pull request CI updates the latest release to the program of the pull
 request, on Windows and Linux, or on one of them when only its code changed, and
-`checks` needs it. The new program is the one the release build of that system
+`checks` needs it. It is left out when only the tests in `tests/` changed, as the
+program is then the same. The new program is the one the release build of that system
 made, and the check starts only when that build and the tests of the system have
 passed. The old program is used, updated with its own `rtq update`, and the new
 one used, while the check keeps its own record of which tasks should run, in
@@ -190,8 +191,8 @@ that runs on Linux.
 The mutants are counted after the tests, when a `.rs` file changed and the tests
 of at least one system passed, and each system tries its own only when its tests
 passed. So `mutants` fails when the tests of a system that has mutants to try
-did not pass, and when the tests of both fail. With no `.rs` file changed there
-is nothing to try, and it passes.
+did not pass, and when the tests of both fail. With no `.rs` file changed outside
+`tests/` there is nothing to try, and it passes.
 
 A second push to a pull request does not try the mutants again that were caught
 or did not compile before. A mutant that was missed or timed out is tried again,
@@ -251,6 +252,9 @@ and `.github/about.*`. A change to the last two is still checked by "licence
 notices". A change only to code that one system compiles (`unix.rs`, `unix/`, `windows.rs`, `windows/`),
 with or without documentation, is checked with clippy on both systems. The
 release build, the tests and the update check run on that one alone.
+A change only to the tests in `tests/` at the top of the repository, besides
+those files, is checked with clippy and the tests on both systems, with no
+release build and no update check.
 
 A push to `main` leaves tests out only when `checks` passed on what `main` was
 before it. When that commit failed, or is still being tested, the new one is

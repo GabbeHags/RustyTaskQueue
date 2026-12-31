@@ -4,8 +4,9 @@
 # and after a merge when what landed on main was already tested. A draft pull
 # request is not tested until it is marked ready. When only code for one system changed,
 # clippy still runs on both, and the release build, the tests and the update check
-# run on that system alone. When the files of CI or of cargo change on main, the
-# open pull requests have to run it again.
+# run on that system alone. When only the tests in `tests/` changed, the program is
+# not built for release or updated. When the files of CI or of cargo change on
+# main, the open pull requests have to run it again.
 # The test jobs also run clippy, and on Linux the format check, as jobs of their
 # own would spend more time starting than checking: what failed is named by the
 # step. The other checks have a job each. The name of the workflow is also the
@@ -35,9 +36,10 @@ jobs:
   # tested. A rebase merge of a branch that already contained main does that. Anything
   # less certain than either is tested. It also says when the tests of one system
   # are enough: a file in `unix.rs`, `unix/`, `windows.rs` or `windows/` is
-  # compiled for that system alone. A push to main leaves tests out only when
+  # compiled for that system alone. A change to the tests in `tests/` alone
+  # leaves the program as it was. A push to main leaves tests out only when
   # `checks` passed on what main was before it. It also says whether Rust code
-  # changed, without which there is nothing to mutate.
+  # other than those tests changed, without which there is nothing to mutate.
   tested:
     name: plan what to test
     if: ${{ !github.event.pull_request.draft }}
@@ -52,6 +54,7 @@ jobs:
       skip: ${{ steps.code.outputs.skip || steps.find.outputs.skip }}
       # The one system whose tests are needed, or nothing when both are.
       only: ${{ steps.code.outputs.only }}
+      tests-only: ${{ steps.code.outputs.tests-only }}
       licences: ${{ steps.code.outputs.licences }}
       rust: ${{ steps.code.outputs.rust }}
     steps:
@@ -150,13 +153,14 @@ jobs:
         run: .github/scripts/title.sh "$(.github/scripts/retry.sh gh api "repos/$REPO/pulls/$NUMBER" --jq .title)"
 
   # On a pull request the program is kept for the update check of its system, so
-  # that it is built once. Skipped when only code for the other system changed.
+  # that it is built once. Skipped when only code for the other system, or only
+  # the tests in `tests/`, changed.
   release-build-linux:
     name: release build (linux)
     needs: tested
     # Runs unless the job above said to skip, so also when it fails. Not on a
     # draft, where that job does not run.
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' && needs.tested.outputs.only != 'Windows' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' && needs.tested.outputs.only != 'Windows' && needs.tested.outputs.tests-only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps: &release-steps
@@ -187,7 +191,7 @@ jobs:
   release-build-windows:
     name: release build (windows)
     needs: tested
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' && needs.tested.outputs.only != 'Linux' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.tested.outputs.skip != 'true' && needs.tested.outputs.only != 'Linux' && needs.tested.outputs.tests-only != 'true' }}
     runs-on: windows-latest
     timeout-minutes: 15
     steps: *release-steps
@@ -264,7 +268,7 @@ jobs:
   # `rtq update`, and uses it before and after: see CONTRIBUTING.md. The new
   # program is the one the release build kept. Waits for the tests of its system
   # too, as the update would most likely fail when they do. So it is skipped when
-  # only code for the other system changed, like the release build.
+  # the release build is, like that build.
   update-linux:
     name: update from the latest release (linux)
     needs: [tested, release-build-linux, test-linux]
@@ -341,6 +345,7 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
           SKIP: ${{ needs.tested.outputs.skip }}
           ONLY: ${{ needs.tested.outputs.only }}
+          TESTS_ONLY: ${{ needs.tested.outputs.tests-only }}
           LICENCES: ${{ needs.tested.outputs.licences }}
         run: .github/scripts/passed.sh
 
@@ -527,7 +532,7 @@ jobs:
       - name: did every shard pass?
         run: |
           if [ "$TESTED $RUST" = "success " ]; then
-            echo "No Rust code changed, so there is nothing to mutate."
+            echo "No Rust code of the program changed, so there is nothing to mutate."
             exit 0
           fi
           test "$PLAN" = success

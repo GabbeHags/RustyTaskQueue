@@ -4,8 +4,8 @@
 # Fails, naming each one, when a job that `checks` needs did not pass. A job
 # passes by succeeding, or by being skipped when it was not needed.
 #
-# Needs RESULTS, the `needs` of the job as JSON, and SKIP, ONLY and LICENCES,
-# what the job `tested` said.
+# Needs RESULTS, the `needs` of the job as JSON, and SKIP, ONLY, TESTS_ONLY and
+# LICENCES, what the job `tested` said.
 set -euo pipefail
 
 results=$(jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<< "$RESULTS")
@@ -15,6 +15,10 @@ while read -r job result; do
   case "$job $result $ONLY" in
     "release-build-linux skipped Windows" | "update-linux skipped Windows") continue ;;
     "release-build-windows skipped Linux" | "update-windows skipped Linux") continue ;;
+  esac
+  # When only tests in tests/ changed, the program is as it was.
+  case "$job $result $TESTS_ONLY" in
+    "release-build-"*" skipped true" | "update-"*" skipped true") continue ;;
   esac
   case "$job $result" in
     "tested "*) continue ;;

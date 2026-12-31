@@ -4,7 +4,9 @@
 # Says in the outputs of its step when the tests can be left out, as only
 # documentation or files that no test uses changed (`skip`), or when those of
 # one system are enough (`only`): a file in `unix.rs`, `unix/`, `windows.rs` or
-# `windows/` is compiled for that system alone. Anything less certain than either is tested. Also says
+# `windows/` is compiled for that system alone. When only the tests in `tests/` at
+# the top changed, the program is as it was, so it is not built for release or
+# updated (`tests-only`). Anything less certain than any of these is run. Also says
 # when the licence notices of the dependencies could come out otherwise
 # (`licences`), and whether there is Rust code to mutate (`rust`).
 #
@@ -30,12 +32,10 @@ files=$(git diff --name-only --no-renames "$base" HEAD)
 if grep -qE '(^|/)Cargo\.(toml|lock)$|^\.github/(about\.(toml|hbs)|scripts/notices\.sh|workflows/ci\.yml)$' <<< "$files"; then
   echo "licences=true" >> "$GITHUB_OUTPUT"
 fi
-# git puts quotes around a name with unusual characters.
-if grep -qE '\.rs"?$' <<< "$files"; then
-  echo "rust=true" >> "$GITHUB_OUTPUT"
-fi
 linux=
 windows=
+tests=
+both=
 while IFS= read -r file; do
   case $file in
     '' | *.md | LICENSE | .gitignore | .github/CODEOWNERS) ;;
@@ -49,11 +49,28 @@ while IFS= read -r file; do
     # Run after a push to main alone.
     .github/scripts/recheck.sh | .github/scripts/already-tested.sh) ;;
     .github/scripts/before-passed.sh) ;;
+    tests/*) tests=true ;;
     crates/*/unix.rs | crates/*/unix/*) linux=true ;;
     crates/*/windows.rs | crates/*/windows/*) windows=true ;;
-    *) echo "$file is for both systems."; exit 0 ;;
+    *) echo "$file is for both systems."; both=true ;;
   esac
 done <<< "$files"
+
+# The tests in `tests/` are not mutated. git puts quotes around a name with
+# unusual characters.
+if [ -n "$both$linux$windows" ] && grep -qE '\.rs"?$' <<< "$files"; then
+  echo "rust=true" >> "$GITHUB_OUTPUT"
+fi
+[ -z "$both" ] || exit 0
+
+if [ -n "$tests" ]; then
+  # With code for one system, tests of both changed and so did the program.
+  if [ -z "$linux$windows" ]; then
+    echo "Only tests in tests/ changed."
+    echo "tests-only=true" >> "$GITHUB_OUTPUT"
+  fi
+  exit 0
+fi
 
 case "$linux $windows" in
   "true true") echo "Code for each system changed." ;;
