@@ -1082,6 +1082,12 @@ newer, such as an earlier `--dev` update.
 uses the proxy that `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` name, and trusts
 the certificates that your system trusts.
 
+An update prints a line as each of its six steps starts, such as
+`rtq: [3/6] Checking that the new rtq can read the queue`, so that a long step is
+not silent. An error is printed below the step that failed. With `--dev`, what
+`cargo` says while it builds is shown too. The program that updates is the one you
+have, so a change to these lines shows from the next update.
+
 Both update in the same way, after getting the new version:
 
 1. `rtq update` downloads the program that the release has for your system, and

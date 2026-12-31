@@ -183,17 +183,53 @@ pub enum Updated {
     Installed(String),
 }
 
+/// A step of an update, in the order they are taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Finding out what the newest version is. The caller asks GitHub for the
+    /// release before `run`, so it is the one that names this step.
+    LookUp,
+    /// Downloading or building the new program.
+    Get,
+    /// Checking that the new program can read the queue.
+    Check,
+    /// Waiting for the running task and stopping rtq.
+    Stop,
+    /// Starting the new program on a copy of the queue.
+    Try,
+    /// Putting the new program in place and starting it.
+    Install,
+}
+
+impl Step {
+    pub const COUNT: usize = Step::Install as usize + 1;
+
+    /// Which step this is, counted from 1.
+    pub fn number(self) -> usize {
+        self as usize + 1
+    }
+}
+
+/// What an update tells whoever watches it.
+#[derive(Debug, Clone, Copy)]
+pub enum Progress<'a> {
+    /// A step is about to start, so that a long one is not silent.
+    Began(Step),
+    /// These tasks are waited for before rtq stops.
+    Waiting(&'a [u64]),
+}
+
 /// Updates the program at `installed`, which says it is `version`, and leaves
-/// rtq running. `waiting` is told the tasks that are waited for.
+/// rtq running.
 pub fn run(
     system: &dyn System,
     store: &Store,
     installed: &Path,
     version: &str,
-    waiting: &mut dyn FnMut(&[u64]),
+    progress: &mut dyn FnMut(Progress),
 ) -> Result<Updated> {
     let started = Instant::now();
-    let done = steps(system, store, installed, version, waiting);
+    let done = steps(system, store, installed, version, progress);
     let took = started.elapsed().as_secs();
     match &done {
         Ok(Updated::AlreadyNewest) => note(
@@ -216,7 +252,7 @@ fn steps(
     store: &Store,
     installed: &Path,
     version: &str,
-    waiting: &mut dyn FnMut(&[u64]),
+    progress: &mut dyn FnMut(Progress),
 ) -> Result<Updated> {
     let info = |message: &str| note(store, Level::Info, message);
     let lock = File::create(store.home.join("upgrade.lock"))?;
@@ -251,6 +287,7 @@ fn steps(
             "{getting} the new version; what the build says is not kept here"
         )),
     }
+    progress(Progress::Began(Step::Get));
     let began = Instant::now();
     let new_program = system.obtain(&folder)?;
     let new_version = system.version(&new_program)?;
@@ -271,6 +308,7 @@ fn steps(
     };
     // While rtq still runs, so that a program that cannot take over the queue
     // does not stop it.
+    progress(Progress::Began(Step::Check));
     if let Err(e) = new.try_on_copy(&folder, false) {
         let _ = std::fs::remove_file(&staged);
         return Err(e);
@@ -284,7 +322,8 @@ fn steps(
         true => "asking rtq to stop",
         false => "rtq is not running",
     });
-    if let Err(e) = new.swap(&folder, waiting) {
+    progress(Progress::Began(Step::Stop));
+    if let Err(e) = new.swap(&folder, progress) {
         let _ = std::fs::remove_file(&staged);
         // The old program is in place, so things go back to how they were.
         // After a failed first start it is started in any case.
@@ -336,12 +375,12 @@ struct New<'a> {
 impl New<'_> {
     /// Stops rtq, puts the new program in place of the installed one and starts
     /// it, not yet confirmed. On an error the old program is in place.
-    fn swap(&self, folder: &Path, waiting: &mut dyn FnMut(&[u64])) -> Result<()> {
+    fn swap(&self, folder: &Path, progress: &mut dyn FnMut(Progress)) -> Result<()> {
         let info = |message: &str| note(self.store, Level::Info, message);
         let mut waiting = |ids: &[u64]| {
             let listed: Vec<String> = ids.iter().map(u64::to_string).collect();
             info(&format!("waiting for task {} to end", listed.join(", ")));
-            waiting(ids);
+            progress(Progress::Waiting(ids));
         };
         match self.system.stop(self.store, &mut waiting)? {
             Stopped::TakenBack => bail!("the stop was taken back, so the update is given up"),
@@ -352,8 +391,10 @@ impl New<'_> {
         // that stays does not keep the program from being renamed.
         client::wait_for_others(self.store)?;
         // Again, as the task that was waited for has written since.
+        progress(Progress::Began(Step::Try));
         self.try_on_copy(folder, true)?;
         info("the new program started on a copy of the queue");
+        progress(Progress::Began(Step::Install));
         let aside = replace(self.installed, self.staged)?;
         info(&format!(
             "the new program is at {}, and the old one at {}",
@@ -701,6 +742,22 @@ mod tests {
         let tried = [("new".to_string(), false), ("new".to_string(), true)];
         assert_eq!(*system.tried.borrow(), tried);
         assert_eq!(*system.started.borrow(), ["new"]);
+    }
+
+    #[test]
+    fn the_steps_of_an_update_are_numbered_in_the_order_they_are_named() {
+        let _limit = time_limit();
+        let (_folder, store, program) = installed();
+        // The caller names the first one itself.
+        let mut numbers = vec![Step::LookUp.number()];
+        run(&Fake::default(), &store, &program, OLD, &mut |progress| {
+            if let Progress::Began(step) = progress {
+                numbers.push(step.number());
+            }
+        })
+        .unwrap();
+        assert_eq!(numbers, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(Step::COUNT, 6);
     }
 
     #[test]
@@ -1350,7 +1407,25 @@ mod properties {
                 ..Fake::default()
             };
             system.running.set(running);
-            let done = run(&system, &store, &program, "0.1.0 (aaaaaaa)", &mut |_| ());
+            let mut named = Vec::new();
+            let done = run(&system, &store, &program, "0.1.0 (aaaaaaa)", &mut |progress| {
+                if let Progress::Began(step) = progress {
+                    named.push(step);
+                }
+            });
+
+            // Each step is named before its work, so the last one named is the
+            // one that failed.
+            let steps = [Step::Get, Step::Check, Step::Stop, Step::Try, Step::Install];
+            let reached = match fails {
+                _ if newest => 0,
+                Fails::Build | Fails::NewProgram => 1,
+                Fails::Check => 2,
+                Fails::Stop | Fails::TakenBack => 3,
+                Fails::CheckStopped | Fails::Trial => 4,
+                _ => 5,
+            };
+            prop_assert_eq!(&named, &steps[..reached]);
 
             let replaced = !newest && fails == Fails::Nothing;
             let failed_start = !newest && matches!(fails, Fails::Trial | Fails::Start);
