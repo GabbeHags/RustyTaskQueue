@@ -13,6 +13,7 @@ paths=(.github/workflows .github/actions .github/scripts scripts .cargo .config 
 # No check of a pull request runs these, so a change to them alone says nothing
 # about how one would be checked today.
 paths+=(':(exclude).github/workflows/release.yml' ':(exclude).github/scripts/release-version.sh')
+paths+=(':(exclude).github/workflows/new-majors.yml' ':(exclude).github/scripts/new-majors.sh')
 
 # Along the first parents, so that a merge commit counts as the change, and not
 # the commits it brought in.
