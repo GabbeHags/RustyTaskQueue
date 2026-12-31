@@ -1,0 +1,18 @@
+# Only the actions: the versions of the tools in `tool:` are not looked at.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    # "/" is the workflows alone, so the actions of this repository are named too.
+    directories:
+      - /
+      - /.github/actions/*
+    schedule:
+      interval: monthly
+    # Each merge has the other open pull requests rebase, so all come in one.
+    groups:
+      actions:
+        patterns:
+          - "*"
+    # So that the title passes `pr-title`.
+    commit-message:
+      prefix: ci
