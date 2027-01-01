@@ -30,6 +30,11 @@ pub enum Request {
     /// instead of running it once.
     SubmitRepeat(Box<Spec>),
     Cancel(u64),
+    Search {
+        typed: String,
+        regex: bool,
+        limit: usize,
+    },
     /// `id` and `more` add those tasks to the answer even when they are old.
     Snapshot {
         id: Option<u64>,
@@ -63,6 +68,7 @@ pub enum Response {
     Ok,
     Submitted(u64),
     Cancelled(String),
+    Matches(Vec<u64>),
     Snapshot(Box<Snapshot>),
     Error(String),
 }

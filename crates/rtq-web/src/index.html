@@ -576,7 +576,7 @@ let searchTimer;
 $('search').addEventListener('input', () => {
   keepSearch();
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(search, 150);
+  searchTimer = setTimeout(search, 35);
 });
 $('search-regex').addEventListener('click', () => {
   $('search-regex').setAttribute('aria-pressed', !regexOn());

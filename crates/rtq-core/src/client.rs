@@ -1027,9 +1027,29 @@ fn asked_snapshot(info: &DaemonInfo, ids: &[u64], finished: usize) -> Result<Sna
 }
 
 /// The tasks that match `query`, the closest first and at most `limit` of them,
-/// with the queue they are in. The matching is done here, on the task files, so
-/// that a long history does not have to be sent over at once.
+/// with the queue they are in. Ask for just the ids so a long history never
+/// has to be sent over at once.
 pub fn search(store: &Store, query: &Query, limit: usize) -> Result<(Snapshot, Vec<u64>)> {
+    let mut ids = matching_ids(store, query, limit);
+    let snapshot = snapshot(store, &ids, 0)?;
+    // One may have been deleted in between.
+    ids.retain(|&id| snapshot.find(id).is_some());
+    Ok((snapshot, ids))
+}
+
+fn matching_ids(store: &Store, query: &Query, limit: usize) -> Vec<u64> {
+    if let Some(info) = running_daemon(store) {
+        let (typed, regex) = query.input();
+        let request = Request::Search {
+            typed: typed.into(),
+            regex,
+            limit,
+        };
+        if let Ok(Response::Matches(ids)) = ipc::call(&info, request) {
+            return ids;
+        }
+    }
+    // No background process, one that ended, or one too old to know Search.
     let tasks = store.load_tasks();
     let kept: BTreeMap<u64, search::Kept> = tasks
         .iter()
@@ -1037,10 +1057,7 @@ pub fn search(store: &Store, query: &Query, limit: usize) -> Result<(Snapshot, V
         .collect();
     let mut ids = search::matching(query, &tasks, |id| kept.get(&id));
     ids.truncate(limit);
-    let snapshot = snapshot(store, &ids, 0)?;
-    // One may have been deleted in between.
-    ids.retain(|&id| snapshot.find(id).is_some());
-    Ok((snapshot, ids))
+    ids
 }
 
 fn ask_snapshot(
@@ -2092,6 +2109,47 @@ mod tests {
         };
         let done = resubmit(&queue.0, &old, after).unwrap();
         assert_eq!((done.id, done.chain), (101, Vec::new()));
+    }
+
+    #[test]
+    fn search_asks_the_running_queue_for_the_closest_tasks() {
+        let queue = Queue::new("search");
+        // Only the running queue has these tasks.
+        let tasks = [
+            task(1, State::Succeeded, None),
+            task(2, State::Succeeded, None),
+        ];
+        serve(&queue.0, CONFIG_VERSION, move |request| match request {
+            Request::Search {
+                typed,
+                regex: true,
+                limit: 2,
+            } if typed == "^make" => Act::Answer(Response::Matches(vec![2, 1])),
+            Request::Snapshot { id, more, .. } => {
+                let asked: Vec<_> = id.into_iter().chain(more).collect();
+                Act::Answer(Response::Snapshot(Box::new(snapshot_of(&tasks, &asked))))
+            }
+            _ => Act::HangUp,
+        });
+        let query = Query::new("^make", true).unwrap();
+        assert_eq!(search(&queue.0, &query, 2).unwrap().1, [2, 1]);
+    }
+
+    #[test]
+    fn search_reads_the_files_when_an_older_rtq_does_not_answer_search() {
+        let queue = Queue::new("older-search");
+        let mut done = task(1, State::Succeeded, None);
+        done.spec.command = vec!["make".into()];
+        queue.0.save_task(&done).unwrap();
+        serve(&queue.0, CONFIG_VERSION, move |request| match request {
+            Request::Snapshot { id: Some(1), .. } => {
+                let answer = snapshot_of(std::slice::from_ref(&done), &[1]);
+                Act::Answer(Response::Snapshot(Box::new(answer)))
+            }
+            _ => Act::HangUp,
+        });
+        let query = Query::new("make", false).unwrap();
+        assert_eq!(search(&queue.0, &query, 1).unwrap().1, [1]);
     }
 
     #[test]

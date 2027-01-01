@@ -565,6 +565,13 @@ impl Daemon {
     /// The tasks that match `query`, the closest first: at most `limit` of
     /// them, and how many there are in all.
     pub fn search(&self, query: &Query, limit: usize) -> (Vec<sched::View>, usize) {
+        let (ids, total) = self.matching_ids(query, limit);
+        let snapshot = self.snapshot(&ids, 0);
+        let found = ids.iter().filter_map(|&id| snapshot.find(id).cloned());
+        (found.collect(), total)
+    }
+
+    fn matching_ids(&self, query: &Query, limit: usize) -> (Vec<u64>, usize) {
         let unread: Vec<(u64, bool)> = {
             let core = self.core();
             let unread = core
@@ -599,9 +606,7 @@ impl Daemon {
         };
         let total = ids.len();
         ids.truncate(limit);
-        let snapshot = self.snapshot(&ids, 0);
-        let found = ids.iter().filter_map(|&id| snapshot.find(id).cloned());
-        (found.collect(), total)
+        (ids, total)
     }
 
     /// The variables of one task, apart from the snapshot: they are too many to
@@ -1414,6 +1419,13 @@ fn serve(daemon: Arc<Daemon>, listener: TcpListener, token: String) {
             let response = match request {
                 Request::Events { since_ms } => return stream_events(&daemon, &stream, since_ms),
                 Request::Ping => Response::Ok,
+                Request::Search {
+                    typed,
+                    regex,
+                    limit,
+                } => Query::new(&typed, regex).map_or_else(Response::Error, |q| {
+                    Response::Matches(daemon.matching_ids(&q, limit).0)
+                }),
                 Request::Submit(spec)
                 | Request::SubmitAfter(spec)
                 | Request::SubmitRepeat(spec) => {
@@ -2139,6 +2151,43 @@ mod tests {
         change(daemon, id, |task| task.finished_ms = Some(finished_ms));
         daemon.save(&daemon.core().tasks[&id].clone());
         std::fs::write(daemon.store.log_path(id), [b'x'; 5000]).unwrap();
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+
+        #[test]
+        fn cached_search_matches_a_fresh_read_as_the_queue_changes(
+            word in "[a-z]{5,10}",
+            regex in proptest::bool::ANY,
+            limit in 0usize..5,
+        ) {
+            let home = Home::new();
+            let daemon = home.daemon();
+            let query = Query::new(&word, regex).unwrap();
+            let check = || {
+                let fresh = crate::client::search(&daemon.store, &query, limit).unwrap().1;
+                assert_eq!(daemon.matching_ids(&query, limit).0, fresh);
+            };
+            let keep = |id, text: &str| {
+                let file = FileCopy { path: "build.env".into(), text: text.into() };
+                daemon.store.save_env_file(id, &file).unwrap();
+            };
+
+            finished(&home, &daemon, 1, 1);
+            keep(1, &word);
+            check();
+            add(&daemon, 2, State::Queued, home.spec("build"));
+            keep(2, &word);
+            add(&daemon, 3, State::Queued, home.spec(&word));
+            check();
+            keep(2, "other");
+            check();
+            home.config("keep_logs_gb = 0.000001");
+            daemon.tidy();
+            assert!(!daemon.store.task_dir(1).exists());
+            check();
+        }
     }
 
     #[test]
