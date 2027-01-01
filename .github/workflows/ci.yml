@@ -272,7 +272,7 @@ jobs:
       - *install-rust
       - *restore-cache
       - name: install cargo-about
-        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-about@0.9.3
       - name: can the licence notices be written?
@@ -302,7 +302,7 @@ jobs:
       # that failed.
       - name: install nextest
         if: ${{ needs.tested.outputs.only == '' || needs.tested.outputs.only == runner.os }}
-        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: nextest@0.9.154
       # The formatting is the same on every system, so it is checked once.
@@ -479,7 +479,7 @@ jobs:
           fetch-depth: 2
       - *install-rust
       - name: install cargo-mutants
-        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-mutants@27.1.0
       # The newest one that a run of this pull request saved, see `mutants` below:
@@ -527,7 +527,7 @@ jobs:
       - *install-rust
       - *restore-cache
       - name: install cargo-mutants and nextest
-        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-mutants@27.1.0,nextest@0.9.154
       - &known-mutants
@@ -567,7 +567,7 @@ jobs:
       - *install-rust
       - *restore-cache
       - name: install cargo-mutants and nextest
-        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-mutants@27.1.0,nextest@0.9.154
       - *known-mutants
