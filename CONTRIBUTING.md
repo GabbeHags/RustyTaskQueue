@@ -282,25 +282,26 @@ branch is deleted after the merge. Do not force-push `main`.
 Only the repository owner publishes releases, and agents only when the owner
 asks. `rtq update` installs the latest one.
 
-1. Set `version` in `Cargo.toml` to the new number, which the biggest change in
-   the pull requests merged since the latest release decides (see
-   [Pull request titles](#pull-request-titles)), run
-   `cargo build` so that `Cargo.lock` follows, and merge that into `main`. The
-   first release is the version that is there.
-2. When the checks on `main` are done, start the workflow "Release", with the
+Nobody types a version number. The workflow raises the highest version that has a
+tag by the biggest change in the titles of the pull requests merged since it (see
+[Pull request titles](#pull-request-titles)), and builds the programs with that
+number. With no title that raises it, there is nothing to release. The number in
+`Cargo.toml` on `main` is not raised for a release. Only 1.0.0 is set there by
+hand: a number higher than the one from the titles is the one released.
+
+1. When the checks on `main` are done, start the workflow "Release", with the
    "Run workflow" button under Actions or with:
 
    ```powershell
    gh workflow run release.yml
    ```
 
-3. Check that `rtq update` installs it: `rtq --version` shows the commit of the
+2. Check that `rtq update` installs it: `rtq --version` shows the commit of the
    tag.
 
 The workflow is the only way a release is made. It releases the newest commit of
-`main`, and only when the checks on `main` passed for it and its version is
-higher than every version that has a tag. It runs no tests of its own: what a
-release needs tested, `main` needs too.
+`main`, and only when the checks on `main` passed for it. It runs no tests of its
+own: what a release needs tested, `main` needs too.
 
 It builds the program for each system and attaches them, their checksums,
 `LICENSE` and `THIRD-PARTY-LICENSES.txt`, the licence notices of the
