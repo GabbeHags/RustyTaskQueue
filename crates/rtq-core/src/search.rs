@@ -39,6 +39,15 @@ struct Expression {
 }
 
 impl Query {
+    /// What the background process needs to build the same query.
+    pub(crate) fn input(&self) -> (&str, bool) {
+        match &self.0 {
+            Read::Words(typed) => (typed, false),
+            Read::Nothing => ("", true),
+            Read::Expression(expression) => (expression.anywhere.as_str(), true),
+        }
+    }
+
     /// Reads what was typed. The error says why it is no regular expression, in
     /// a few lines that point at the place.
     pub fn new(typed: &str, regex: bool) -> Result<Query, String> {
@@ -570,8 +579,9 @@ fn distances<'a>(
     // the two letters before the one at hand.
     let mut before = vec![0; word.len() + 1];
     let mut last: Vec<usize> = (0..=word.len()).collect();
+    let mut next = Vec::with_capacity(word.len() + 1);
     text.iter().enumerate().map(move |(j, &letter)| {
-        let mut next = Vec::with_capacity(word.len() + 1);
+        next.clear();
         next.push(if anywhere { 0 } else { j + 1 });
         for (i, &wanted) in word.iter().enumerate() {
             let mut least = (last[i] + usize::from(wanted != letter))
@@ -582,9 +592,9 @@ fn distances<'a>(
             }
             next.push(least);
         }
-        let distance = next[word.len()];
-        before = std::mem::replace(&mut last, next);
-        distance
+        std::mem::swap(&mut before, &mut last);
+        std::mem::swap(&mut last, &mut next);
+        last[word.len()]
     })
 }
 
