@@ -523,9 +523,10 @@ async function fillFinished(q) {
 }
 $('more').addEventListener('click', () => { showAll = !showAll; fillFinished(newest); });
 
-// The number of the newest search, so that a slow answer to an older one is
-// not shown over it.
-let searched = 0;
+// The server answers one at a time. While it works, the box itself holds
+// the newest search, so no intermediate requests queue up.
+let searching = false;
+let searchTimer;
 
 const regexOn = () => $('search-regex').getAttribute('aria-pressed') === 'true';
 // Spaces are part of a regular expression, also those at its ends.
@@ -534,13 +535,14 @@ const typed = () => regexOn() ? $('search').value : $('search').value.trim();
 async function search() {
   const query = typed();
   const regex = regexOn();
-  const mine = ++searched;
   if (!query) {
     $('results').hidden = true;
     $('lists').hidden = false;
     $('result-list').replaceChildren();
     return tie();
   }
+  if (searching) return;
+  searching = true;
   let found;
   try {
     const answer = await fetch('/api/search', {
@@ -554,9 +556,12 @@ async function search() {
     else found = await answer.json();
   } catch {
     // The status line says when rtq is not running.
-    return;
+  } finally {
+    searching = false;
   }
-  if (mine !== searched) return;
+  clearTimeout(searchTimer);
+  if (query !== typed() || regex !== regexOn()) return search();
+  if (!found) return;
   const { tasks = [], total = 0, error } = found;
   $('results-note').classList.toggle('error', !!error);
   const note = error ? error
@@ -572,7 +577,6 @@ async function search() {
 }
 
 // Not at every letter of a word typed quickly.
-let searchTimer;
 $('search').addEventListener('input', () => {
   keepSearch();
   clearTimeout(searchTimer);

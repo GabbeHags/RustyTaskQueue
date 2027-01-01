@@ -588,9 +588,10 @@ impl Daemon {
                 (id, finished, Arc::new(kept))
             })
             .collect();
-        let mut ids = {
+        // Hold the queue only long enough to take a copy. A slow match must
+        // not make another command wait to add a task.
+        let (tasks, kept, unfinished) = {
             let mut core = self.core();
-            let core = &mut *core;
             let mut unfinished = BTreeMap::new();
             for (id, finished, kept) in read {
                 if !finished {
@@ -599,11 +600,14 @@ impl Daemon {
                     core.kept.insert(id, kept);
                 }
             }
-            search::matching(query, core.tasks.values(), |id| {
-                let kept = core.kept.get(&id).or_else(|| unfinished.get(&id));
-                kept.map(Arc::as_ref)
-            })
+            let tasks = core.tasks.values().cloned().collect::<Vec<_>>();
+            (tasks, core.kept.clone(), unfinished)
         };
+        let mut ids = search::matching(query, &tasks, |id| {
+            kept.get(&id)
+                .or_else(|| unfinished.get(&id))
+                .map(Arc::as_ref)
+        });
         let total = ids.len();
         ids.truncate(limit);
         (ids, total)
@@ -2153,41 +2157,37 @@ mod tests {
         std::fs::write(daemon.store.log_path(id), [b'x'; 5000]).unwrap();
     }
 
-    proptest::proptest! {
-        #![proptest_config(proptest::test_runner::Config::with_cases(32))]
-
-        #[test]
-        fn cached_search_matches_a_fresh_read_as_the_queue_changes(
-            word in "[a-z]{5,10}",
-            regex in proptest::bool::ANY,
-            limit in 0usize..5,
-        ) {
-            let home = Home::new();
-            let daemon = home.daemon();
-            let query = Query::new(&word, regex).unwrap();
-            let check = || {
-                let fresh = crate::client::search(&daemon.store, &query, limit).unwrap().1;
-                assert_eq!(daemon.matching_ids(&query, limit).0, fresh);
+    pub(super) fn check_cached_search(word: &str, regex: bool, limit: usize) {
+        let home = Home::new();
+        let daemon = home.daemon();
+        let query = Query::new(word, regex).unwrap();
+        let check = || {
+            let fresh = crate::client::search(&daemon.store, &query, limit)
+                .unwrap()
+                .1;
+            assert_eq!(daemon.matching_ids(&query, limit).0, fresh);
+        };
+        let keep = |id, text: &str| {
+            let file = FileCopy {
+                path: "build.env".into(),
+                text: text.into(),
             };
-            let keep = |id, text: &str| {
-                let file = FileCopy { path: "build.env".into(), text: text.into() };
-                daemon.store.save_env_file(id, &file).unwrap();
-            };
+            daemon.store.save_env_file(id, &file).unwrap();
+        };
 
-            finished(&home, &daemon, 1, 1);
-            keep(1, &word);
-            check();
-            add(&daemon, 2, State::Queued, home.spec("build"));
-            keep(2, &word);
-            add(&daemon, 3, State::Queued, home.spec(&word));
-            check();
-            keep(2, "other");
-            check();
-            home.config("keep_logs_gb = 0.000001");
-            daemon.tidy();
-            assert!(!daemon.store.task_dir(1).exists());
-            check();
-        }
+        finished(&home, &daemon, 1, 1);
+        keep(1, word);
+        check();
+        add(&daemon, 2, State::Queued, home.spec("build"));
+        keep(2, word);
+        add(&daemon, 3, State::Queued, home.spec(word));
+        check();
+        keep(2, "other");
+        check();
+        home.config("keep_logs_gb = 0.000001");
+        daemon.tidy();
+        assert!(!daemon.store.task_dir(1).exists());
+        check();
     }
 
     #[test]
@@ -3162,6 +3162,23 @@ mod tests {
         std::thread::spawn(move || serve(server, listener, "token".into()));
         assert!(matches!(ipc::call(&info, Request::Ping), Ok(Response::Ok)));
 
+        // These tasks are only in memory. The files cannot answer either search.
+        for (id, line) in [(1, "lint"), (2, "build"), (3, "lint")] {
+            let task = Task::new(id, home.spec(line));
+            daemon.core().tasks.insert(id, task);
+        }
+        for (typed, regex, limit, expected) in
+            [("lint", false, 1, vec![3]), ("^bu.ld$", true, 5, vec![2])]
+        {
+            let request = Request::Search {
+                typed: typed.into(),
+                regex,
+                limit,
+            };
+            let answer = ipc::call(&info, request).unwrap();
+            assert!(matches!(answer, Response::Matches(ids) if ids == expected));
+        }
+
         let mut lines = ipc::listen(&info, None).unwrap();
         daemon.events.send(Event::new(Kind::Reordered));
         let mut line = String::new();
@@ -3544,6 +3561,19 @@ mod properties {
 
     use super::*;
     use crate::model::Priority;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn cached_search_matches_a_fresh_read_as_the_queue_changes(
+            word in "[a-z]{5,10}",
+            regex in any::<bool>(),
+            limit in 0usize..5,
+        ) {
+            tests::check_cached_search(&word, regex, limit);
+        }
+    }
 
     proptest! {
         // Each case starts a process.
