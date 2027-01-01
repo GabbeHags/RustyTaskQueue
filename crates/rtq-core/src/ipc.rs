@@ -30,6 +30,8 @@ pub enum Request {
     /// instead of running it once.
     SubmitRepeat(Box<Spec>),
     Cancel(u64),
+    /// Answered with the ids of matching tasks, closest first. If an older
+    /// background process hangs up, the command searches the files instead.
     Search {
         typed: String,
         regex: bool,
