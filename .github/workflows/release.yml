@@ -22,6 +22,7 @@ jobs:
     permissions:
       checks: read
       contents: read
+      pull-requests: read
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
@@ -55,6 +56,14 @@ jobs:
     steps:
       - *checkout
       - *install-rust
+      # Cargo.toml on main keeps an older number: the release gets its own here.
+      - name: set the version
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          sed -i "/^\[workspace\.package\]/,/^\[/s/^version = \"[^\"]*\"/version = \"$VERSION\"/" Cargo.toml
+          .github/scripts/retry.sh cargo update --workspace
       - name: cargo build
         shell: bash
         # On Windows the program then starts without the Visual C++
@@ -96,6 +105,7 @@ jobs:
     permissions:
       checks: read
       contents: write
+      pull-requests: read
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
@@ -111,7 +121,13 @@ jobs:
           merge-multiple: true
       # Again, as main, the tags and the releases may have changed since.
       - name: can this commit still be released?
+        id: again
         run: .github/scripts/release-version.sh
+      - name: stop if the version has changed since the build
+        if: steps.again.outputs.tag != needs.version.outputs.tag
+        run: |
+          echo "::error::the version to release has changed: start the workflow again"
+          exit 1
       # The files go to a draft, which is published last: a published release
       # cannot be changed, and publishing makes the tag. Making the draft is not
       # tried again: a repeat could leave two.
