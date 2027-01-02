@@ -11,7 +11,7 @@ use proptest::prelude::*;
 use proptest::sample::select;
 use tempfile::TempDir;
 
-use crate::model::{Spec, State, Task};
+use crate::model::{Env, Spec, State, Submission, Task};
 use crate::store::Store;
 
 /// The spec of a task that runs `command`, a program and its arguments. A test
@@ -31,39 +31,24 @@ pub(crate) fn shell_spec(line: &str) -> Spec {
     }
 }
 
+/// A task to be run with the environment `env`.
+pub(crate) fn with_env(spec: Spec, env: Env) -> Submission {
+    Submission {
+        env: Some(env),
+        ..Submission::from(spec)
+    }
+}
+
 /// A task in `state`, with what rtq would have filled in by then.
-pub(crate) fn task(id: u64, state: State, spec: Spec) -> Task {
-    let mut task = Task::new(id, spec);
-    set_state(&mut task, state);
+pub(crate) fn task(id: u64, state: State, submission: impl Into<Submission>) -> Task {
+    let mut task = queued(id, submission);
+    task.force_state(state);
     task
 }
 
-/// Puts a task in `state`, adds what that state needs and takes away what it
-/// cannot have. A time or exit code that the task has and may keep is kept.
-pub(crate) fn set_state(task: &mut Task, state: State) {
-    task.state = state;
-    match state {
-        State::Queued => task.set_started(None),
-        // One that was cancelled while it waited never started.
-        State::Cancelled => {}
-        _ if task.started_ms.is_none() => task.set_started(Some(task.submitted_ms)),
-        _ => {}
-    }
-    if !state.is_finished() {
-        task.finished_ms = None;
-        task.finished_at = None;
-    } else {
-        if task.finished_ms.is_none() {
-            task.set_finished(task.started_ms.unwrap_or(task.submitted_ms));
-        }
-        task.spec.forget_env();
-    }
-    task.exit_code = match state {
-        State::Succeeded => Some(0),
-        State::Failed => task.exit_code.filter(|&code| code != 0).or(Some(1)),
-        State::Cancelled => task.exit_code,
-        State::Queued | State::Running | State::Interrupted => None,
-    };
+/// A new task, as one whose state is only known when the test runs.
+pub(crate) fn queued(id: u64, submission: impl Into<Submission>) -> Task {
+    Task::new(id, submission).into()
 }
 
 /// A folder of its own for one test, removed afterwards.

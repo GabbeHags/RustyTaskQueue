@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use regex::{Regex, RegexBuilder};
 
-use crate::model::{Priority, Task, format_secs};
+use crate::model::{Asked, Priority, Task, format_secs};
 
 /// What is typed past this many characters is not searched for.
 const LONGEST_QUERY: usize = 200;
@@ -362,14 +362,14 @@ fn fields(task: &Task) -> Vec<Field> {
     let mut shown = vec![
         format!("#{}", task.id),
         spec.command_line(),
-        task.state.label().into(),
+        task.state().label().into(),
     ];
     shown.extend(spec.name.clone());
     shown.extend(spec.branch.clone());
     shown.extend(spec.worktree.clone());
 
-    shown.extend(task.exit_code.map(|code| format!("exit {code}")));
-    shown.extend(task.note.clone());
+    shown.extend(task.exit_code().map(|code| format!("exit {code}")));
+    shown.extend(task.note().map(str::to_string));
     shown.extend(spec.needs.iter().map(|need| need.label().into()));
     shown.extend(task.finished_text());
     let mut rest = vec![task.added_text(), spec.key.clone()];
@@ -380,8 +380,8 @@ fn fields(task: &Task) -> Vec<Field> {
     }
     rest.extend(task.started_text());
     // Those of a task that has yet to end change from one moment to the next.
-    if task.state.is_finished() {
-        let waited_until = task.started_ms.or(task.finished_ms);
+    if task.state().is_finished() {
+        let waited_until = task.started_ms().or(task.finished_ms());
         rest.extend(
             waited_until.map(|end| format_secs(end.saturating_sub(task.submitted_ms) / 1000)),
         );
@@ -429,11 +429,10 @@ fn fields(task: &Task) -> Vec<Field> {
 
 /// The names of the variables that the task was given.
 fn variables(task: &Task) -> impl Iterator<Item = &String> {
-    let spec = &task.spec;
-    spec.env
-        .iter()
+    task.env()
+        .into_iter()
         .flat_map(|env| env.keys())
-        .chain(&spec.env_names)
+        .chain(task.env_names())
 }
 
 /// Whether `word` is the whole name of a variable the task was given. Only as a
@@ -624,7 +623,7 @@ mod tests {
             cwd: "/home/me/app".into(),
             ..testing::spec(&words)
         };
-        Task::new(id, spec)
+        crate::testing::queued(id, spec)
     }
 
     fn chars(text: &str) -> Vec<char> {
@@ -805,7 +804,7 @@ mod tests {
     fn a_word_is_left_out_wherever_it_is_as_typed() {
         let mut one = task(1, "lint", "make");
         one.spec.set_env.insert("FLAVOUR".into(), "umami".into());
-        one.spec.env_names = vec!["CARGO_HOME".into()];
+        one.force_env_names(vec!["CARGO_HOME".into()]);
         let tasks = [one, task(2, "link", "make")];
         let kept = Kept::new(["echo zanzibar".to_string()]);
         let found = |typed: &str| super::find(typed, &tasks, |id| (id == 1).then_some(&kept));
@@ -885,16 +884,18 @@ mod tests {
         task.spec.set_env = pairs(&[("FLAVOUR", "umami"), ("HUSH", HIDDEN)]);
         task.spec.prepended = vec![("LIB".into(), "/opt/zephyr".into())];
         task.spec.changed_secrets = Some(vec!["WHISPER".into()]);
-        task.spec.env_names = vec!["CARGO_HOME".into()];
-        testing::set_state(&mut task, State::Failed);
-        task.exit_code = Some(93);
-        task.note = Some("ran out of walnuts".into());
-        task.added_at = Some("2001-02-03 04:05:06".into());
-        task.started_at = Some("2011-12-13 14:15:16".into());
-        task.finished_at = Some("2021-10-22 23:24:25".into());
+        task.force_env_names(vec!["CARGO_HOME".into()]);
+        task.force_state(State::Failed);
+        task.force_exit_code(Some(93));
+        task.force_note(Some("ran out of walnuts".into()));
         task.submitted_ms = 0;
-        task.started_ms = Some(422_000);
-        task.finished_ms = Some(1_159_000);
+        task.force_started(Some(422_000));
+        task.force_finished(1_159_000);
+        task.force_texts(
+            "2001-02-03 04:05:06",
+            "2011-12-13 14:15:16",
+            "2021-10-22 23:24:25",
+        );
         task.own_estimates = Some(OwnEstimates {
             history_secs: Some(121),
             estimator_secs: Some(181),
@@ -963,14 +964,14 @@ mod tests {
     #[test]
     fn how_long_is_searched_only_once_a_task_has_ended() {
         let mut task = full();
-        testing::set_state(&mut task, State::Running);
+        task.force_state(State::Running);
         for typed in ["7m 02s", "12m 17s"] {
             assert_eq!(find(typed, std::slice::from_ref(&task)), [0u64; 0]);
         }
         // One that never started waited until it ended.
         let mut task = full();
-        testing::set_state(&mut task, State::Cancelled);
-        task.started_ms = None;
+        task.force_state(State::Cancelled);
+        task.force_started(None);
         assert_eq!(find("19m 19s", &[task]), [7]);
     }
 
@@ -1028,7 +1029,9 @@ mod tests {
     #[test]
     fn a_variable_a_task_was_only_given_is_found_by_its_whole_name() {
         let mut waiting = task(1, "", "make");
-        waiting.spec.env = Some([("CARGO_HOME".into(), "/opt/inherited".into())].into());
+        waiting.force_env(Some(
+            [("CARGO_HOME".into(), "/opt/inherited".into())].into(),
+        ));
         let tasks = [waiting];
         assert_eq!(find("Cargo_Home", &tasks), [1]);
         for typed in ["cargo", "cargo_hom", "inherited"] {
@@ -1036,7 +1039,7 @@ mod tests {
         }
         // Also once only its names are left.
         let mut ended = tasks[0].clone();
-        ended.spec.forget_env();
+        ended.force_state(State::Succeeded);
         assert_eq!(find("cargo_home", &[ended]), [1]);
     }
 
@@ -1130,7 +1133,7 @@ mod tests {
         let mut set = task(1, "", "make");
         set.spec.set_env.insert("X".into(), "flavour".into());
         let mut given = task(2, "", "make");
-        given.spec.env_names = vec!["FLAVOUR".into()];
+        given.force_env_names(vec!["FLAVOUR".into()]);
         given.spec.prepended = vec![("LIB".into(), "/opt".into())];
         let tasks = [set, given];
         assert_eq!(find("flavour", &tasks), [2, 1]);
@@ -1157,7 +1160,7 @@ mod tests {
     fn a_variable_set_for_a_task_is_counted_once() {
         let mut set = task(1, "", "make");
         set.spec.set_env.insert("FLAVOUR".into(), "umami".into());
-        set.spec.env_names = vec!["FLAVOUR".into()];
+        set.force_env_names(vec!["FLAVOUR".into()]);
         let mut other = task(2, "", "make");
         other.spec.set_env.insert("FLAVOUR".into(), "salt".into());
         let tasks = [set, other];
@@ -1202,7 +1205,7 @@ mod tests {
     #[test]
     fn an_expression_takes_no_notice_of_the_case_of_any_letter() {
         let mut noted = task(2, "x", "make");
-        noted.note = Some("ÄNGEN ÄR ÖPPEN".into());
+        noted.force_note(Some("ÄNGEN ÄR ÖPPEN".into()));
         let tasks = [task(1, "Åke Bygger", "make"), noted];
         assert_eq!(matching("åKE b", &tasks), [1]);
         assert_eq!(matching(r"\bäNGEN\b \w+ öppen", &tasks), [2]);
@@ -1253,7 +1256,9 @@ mod tests {
     #[test]
     fn an_expression_finds_an_inherited_variable_only_by_its_whole_name() {
         let mut waiting = task(1, "", "make");
-        waiting.spec.env = Some([("CARGO_HOME".into(), "/opt/inherited".into())].into());
+        waiting.force_env(Some(
+            [("CARGO_HOME".into(), "/opt/inherited".into())].into(),
+        ));
         let tasks = [waiting];
         assert_eq!(matching("cargo.home", &tasks), [1]);
         for pattern in ["cargo", "argo_home", "inherited"] {
@@ -1317,7 +1322,7 @@ mod properties {
             name: Some(name.into()),
             ..testing::spec(&["make"])
         };
-        Task::new(id, spec)
+        crate::testing::queued(id, spec)
     }
 
     /// A name of one to four words, long enough that one typo leaves enough of it.
@@ -1510,7 +1515,7 @@ mod properties {
             to in prop::sample::select(vec![4usize, 7, 10, 13, 16, 19]),
         ) {
             let mut task = task(id, "x");
-            task.added_at = Some(date_text(ms));
+            task.force_texts(&date_text(ms), "", "");
             let tasks = [task];
             prop_assert_eq!(find(&id.to_string(), &tasks), [id]);
             if from < to {
@@ -1529,7 +1534,7 @@ mod properties {
             typed[at] = 'ж';
             let typed: String = typed.into_iter().collect();
             let mut shown = task(1, "x");
-            shown.note = Some(text.clone());
+            shown.force_note(Some(text.clone()));
             let mut unshown = task(2, "y");
             unshown.spec.set_env.insert("GREEK".into(), text);
             prop_assert_eq!(find(&typed, &[shown, unshown]), [1], "{}", typed);

@@ -8,7 +8,7 @@ use std::path::Path;
 
 use crate::calls;
 use crate::graph::{self, Graph, Node, Progress, Span};
-use crate::model::{Spec, State, Task};
+use crate::model::{Asked, Spec, State, Task};
 use crate::platform::SHELL_DIALECT;
 use crate::processes::Tree;
 use crate::programs::{self, Line, Program, Progressed, Ran, Source, Word};
@@ -217,16 +217,16 @@ pub(crate) fn one(spec: &Spec) -> Script {
 /// be told from the processes.
 pub(crate) fn one_box(task: &Task, tree: Option<&Tree>, now: u64) -> Graph {
     let script = one(&task.spec);
-    let state = match task.state {
+    let state = match task.state() {
         State::Queued => Progress::NotStarted,
         State::Running => Progress::Running,
-        _ if task.started_ms.is_some() => Progress::Done,
+        _ if task.started_ms().is_some() => Progress::Done,
         _ => Progress::Skipped,
     };
     let ran_ms = task
-        .started_ms
-        .map(|start| task.finished_ms.unwrap_or(now).saturating_sub(start));
-    let runs = u32::from(task.started_ms.is_some());
+        .started_ms()
+        .map(|start| task.finished_ms().unwrap_or(now).saturating_sub(start));
+    let runs = u32::from(task.started_ms().is_some());
     let node = Node {
         state,
         runs,
@@ -286,14 +286,14 @@ pub(crate) struct Step {
 /// the copy kept when the task started; without one they are read from disk
 /// only while `live`, as later they may hold something else.
 pub(crate) fn read(
-    spec: &Spec,
+    asked: &impl Asked,
     commands: &[String],
     dialect: Dialect,
     kept: Option<Script>,
     live: bool,
 ) -> (Script, Vec<Step>) {
-    let path = path(spec, dialect);
-    let mut ctx = script::context(spec);
+    let path = path(asked.spec(), dialect);
+    let mut ctx = script::context(asked);
     let mut calls = Vec::new();
     let mut steps = Vec::new();
     for written in commands {
@@ -568,9 +568,10 @@ mod tests {
     use super::Progress::{Done, NotStarted, Running, Skipped, Unknown};
     use super::*;
     use crate::graph::Graph;
-    use crate::model::{State, Task};
+    use crate::model::State;
+    use crate::model::Submission;
     use crate::processes::{Entry, Tree};
-    use crate::testing::{self, Folder};
+    use crate::testing::Folder;
 
     fn steps(line: &str, dialect: Dialect) -> Vec<String> {
         match parse(line, dialect) {
@@ -731,7 +732,7 @@ mod tests {
 
     #[test]
     fn one_command_is_one_box_that_is_the_task() {
-        let mut task = Task::new(
+        let mut task = crate::testing::queued(
             1,
             Spec {
                 command: vec!["cargo".into(), "clippy".into()],
@@ -745,9 +746,11 @@ mod tests {
             (State::Failed, Some(2), Done, Some(3)),
             (State::Cancelled, None, Skipped, None),
         ] {
-            testing::set_state(&mut task, state);
-            task.started_ms = started;
-            task.finished_ms = state.is_finished().then_some(5);
+            task.force_state(state);
+            task.force_started(started);
+            if state.is_finished() {
+                task.force_finished(5);
+            }
             let graph = one_box(&task, None, 10);
             let command = &graph.programs[0];
             assert_eq!(command.written, "cargo clippy");
@@ -798,7 +801,8 @@ mod tests {
             ..Spec::default()
         };
         let commands = ["sh a.sh".to_string(), "make".to_string()];
-        let read = |dialect, kept, live| read(&spec, &commands, dialect, kept, live).0;
+        let asked = Submission::from(spec);
+        let read = |dialect, kept, live| read(&asked, &commands, dialect, kept, live).0;
         let live = read(Dialect::Sh, None, true);
         assert!(live.path.ends_with("chain.sh"));
         assert!(read(Dialect::Cmd, None, true).path.ends_with("chain.cmd"));
@@ -825,14 +829,14 @@ mod tests {
             cwd: "w".into(),
             ..Spec::default()
         };
-        let (script, _) = read(&spec, &commands, Dialect::Sh, None, true);
+        let (script, _) = read(&Submission::from(spec), &commands, Dialect::Sh, None, true);
         assert_eq!(script.calls[0].path, "a.sh");
     }
 
     #[test]
     fn a_process_fits_a_line_by_its_name_and_arguments() {
         let commands = ["make x".to_string(), "make".to_string()];
-        let (_, steps) = read(&Spec::default(), &commands, Dialect::Sh, None, false);
+        let (_, steps) = read(&Submission::default(), &commands, Dialect::Sh, None, false);
         let line = &steps[0].lines[0];
         let fits = |words: &[&str]| {
             let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
@@ -866,7 +870,7 @@ mod tests {
         processes: &[(usize, &str, u64, Option<u64>)],
         state: State,
     ) -> Graph {
-        let mut task = Task::new(
+        let mut task = crate::testing::queued(
             1,
             Spec {
                 command: vec!["sh".into(), "-c".into(), line.into()],
@@ -874,9 +878,13 @@ mod tests {
                 ..Spec::default()
             },
         );
-        testing::set_state(&mut task, state);
-        task.started_ms = (state != State::Queued).then_some(0);
-        task.finished_ms = state.is_finished().then_some(1000);
+        task.force_state(state);
+        if state != State::Queued {
+            task.force_started(Some(0));
+        }
+        if state.is_finished() {
+            task.force_finished(1000);
+        }
         let entry = |parent, command: &str, started_ms, ended_ms| Entry {
             pid: 1,
             parent,
@@ -886,7 +894,7 @@ mod tests {
             ended_ms,
             left_running: false,
         };
-        let shell = entry(None, "sh -c", 0, task.finished_ms);
+        let shell = entry(None, "sh -c", 0, task.finished_ms());
         let below = processes
             .iter()
             .map(|&(parent, command, start, end)| entry(Some(parent), command, start, end));
@@ -897,12 +905,12 @@ mod tests {
         let Some((Parsed::Steps(commands), dialect)) = of_task(&task.spec) else {
             panic!("no chain: {line}");
         };
-        let (mut kept, _) = read(&task.spec, &commands, dialect, None, false);
+        let (mut kept, _) = read(&task, &commands, dialect, None, false);
         for call in &mut kept.calls {
             let found = scripts.iter().find(|s| call.path.ends_with(s.0));
             call.text = found.map(|s| s.1.to_string());
         }
-        let (script, steps) = read(&task.spec, &commands, dialect, Some(kept), false);
+        let (script, steps) = read(&task, &commands, dialect, Some(kept), false);
         graph::build_chain(&script, &steps, Some(&tree), &task, 1000)
     }
 
@@ -1050,7 +1058,7 @@ mod properties {
 
     use super::tests::graph;
     use super::{Parsed, Progress, parse, read, warning};
-    use crate::model::{Spec, State, Task};
+    use crate::model::{Spec, State};
     use crate::script::Dialect;
     use crate::testing::Folder;
 
@@ -1098,8 +1106,8 @@ mod properties {
                 cwd: folder.path().display().to_string(),
                 ..Spec::default()
             };
-            let (script, steps) = read(&spec, &commands, dialect, None, true);
-            let task = Task::new(1, spec);
+            let task = crate::testing::queued(1, spec);
+            let (script, steps) = read(&task, &commands, dialect, None, true);
             let graph = crate::graph::build_chain(&script, &steps, None, &task, 1);
             let lines: Vec<&str> = script.text.as_deref().unwrap().split('\n').collect();
             for shown in graph.programs.iter().filter(|p| p.script == 0) {

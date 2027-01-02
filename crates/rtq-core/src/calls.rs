@@ -452,7 +452,7 @@ mod tests {
             cwd: folder.path().display().to_string(),
             ..testing::spec(command)
         };
-        script::read(&spec, as_now).unwrap()
+        script::read(&crate::model::Submission::from(spec.clone()), as_now).unwrap()
     }
 
     /// Each script below the first, indented by its depth, by file name, and
@@ -925,7 +925,7 @@ mod properties {
                 cwd: folder.path().display().to_string(),
                 ..Spec::default()
             };
-            let read = tree(&job, script::context(&spec), false);
+            let read = tree(&job, script::context(&crate::model::Submission::from(spec.clone())), false);
             let found: Vec<(String, Vec<usize>)> = read
                 .calls
                 .iter()

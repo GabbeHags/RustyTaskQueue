@@ -203,10 +203,10 @@ mod tests {
             folder.write(file, "echo built");
         }
         let job = folder.write("job.cmd", lines);
-        let ctx = script::context(&Spec {
+        let ctx = script::context(&crate::model::Submission::from(Spec {
             cwd: folder.path().display().to_string(),
             ..Spec::default()
-        });
+        }));
         let mut script = calls::tree(&job, ctx.clone(), false);
         let found = find(&script, &ran(commands), &ctx);
         apply(&mut script, &found);
@@ -278,10 +278,10 @@ mod tests {
         let folders_of = |lines: &str| {
             let folder = Folder::new();
             let job = folder.write("job.cmd", lines);
-            let ctx = script::context(&Spec {
+            let ctx = script::context(&crate::model::Submission::from(Spec {
                 cwd: folder.path().display().to_string(),
                 ..Spec::default()
-            });
+            }));
             folders(&Script::read(&job), &ctx).0.len()
         };
         assert_eq!(folders_of("cd .\ncd ."), 1);
@@ -301,10 +301,10 @@ mod tests {
             folder.write("inner.cmd", "echo inner");
             folder.write("tool.cmd", "call inner.cmd");
             let job = folder.write("job.cmd", &lines);
-            let ctx = script::context(&Spec {
+            let ctx = script::context(&crate::model::Submission::from(Spec {
                 cwd: folder.path().display().to_string(),
                 ..Spec::default()
-            });
+            }));
             let script = calls::tree(&job, ctx.clone(), false);
             let found = find(&script, &ran(&["cmd /c tool.cmd"]), &ctx);
             let inner = &found["%NAME%.cmd"].calls[0];
@@ -328,7 +328,7 @@ mod properties {
     use super::{apply, find};
     use crate::calls;
     use crate::graph::{self, Progress};
-    use crate::model::{Spec, State, Task};
+    use crate::model::{Spec, State};
     use crate::processes::{Entry, Tree};
     use crate::script;
     use crate::testing::Folder;
@@ -361,13 +361,14 @@ mod properties {
             lines.push_str("cmd /c tool.cmd\n");
             let job = folder.write("job.cmd", &lines);
 
-            let mut task = Task::new(1, Spec {
+            let mut task = crate::testing::queued(1, Spec {
                 command: vec!["cmd".into(), "/c".into(), "job.cmd".into()],
                 cwd: folder.path().display().to_string(),
                 ..Spec::default()
             });
-            (task.state, task.started_ms, task.finished_ms) =
-                (State::Succeeded, Some(0), Some(100));
+            task.force_state(State::Succeeded);
+            task.force_started(Some(0));
+            task.force_finished(100);
             let entry = |parent, command: &str, at: u64| Entry {
                 pid: 1,
                 parent,
@@ -381,7 +382,7 @@ mod properties {
             processes.extend((0..runs).map(|i| entry(Some(0), "cmd /c tool.cmd", 10 * (i + 1))));
             let tree = Tree { processes, ..Tree::default() };
 
-            let ctx = script::context(&task.spec);
+            let ctx = script::context(&task);
             let mut script = calls::tree(&job, ctx.clone(), false);
             let found = find(&script, &tree, &ctx);
             apply(&mut script, &found);

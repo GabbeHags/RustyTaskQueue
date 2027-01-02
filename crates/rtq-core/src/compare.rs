@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use similar::{ChangeTag, TextDiff};
 
-use crate::model::{HIDDEN, Spec, Task, format_secs};
+use crate::model::{Asked, HIDDEN, Spec, Task, format_secs};
 use crate::platform::name_key;
 use crate::script::Script;
 
@@ -123,8 +123,9 @@ fn asked(old: &Spec, new: &Spec, same_after: bool) -> Vec<Row> {
 
 /// Each variable of a task by `name_key`, with its name and what may be shown of it.
 /// An inherited value is never shown, only that the task had the variable.
-fn variables_of(spec: &Spec) -> BTreeMap<String, (String, String)> {
-    let mut all: BTreeMap<String, (String, String)> = spec
+fn variables_of(asked: &impl Asked) -> BTreeMap<String, (String, String)> {
+    let spec = asked.spec();
+    let mut all: BTreeMap<String, (String, String)> = asked
         .environment()
         .into_iter()
         .map(|(name, _)| (name_key(&name), (name, "inherited".to_string())))
@@ -147,9 +148,10 @@ fn variables_of(spec: &Spec) -> BTreeMap<String, (String, String)> {
     all
 }
 
-fn variables(old: &Spec, new: &Spec, notes: &mut Vec<String>) -> Vec<Row> {
+fn variables(old: &impl Asked, new: &impl Asked, notes: &mut Vec<String>) -> Vec<Row> {
     let (before, after) = (variables_of(old), variables_of(new));
     let changed: Option<BTreeSet<String>> = new
+        .spec()
         .changed_secrets
         .as_ref()
         .map(|names| names.iter().map(|n| name_key(n)).collect());
@@ -199,8 +201,8 @@ fn variables(old: &Spec, new: &Spec, notes: &mut Vec<String>) -> Vec<Row> {
 fn went(old: &Compared, new: &Compared) -> Vec<Row> {
     let both = |name, of: &dyn Fn(&Compared) -> Option<String>| row(name, of(old), of(new));
     let mut rows = vec![
-        both("State", &|c| Some(c.task.state.label().to_string())),
-        both("Exit code", &|c| c.task.exit_code.map(|x| x.to_string())),
+        both("State", &|c| Some(c.task.state().label().to_string())),
+        both("Exit code", &|c| c.task.exit_code().map(|x| x.to_string())),
         both("Waited", &|c| Some(format_secs(c.waited_secs))),
         both("Ran", &|c| c.run_secs.map(format_secs)),
     ];
@@ -295,7 +297,7 @@ fn scripts(old: Option<&Script>, new: Option<&Script>) -> Vec<ScriptDiff> {
 /// task that the old one waited for.
 pub fn compare(old: &Compared, new: &Compared, same_after: bool) -> Comparison {
     let mut notes = Vec::new();
-    let variables = variables(&old.task.spec, &new.task.spec, &mut notes);
+    let variables = variables(old.task, new.task, &mut notes);
     Comparison {
         asked: asked(&old.task.spec, &new.task.spec, same_after),
         variables,
@@ -308,6 +310,7 @@ pub fn compare(old: &Compared, new: &Compared, same_after: bool) -> Comparison {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Submission;
     use crate::testing::spec;
 
     fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -332,22 +335,28 @@ mod tests {
 
     #[test]
     fn variables_show_what_was_added_removed_and_changed() {
-        let old = Spec {
+        let old = Submission {
+            spec: Spec {
+                set_env: map(&[("A", "1"), ("SAME_TOKEN", HIDDEN), ("NEW_TOKEN", HIDDEN)]),
+                ..Spec::default()
+            },
+            env: None,
             env_names: ["A", "GONE", "KEPT", "SAME_TOKEN", "NEW_TOKEN"]
                 .map(String::from)
                 .to_vec(),
-            set_env: map(&[("A", "1"), ("SAME_TOKEN", HIDDEN), ("NEW_TOKEN", HIDDEN)]),
-            ..Spec::default()
         };
-        let mut new = Spec {
+        let mut new = Submission {
+            spec: Spec {
+                set_env: map(&[("A", "2"), ("SAME_TOKEN", HIDDEN), ("NEW_TOKEN", HIDDEN)]),
+                changed_secrets: Some(vec!["NEW_TOKEN".into()]),
+                ..Spec::default()
+            },
+            env: None,
             env_names: ["A", "ADDED", "KEPT", "SAME_TOKEN", "NEW_TOKEN"]
                 .map(String::from)
                 .to_vec(),
-            set_env: map(&[("A", "2"), ("SAME_TOKEN", HIDDEN), ("NEW_TOKEN", HIDDEN)]),
-            changed_secrets: Some(vec!["NEW_TOKEN".into()]),
-            ..Spec::default()
         };
-        let differing = |new: &Spec, notes: &mut Vec<String>| {
+        let differing = |new: &Submission, notes: &mut Vec<String>| {
             variables(&old, new, notes)
                 .into_iter()
                 .filter(|r| r.differs)
@@ -372,7 +381,7 @@ mod tests {
         assert_eq!(notes.len(), 1, "{notes:?}");
 
         // Nothing is claimed when the old values were gone.
-        new.changed_secrets = None;
+        new.spec.changed_secrets = None;
         notes.clear();
         assert_eq!(differing(&new, &mut notes).len(), 3);
         assert!(
@@ -422,14 +431,14 @@ mod tests {
 
     #[test]
     fn a_comparison_keeps_what_only_one_task_has() {
-        let old = Task::new(
+        let old = crate::testing::queued(
             1,
             Spec {
                 branch: Some("main".into()),
                 ..spec(&["make", "test"])
             },
         );
-        let mut new = Task::new(
+        let mut new = crate::testing::queued(
             2,
             Spec {
                 shell: true,
@@ -437,7 +446,8 @@ mod tests {
                 ..spec(&["make", "all"])
             },
         );
-        new.exit_code = Some(3);
+        new.force_state(crate::model::State::Failed);
+        new.force_exit_code(Some(3));
         let comparison = compare(&compared(&old, Some(5)), &compared(&new, None), false);
 
         let asked = &comparison.asked;
@@ -507,6 +517,7 @@ mod tests {
 
 #[cfg(test)]
 mod properties {
+    use crate::model::Submission;
     use proptest::prelude::*;
     use proptest::sample::select;
 
@@ -534,7 +545,7 @@ mod properties {
         ]
     }
 
-    fn spec() -> impl Strategy<Value = Spec> {
+    fn spec() -> impl Strategy<Value = Submission> {
         let command = (
             proptest::collection::vec(text(), 0..4),
             any::<bool>(),
@@ -565,7 +576,7 @@ mod properties {
             let (command, shell, cwd, name, branch) = command;
             let (needs, estimate_secs, estimator_shell, priority, after) = asked;
             let (env, env_names, set_env, prepended, changed_secrets) = environment;
-            Spec {
+            let spec = Spec {
                 command,
                 shell,
                 cwd,
@@ -576,12 +587,15 @@ mod properties {
                 estimator_shell,
                 priority,
                 after,
-                env,
-                env_names,
                 set_env,
                 prepended,
                 changed_secrets,
                 ..Spec::default()
+            };
+            Submission {
+                spec,
+                env,
+                env_names,
             }
         })
     }
@@ -600,7 +614,7 @@ mod properties {
                 let mut task = testing::task(id, state, spec);
                 // Only a task that failed can have ended with any code.
                 if state == State::Failed {
-                    task.exit_code = exit_code;
+                    task.force_exit_code(exit_code);
                 }
                 task
             },

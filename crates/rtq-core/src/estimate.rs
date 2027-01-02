@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use crate::graph::{self, Progress};
-use crate::model::{ProgramEstimate, ScriptEstimate, Spec, Task};
+use crate::model::{Asked, ProgramEstimate, ScriptEstimate, Spec, Task};
 use crate::processes::Tree;
 use crate::programs::{self, Source, Word};
 use crate::project::{self, Project};
@@ -86,9 +86,9 @@ fn drop_random(text: &str) -> String {
 /// What every script of a task is expected to take, the task's own first. A
 /// script that calls none and ran before takes what it took; any other takes
 /// what its programs and the scripts it calls take.
-pub(crate) fn scripts(script: &Script, spec: &Spec, parts: &History) -> Vec<ScriptEstimate> {
-    let keys = Keys::new(spec);
-    let outline = graph::outline(script, &script::context(spec));
+pub(crate) fn scripts(script: &Script, asked: &impl Asked, parts: &History) -> Vec<ScriptEstimate> {
+    let keys = Keys::new(asked.spec());
+    let outline = graph::outline(script, &script::context(asked));
     let known: Vec<Option<u64>> = (outline.files.iter())
         .map(|file| parts.estimate(&keys.script(&file.path, file.text.as_deref())))
         .collect();
@@ -107,9 +107,13 @@ pub(crate) fn scripts(script: &Script, spec: &Spec, parts: &History) -> Vec<Scri
 
 /// What each program line of the scripts of a task is expected to take: what
 /// the same command line took before.
-pub(crate) fn programs(script: &Script, spec: &Spec, parts: &History) -> Vec<ProgramEstimate> {
-    let keys = Keys::new(spec);
-    let ctx = script::context(spec);
+pub(crate) fn programs(
+    script: &Script,
+    asked: &impl Asked,
+    parts: &History,
+) -> Vec<ProgramEstimate> {
+    let keys = Keys::new(asked.spec());
+    let ctx = script::context(asked);
     let outline = graph::outline(script, &ctx);
     let sources: Vec<Source> = (outline.files.iter())
         .map(|file| Source {
@@ -192,16 +196,16 @@ fn total(
 /// key with milliseconds, or with how many times a script ran.
 pub(crate) fn learned(script: Option<&Script>, tree: &Tree, task: &Task) -> Vec<(String, u64)> {
     let keys = Keys::new(&task.spec);
-    let mut learned: Vec<(String, u64)> = graph::programs(tree, &script::context(&task.spec))
+    let mut learned: Vec<(String, u64)> = graph::programs(tree, &script::context(task))
         .into_iter()
         .map(|(words, ms)| (keys.program(&words), ms))
         .collect();
     let Some(script) = script else {
         return learned;
     };
-    let finished = task.finished_ms.unwrap_or_default();
+    let finished = task.finished_ms().unwrap_or_default();
     let graph = graph::build(script, Some(tree), task, finished);
-    let outline = graph::outline(script, &script::context(&task.spec));
+    let outline = graph::outline(script, &script::context(task));
     for (place, (node, file)) in graph.nodes.iter().zip(&outline.files).enumerate() {
         let key = keys.script(&file.path, file.text.as_deref());
         let runs = u64::from(node.runs);
@@ -246,6 +250,10 @@ mod tests {
         }
     }
 
+    fn asked() -> crate::model::Submission {
+        spec().into()
+    }
+
     fn history(times: &[(String, u64)]) -> History {
         History::from_runs(times.iter().cloned())
     }
@@ -277,14 +285,14 @@ mod tests {
             (program("cargo test"), 20),
             (program("lint"), 5),
         ]);
-        let found = scripts(&job("w/a.cmd"), &spec(), &times);
+        let found = scripts(&job("w/a.cmd"), &asked(), &times);
         assert_eq!(shown(&found), [(35, true), (30, true), (0, true)]);
     }
 
     #[test]
     fn a_script_with_an_unknown_part_is_only_at_least_so_long() {
         let times = history(&[(program("cargo build"), 10)]);
-        let found = scripts(&job("w/a.cmd"), &spec(), &times);
+        let found = scripts(&job("w/a.cmd"), &asked(), &times);
         assert_eq!(shown(&found), [(10, false), (10, false), (0, true)]);
     }
 
@@ -298,13 +306,13 @@ mod tests {
             (program("cargo build"), 10),
             (program("lint"), 5),
         ]);
-        let found = scripts(&job("w/a.cmd"), &spec(), &times);
+        let found = scripts(&job("w/a.cmd"), &asked(), &times);
         assert_eq!(shown(&found), [(105, true), (100, true), (0, true)]);
         // As often as it usually runs.
         let times = history(&[(own.clone(), 100), (runs_of(&own), 3), (program("lint"), 5)]);
-        assert_eq!(scripts(&job("w/a.cmd"), &spec(), &times)[0].ms, 305);
+        assert_eq!(scripts(&job("w/a.cmd"), &asked(), &times)[0].ms, 305);
         let times = history(&[(runs_of(&own), 0), (program("lint"), 5)]);
-        let found = scripts(&job("w/a.cmd"), &spec(), &times);
+        let found = scripts(&job("w/a.cmd"), &asked(), &times);
         assert_eq!(shown(&found)[0], (5, true));
     }
 
@@ -319,10 +327,10 @@ mod tests {
         );
         let keys = Keys::new(&spec());
         let own = keys.script(&wrapper.path, wrapper.text.as_deref());
-        let found = scripts(&wrapper, &spec(), &history(&[(own.clone(), 100)]));
+        let found = scripts(&wrapper, &asked(), &history(&[(own.clone(), 100)]));
         assert_eq!(shown(&found), [(0, false), (0, false)]);
         let times = history(&[(own, 100), (program("lint"), 5)]);
-        let found = scripts(&wrapper, &spec(), &times);
+        let found = scripts(&wrapper, &asked(), &times);
         assert_eq!(shown(&found), [(5, false), (5, false)]);
     }
 
@@ -334,7 +342,7 @@ mod tests {
             Vec::new(),
         );
         let times = history(&[(program("lint"), 5), (program("cargo test"), 20)]);
-        let found: Vec<_> = programs(&job, &spec(), &times)
+        let found: Vec<_> = programs(&job, &asked(), &times)
             .into_iter()
             .map(|e| (e.path, e.line, e.nth, e.ms))
             .collect();
@@ -360,7 +368,7 @@ mod tests {
             "lint\nInvoke-Command -ComputerName other -FilePath lint",
             Vec::new(),
         );
-        let found: Vec<_> = programs(&job, &spec(), &history(&[(program("lint"), 5)]))
+        let found: Vec<_> = programs(&job, &asked(), &history(&[(program("lint"), 5)]))
             .into_iter()
             .map(|e| (e.line, e.ms))
             .collect();
@@ -380,14 +388,14 @@ mod tests {
             (runs_of(&b), 0),
             (program("lint"), 5),
         ]);
-        assert_eq!(scripts(&job, &spec(), &times)[0].ms, 305);
+        assert_eq!(scripts(&job, &asked(), &times)[0].ms, 305);
     }
 
     #[test]
     fn a_program_counts_once_for_each_line_that_runs_it() {
         let found = scripts(
             &script("w/job.cmd", "lint\nlint\nlint", Vec::new()),
-            &spec(),
+            &asked(),
             &history(&[(program("lint"), 5)]),
         );
         assert_eq!(shown(&found), [(15, true)]);
@@ -398,13 +406,13 @@ mod tests {
         for line in ["for %%f in (*) do cargo test", "start x", "cargo %FLAGS%"] {
             let found = scripts(
                 &script("w/job.cmd", line, Vec::new()),
-                &spec(),
+                &asked(),
                 &History::default(),
             );
             assert!(!found[0].complete, "{line}");
         }
         let labels = script("w/job.cmd", ":again\nset X=%Y%\ngoto :eof", Vec::new());
-        assert!(scripts(&labels, &spec(), &History::default())[0].complete);
+        assert!(scripts(&labels, &asked(), &History::default())[0].complete);
     }
 
     /// Each process as parent, command, start and end. The first is the task.
@@ -448,8 +456,8 @@ mod tests {
             (Some(3), "cargo doc", 70, 80),
         ]);
         let mut task = testing::task(1, State::Succeeded, spec());
-        task.started_ms = Some(0);
-        task.finished_ms = Some(100);
+        task.force_started(Some(0));
+        task.force_finished(100);
 
         let keys = Keys::new(&spec());
         let of = |s: &Script| keys.script(&s.path, s.text.as_deref());
@@ -513,7 +521,7 @@ mod properties {
 
     use super::{Keys, drop_random, programs, scripts};
     use crate::graph;
-    use crate::model::{Spec, Task};
+    use crate::model::Spec;
     use crate::script::Script;
     use crate::store::History;
 
@@ -594,9 +602,9 @@ mod properties {
             }
             let parts = History::from_runs(runs);
 
-            let mut task = Task::new(1, spec.clone());
-            task.script_estimates = scripts(&job, &spec, &parts);
-            task.program_estimates = programs(&job, &spec, &parts);
+            let mut task = crate::testing::queued(1, spec.clone());
+            task.script_estimates = scripts(&job, &task, &parts);
+            task.program_estimates = programs(&job, &task, &parts);
             let graph = graph::build(&job, None, &task, 1);
 
             let sum = |lines: &[usize]| lines.iter().filter_map(|&p| times[p]).sum::<u64>();

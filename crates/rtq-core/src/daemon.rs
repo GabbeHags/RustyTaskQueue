@@ -24,7 +24,10 @@ use crate::ipc::{self, Request, Response};
 use crate::journal::{self, Chunk, Cursor, Journal, Level};
 use crate::launch;
 use crate::lookup::FileCopy;
-use crate::model::{OwnEstimates, Spec, State, Stopping, Task, now_ms};
+use crate::model::{
+    Asked, Finished, Outcome, OwnEstimates, Queued, Spec, Staged, State, Stopping, Submission,
+    Task, now_ms,
+};
 use crate::processes::{Ask, Tracker, Tree, View};
 use crate::repeat;
 use crate::sched::{self, Snapshot};
@@ -181,7 +184,7 @@ impl Core {
         let queued = self
             .tasks
             .values()
-            .filter(|t| t.state == State::Queued)
+            .filter(|t| t.state() == State::Queued)
             .collect();
         sched::order(queued, &self.history, config, now_ms())
             .iter()
@@ -190,7 +193,7 @@ impl Core {
     }
 
     fn is_empty(&self) -> bool {
-        self.tasks.values().all(|t| t.state.is_finished())
+        self.tasks.values().all(|t| t.state().is_finished())
     }
 
     /// How rtq is to end, once nothing keeps it.
@@ -243,15 +246,15 @@ impl Kept {
 /// what it runs, as read now.
 pub(crate) fn new_task(
     id: u64,
-    spec: Spec,
+    submission: Submission,
     script: Option<Script>,
     history: &History,
     parts: &History,
 ) -> Task {
-    let mut task = Task::new(id, spec);
+    let mut task: Task = Task::new(id, submission).into();
     if let Some(script) = script {
-        task.script_estimates = estimate::scripts(&script, &task.spec, parts);
-        task.program_estimates = estimate::programs(&script, &task.spec, parts);
+        task.script_estimates = estimate::scripts(&script, &task, parts);
+        task.program_estimates = estimate::programs(&script, &task, parts);
     }
     // The first is the task's own script. Nothing at all is no estimate.
     let sum = task.script_estimates.first().filter(|e| e.ms > 0);
@@ -485,8 +488,8 @@ impl Daemon {
             let now = now_ms();
             // A finished task stops growing, so it is measured only once.
             let settled = |t: &Task| {
-                t.state.is_finished()
-                    && now.saturating_sub(t.finished_ms.unwrap_or(0)) >= KEEP_AT_LEAST_MS
+                t.state().is_finished()
+                    && now.saturating_sub(t.finished_ms().unwrap_or(0)) >= KEEP_AT_LEAST_MS
             };
             for task in core.tasks.values().filter(|t| settled(t)) {
                 core.sizes
@@ -497,7 +500,7 @@ impl Daemon {
             let sized = core
                 .tasks
                 .values()
-                .filter(|t| t.state.is_finished() && !kept.contains(&t.id))
+                .filter(|t| t.state().is_finished() && !kept.contains(&t.id))
                 .map(|t| {
                     let bytes = core.sizes.get(&t.id).copied();
                     (t, bytes.unwrap_or_else(|| self.store.task_bytes(t.id)))
@@ -578,7 +581,7 @@ impl Daemon {
                 .tasks
                 .values()
                 .filter(|t| !core.kept.contains_key(&t.id));
-            unread.map(|t| (t.id, t.state.is_finished())).collect()
+            unread.map(|t| (t.id, t.state().is_finished())).collect()
         };
         // Read while the queue is not held.
         let read: Vec<(u64, bool, Arc<search::Kept>)> = unread
@@ -616,7 +619,7 @@ impl Daemon {
     /// The variables of one task, apart from the snapshot: they are too many to
     /// send with every list.
     pub fn environment(&self, id: u64) -> Option<Vec<(String, Option<String>)>> {
-        Some(self.core().tasks.get(&id)?.spec.environment())
+        Some(self.core().tasks.get(&id)?.environment())
     }
 
     /// Apart from the view of the task: these change after it has ended.
@@ -669,10 +672,10 @@ impl Daemon {
 
     /// The variables that `rtq` and the scripts of a task change or use.
     pub fn variables(&self, id: u64) -> Vec<Variable> {
-        let Some(spec) = self.core().tasks.get(&id).map(|task| task.spec.clone()) else {
+        let Some(task) = self.core().tasks.get(&id).cloned() else {
             return Vec::new();
         };
-        variables::variables(&spec, self.env_file(id).as_ref(), self.script(id).as_ref())
+        variables::variables(&task, self.env_file(id).as_ref(), self.script(id).as_ref())
     }
 
     /// The env file of a task, if it was given one.
@@ -680,22 +683,23 @@ impl Daemon {
         self.store.load_env_file(id)
     }
 
-    fn submit(&self, mut spec: Spec) -> Result<u64> {
-        let kept = Kept::take(&mut spec);
+    fn submit(&self, submission: impl Into<Submission>) -> Result<u64> {
+        let mut submission = submission.into();
+        let kept = Kept::take(&mut submission.spec);
         // Read before the queue is locked, as it may be slow.
-        let script = script::read(&spec, false);
+        let script = script::read(&submission, false);
         let mut core = self.core();
         // Saved now, it would not be run by this process, and whoever sent it
         // would not hear of it.
         if core.ending {
             bail!(ipc::ENDING);
         }
-        if let Some(after) = spec.after
+        if let Some(after) = submission.spec.after
             && !core.tasks.contains_key(&after)
         {
             bail!("{} to wait for", self.store.no_task(after));
         }
-        let task = new_task(core.next_id, spec, script, &core.history, &core.parts);
+        let task = new_task(core.next_id, submission, script, &core.history, &core.parts);
         self.store.save_task(&task)?;
         // Only for reading later, so a task is not turned away over it.
         kept.save(&self.store, task.id, |warning| self.warn(&warning));
@@ -725,14 +729,14 @@ impl Daemon {
             core = self.changed.wait(core).unwrap_or_else(|e| e.into_inner());
         }
         let core = &mut *core;
-        let task = core
-            .tasks
-            .get_mut(&id)
-            .with_context(|| self.store.no_task(id))?;
-        match task.state {
+        let task = core.tasks.get(&id);
+        match task.with_context(|| self.store.no_task(id))?.state() {
             State::Queued => {
-                finish(task, State::Cancelled, None);
-                self.save(task);
+                if let Some(task) = Task::take_queued(&mut core.tasks, id) {
+                    let task: Task = task.cancel(now_ms(), None).into();
+                    self.save(&task);
+                    core.tasks.insert(id, task);
+                }
                 self.tell(Event::task(Kind::Cancelled, id, State::Cancelled));
                 let ended = self.end_blocked(core);
                 if core.is_empty() {
@@ -890,8 +894,8 @@ impl Daemon {
         dialect: script::Dialect,
     ) -> (Script, Vec<chain::Step>) {
         let kept = self.store.load_chain(task.id);
-        let live = matches!(task.state, State::Queued | State::Running);
-        let (mut script, steps) = chain::read(&task.spec, commands, dialect, kept, live);
+        let live = matches!(task.state(), State::Queued | State::Running);
+        let (mut script, steps) = chain::read(task, commands, dialect, kept, live);
         found::apply(&mut script, &self.store.load_found(task.id));
         (script, steps)
     }
@@ -907,14 +911,14 @@ impl Daemon {
 
     /// Copies the task's script and those it calls, before they can change or
     /// disappear.
-    fn keep_script(&self, id: u64, spec: &Spec) {
-        if let Some((chain::Parsed::Steps(steps), dialect)) = chain::of_task(spec) {
-            let (script, _) = chain::read(spec, &steps, dialect, None, true);
+    fn keep_script(&self, id: u64, submission: &Submission) {
+        if let Some((chain::Parsed::Steps(steps), dialect)) = chain::of_task(&submission.spec) {
+            let (script, _) = chain::read(submission, &steps, dialect, None, true);
             if let Err(e) = self.store.save_chain(id, &script) {
                 self.warn(&format!("cannot keep the scripts of task {id}: {e:#}"));
             }
         }
-        let Some(copy) = script::read(spec, false) else {
+        let Some(copy) = script::read(submission, false) else {
             return;
         };
         if let Err(e) = self.store.save_script(id, &copy) {
@@ -923,11 +927,11 @@ impl Daemon {
     }
 
     /// Keeps the scripts that the processes of a finished task show, while the
-    /// files are as they were when it ran. Takes the spec, as the queue may be
-    /// held by the caller.
-    fn keep_found(&self, id: u64, spec: &Spec, processes: &Mutex<Tracker>) {
+    /// files are as they were when it ran. Takes what was run, as the queue may
+    /// be held by the caller.
+    fn keep_found(&self, id: u64, submission: &Submission, processes: &Mutex<Tracker>) {
         let tree = &processes.lock().unwrap_or_else(|e| e.into_inner()).tree;
-        let ctx = script::context(spec);
+        let ctx = script::context(submission);
         let mut found = found::Found::new();
         let copies = [self.store.load_script(id), self.store.load_chain(id)];
         for copy in copies.into_iter().flatten() {
@@ -1011,15 +1015,17 @@ impl Daemon {
     }
 
     fn clear(&self, core: &mut Core) {
-        for task in core.tasks.values_mut() {
-            if task.state == State::Queued {
-                remove_by_clear(task);
+        let ids: Vec<u64> = core.tasks.keys().copied().collect();
+        for id in ids {
+            if let Some(task) = Task::take_queued(&mut core.tasks, id) {
+                let task: Task = remove_by_clear(task).into();
                 // Its process, if it was killed, was ended by rtq.
-                if let Some(running) = core.running.get_mut(&task.id) {
+                if let Some(running) = core.running.get_mut(&id) {
                     running.cancelled = true;
                 }
-                self.save(task);
-                self.tell(Event::task(Kind::Cancelled, task.id, State::Cancelled));
+                self.save(&task);
+                self.tell(Event::task(Kind::Cancelled, id, State::Cancelled));
+                core.tasks.insert(id, task);
             }
         }
     }
@@ -1040,14 +1046,12 @@ impl Daemon {
             .collect();
         cut_off.extend(core.starting.filter(|id| !core.cancel_early.contains(id)));
         for id in cut_off {
-            if let Some(task) = core.tasks.get_mut(&id)
-                && task.state == State::Running
-            {
-                task.state = State::Queued;
-                task.set_started(None);
-                task.first = true;
-                task.note = Some("killed to stop rtq; runs again first".into());
-                self.save(task);
+            if let Some(task) = Task::take_running(&mut core.tasks, id) {
+                let task: Task = task
+                    .requeue("killed to stop rtq; runs again first".into())
+                    .into();
+                self.save(&task);
+                core.tasks.insert(id, task);
                 core.seen.late.remove(&id);
                 self.tell(Event::task(Kind::Interrupted, id, State::Queued));
             }
@@ -1093,21 +1097,21 @@ impl Daemon {
                     drop(core);
                     self.end(then);
                 }
-                if !core.holds() && core.tasks.values().any(|t| t.state == State::Queued) {
+                if !core.holds() && core.tasks.values().any(|t| t.state() == State::Queued) {
                     break;
                 }
                 core = self.changed.wait(core).unwrap_or_else(|e| e.into_inner());
             }
             drop(core);
 
-            if let Some((id, spec)) = self.take_next() {
-                self.run(id, spec);
+            if let Some((id, submission)) = self.take_next() {
+                self.run(id, submission);
             }
         }
     }
 
     /// Picks the next queued task and marks it running.
-    fn take_next(&self) -> Option<(u64, Spec)> {
+    fn take_next(&self) -> Option<(u64, Submission)> {
         let (config, _) = self.settings();
         let mut core = self.core();
         if core.holds() {
@@ -1116,35 +1120,39 @@ impl Daemon {
         let queued = core
             .tasks
             .values()
-            .filter(|t| t.state == State::Queued)
+            .filter(|t| t.state() == State::Queued)
             .collect();
         let id = sched::order(queued, &core.history, &config, now_ms())
             .first()?
             .id;
-        let task = core.tasks.get_mut(&id)?;
-        task.state = State::Running;
-        task.set_started(Some(now_ms()));
-        task.first = false;
-        task.note = None;
-        self.save(task);
+        let task: Task = Task::take_queued(&mut core.tasks, id)?
+            .start(now_ms())
+            .into();
+        self.save(&task);
         self.tell(Event::task(Kind::Started, id, State::Running));
-        let spec = task.spec.clone();
+        let submission = Submission {
+            spec: task.spec.clone(),
+            env: task.env().cloned(),
+            env_names: Vec::new(),
+        };
+        core.tasks.insert(id, task);
         core.starting = Some(id);
-        Some((id, spec))
+        Some((id, submission))
     }
 
-    fn run(&self, id: u64, spec: Spec) {
-        self.keep_script(id, &spec);
+    fn run(&self, id: u64, submission: Submission) {
+        self.keep_script(id, &submission);
+        let spec = &submission.spec;
         let times = spec.runs();
         let mut tally = repeat::Tally::new(times);
-        let processes = Arc::new(Mutex::new(Tracker::new(&spec)));
+        let processes = Arc::new(Mutex::new(Tracker::new(&submission)));
         let usage = Arc::new(Mutex::new(Usage::new()));
         let began = Instant::now();
         // How the last run that started ended.
         let mut status = None;
         for run in 1..=times {
             let out = open_log(&self.store.log_path(id), spec.repeat, run);
-            let (mut child, tree) = match out.and_then(|out| start_into(&spec, out)) {
+            let (mut child, tree) = match out.and_then(|out| start_into(&submission, out)) {
                 Ok((child, tree)) => (child, Arc::new(tree)),
                 Err(e) => {
                     // Without the reason, which may name the command. The task
@@ -1153,7 +1161,7 @@ impl Daemon {
                     let message = format!("could not start: {e:#}");
                     self.add_to_log(id, &message);
                     if run == 1 {
-                        self.complete(id, State::Failed, None, Some(message));
+                        self.complete(id, Outcome::Failed(None), Some(message));
                         return;
                     }
                     tally.add(run, false, None);
@@ -1235,7 +1243,7 @@ impl Daemon {
         let (cancelled, state) = {
             let core = self.core();
             let cancelled = core.running.get(&id).is_some_and(|r| r.cancelled);
-            (cancelled, core.tasks.get(&id).map(|t| t.state))
+            (cancelled, core.tasks.get(&id).map(Task::state))
         };
         // A task that was put back in the queue has not run, as far as it is
         // concerned.
@@ -1243,7 +1251,7 @@ impl Daemon {
         if ran {
             self.keep_processes(id, &processes, cancelled);
             self.keep_usage(id, &usage);
-            self.keep_found(id, &spec, &processes);
+            self.keep_found(id, &submission, &processes);
         }
         let running = self.core().running.remove(&id);
         let cancelled = running.as_ref().is_some_and(|r| r.cancelled);
@@ -1256,22 +1264,21 @@ impl Daemon {
         }
         match status {
             Some(Ok(status)) => {
-                let (state, code) = if cancelled {
-                    (State::Cancelled, status.code())
+                let outcome = if cancelled {
+                    Outcome::Cancelled(status.code())
                 } else if spec.repeat.is_some() {
-                    let state = match tally.all_passed() {
-                        true => State::Succeeded,
-                        false => State::Failed,
-                    };
-                    (state, Some(tally.code()))
+                    match tally.all_passed() {
+                        true => Outcome::Succeeded,
+                        false => Outcome::Failed(Some(tally.code())),
+                    }
                 } else if status.success() {
-                    (State::Succeeded, status.code())
+                    Outcome::Succeeded
                 } else {
-                    (State::Failed, status.code())
+                    Outcome::Failed(status.code())
                 };
-                self.complete(id, state, code, note);
+                self.complete(id, outcome, note);
             }
-            Some(Err(e)) => self.complete(id, State::Failed, None, Some(e.to_string())),
+            Some(Err(e)) => self.complete(id, Outcome::Failed(None), Some(e.to_string())),
             // Every task runs at least once, or has returned above.
             None => {}
         }
@@ -1288,21 +1295,18 @@ impl Daemon {
         }
     }
 
-    fn complete(&self, id: u64, state: State, code: Option<i32>, note: Option<String>) {
+    fn complete(&self, id: u64, outcome: Outcome, note: Option<String>) {
         let mut core = self.core();
         let core = &mut *core;
         // Left behind when the process never started, or had already ended.
         core.cancel_early.remove(&id);
         core.starting = None;
         core.seen.late.remove(&id);
-        let Some(task) = core.tasks.get_mut(&id) else {
+        let Some(task) = Task::take_running(&mut core.tasks, id) else {
             return;
         };
-        if task.state != State::Running {
-            return;
-        }
-        finish(task, state, code);
-        task.note = note;
+        let task: Task = task.end(now_ms(), outcome, note).into();
+        let state = outcome.state();
         if state == State::Succeeded {
             // Of one run, so that the history is the same with and without
             // `--repeat`.
@@ -1312,9 +1316,10 @@ impl Daemon {
             if let Err(e) = self.store.record_run(&task.spec.key, secs, now_ms()) {
                 self.warn(&format!("cannot write history: {e:#}"));
             }
-            self.learn(&mut core.parts, task);
+            self.learn(&mut core.parts, &task);
         }
-        self.save(task);
+        self.save(&task);
+        core.tasks.insert(id, task);
         let kind = match state {
             State::Cancelled => Kind::Cancelled,
             _ => Kind::Finished,
@@ -1330,20 +1335,12 @@ impl Daemon {
 fn is_running(core: &Core, id: u64) -> bool {
     core.tasks
         .get(&id)
-        .is_some_and(|task| task.state == State::Running)
+        .is_some_and(|task| task.state() == State::Running)
 }
 
 /// Ends a waiting task for `rtq stop --clear`.
-pub(crate) fn remove_by_clear(task: &mut Task) {
-    finish(task, State::Cancelled, None);
-    task.note = Some("removed by `rtq stop --clear`".into());
-}
-
-fn finish(task: &mut Task, state: State, code: Option<i32>) {
-    task.state = state;
-    task.exit_code = code;
-    task.set_finished(now_ms());
-    task.spec.forget_env();
+pub(crate) fn remove_by_clear(task: Task<Queued>) -> Task<Finished> {
+    task.cancel(now_ms(), Some("removed by `rtq stop --clear`".into()))
 }
 
 /// Marks the queued tasks that can never start as cancelled, with the reason,
@@ -1351,9 +1348,8 @@ fn finish(task: &mut Task, state: State, code: Option<i32>) {
 pub(crate) fn end_blocked(tasks: &mut BTreeMap<u64, Task>) -> Vec<u64> {
     let mut ended = Vec::new();
     for (id, why) in sched::never_start(tasks) {
-        if let Some(task) = tasks.get_mut(&id) {
-            finish(task, State::Cancelled, None);
-            task.note = Some(why);
+        if let Some(task) = Task::take_queued(tasks, id) {
+            tasks.insert(id, task.cancel(now_ms(), Some(why)).into());
             ended.push(id);
         }
     }
@@ -1395,17 +1391,18 @@ fn open_log(log: &std::path::Path, repeat: Option<u32>, run: u32) -> Result<File
 
 #[cfg(test)]
 pub(crate) fn start(
-    spec: &Spec,
+    submission: &Submission,
     log: &std::path::Path,
 ) -> Result<(std::process::Child, ProcessTree)> {
     let out = File::create(log).context("cannot create the log file")?;
-    start_into(spec, out)
+    start_into(submission, out)
 }
 
 /// Starts one run of a task, with what it prints going to `out`.
-fn start_into(spec: &Spec, out: File) -> Result<(std::process::Child, ProcessTree)> {
+fn start_into(submission: &Submission, out: File) -> Result<(std::process::Child, ProcessTree)> {
+    let spec = &submission.spec;
     let cwd = std::path::Path::new(&spec.cwd);
-    let mut command = launch::command(&spec.command, spec.shell, cwd, spec.env.as_ref())?;
+    let mut command = launch::command(&spec.command, spec.shell, cwd, submission.env())?;
     command.stdout(out.try_clone()?).stderr(out);
     Ok(ProcessTree::spawn(&mut command)?)
 }
@@ -1617,14 +1614,19 @@ fn take_up(store: &Store, config: &Config, unconfirmed: bool) -> Result<(Core, V
     let mut tasks = BTreeMap::new();
     let mut changed = Vec::new();
     let mut startup = vec![Event::new(Kind::RtqStarted)];
-    for mut task in store.load_tasks() {
+    for task in store.load_tasks() {
         // Left over from a run that ended without cleaning up.
-        if task.state == State::Running {
-            finish(&mut task, State::Interrupted, None);
-            task.note = Some("rtq ended while the task ran".into());
-            changed.push(task.id);
-            startup.push(Event::task(Kind::Interrupted, task.id, task.state));
-        }
+        let task = match task.stage() {
+            Staged::Running(task) => {
+                let note = Some("rtq ended while the task ran".into());
+                let task: Task = task.end(now_ms(), Outcome::Interrupted, note).into();
+                changed.push(task.id);
+                startup.push(Event::task(Kind::Interrupted, task.id, task.state()));
+                task
+            }
+            Staged::Queued(task) => task.into(),
+            Staged::Finished(task) => task.into(),
+        };
         tasks.insert(task.id, task);
     }
     for id in end_blocked(&mut tasks) {
@@ -1768,10 +1770,10 @@ mod tests {
     /// Which of the fields that depend on its state a task has.
     pub(super) fn filled(task: &Task) -> (bool, bool, Option<i32>, bool) {
         (
-            task.started_ms.is_some(),
-            task.finished_ms.is_some(),
-            task.exit_code,
-            task.spec.env.is_some(),
+            task.started_ms().is_some(),
+            task.finished_ms().is_some(),
+            task.exit_code(),
+            task.env().is_some(),
         )
     }
 
@@ -1784,7 +1786,7 @@ mod tests {
     }
 
     /// Puts a task straight into the queue.
-    fn add(daemon: &Daemon, id: u64, state: State, spec: Spec) {
+    fn add(daemon: &Daemon, id: u64, state: State, spec: impl Into<Submission>) {
         let task = testing::task(id, state, spec);
         daemon.save(&task);
         let mut core = daemon.core();
@@ -1797,7 +1799,7 @@ mod tests {
     }
 
     fn state(daemon: &Daemon, id: u64) -> State {
-        daemon.core().tasks[&id].state
+        daemon.core().tasks[&id].state()
     }
 
     fn after(mut spec: Spec, id: u64) -> Spec {
@@ -1808,12 +1810,12 @@ mod tests {
     /// Gives a task a process, as if the scheduler had started it.
     fn occupy(home: &Folder, daemon: &Daemon, id: u64) -> std::process::Child {
         let log = home.path().join(format!("occupy-{id}.log"));
-        let (child, tree) = start(&spec_in(home, &sleep(30)), &log).unwrap();
+        let (child, tree) = start(&spec_in(home, &sleep(30)).into(), &log).unwrap();
         let running = Running {
             tree: Arc::new(tree),
             cancelled: false,
             ended: false,
-            processes: Arc::new(Mutex::new(Tracker::new(&Spec::default()))),
+            processes: Arc::new(Mutex::new(Tracker::new(&Submission::default()))),
             usage: Arc::new(Mutex::new(Usage::new())),
         };
         daemon.core().running.insert(id, running);
@@ -1860,7 +1862,7 @@ mod tests {
         };
         let spec = chain("sh a.sh && make");
         add(&daemon, 1, State::Succeeded, spec.clone());
-        daemon.keep_script(1, &spec);
+        daemon.keep_script(1, &spec.clone().into());
         std::fs::remove_file(home.path().join("a.sh")).unwrap();
         let graph = daemon.graph(1).unwrap();
         assert_eq!(graph.programs.last().unwrap().written, "make");
@@ -1905,14 +1907,14 @@ mod tests {
         let _limit = crate::testing::time_limit();
         let home = Folder::new();
         let log = home.path().join("log");
-        let (mut child, tree) = start(&spec_in(&home, &sleep(30)), &log).unwrap();
-        let looked = Mutex::new(Tracker::new(&Spec::default()));
+        let (mut child, tree) = start(&spec_in(&home, &sleep(30)).into(), &log).unwrap();
+        let looked = Mutex::new(Tracker::new(&Submission::default()));
         look(&tree, &looked);
         assert!(!looked.lock().unwrap().tree.processes.is_empty());
 
         // What was reported is taken away, so that only a look can find it.
         while tree.next_change(Duration::from_millis(200)).is_some() {}
-        let watched = Mutex::new(Tracker::new(&Spec::default()));
+        let watched = Mutex::new(Tracker::new(&Submission::default()));
         std::thread::scope(|scope| {
             let watcher = scope.spawn(|| watch(&tree, &watched));
             std::thread::sleep(Duration::from_millis(300));
@@ -1959,12 +1961,12 @@ mod tests {
     fn a_task_is_saved_and_a_failure_to_is_logged() {
         let home = Folder::new();
         let daemon = daemon(&home);
-        daemon.save(&Task::new(3, spec_in(&home, "a")));
+        daemon.save(&crate::testing::queued(3, spec_in(&home, "a")));
         assert_eq!(daemon.store.load_task(3).unwrap().id, 3);
         assert!(!log_of(&daemon).contains("cannot save"));
         // A file where the folder of the task would be.
         std::fs::write(daemon.store.task_dir(4), "").unwrap();
-        daemon.save(&Task::new(4, spec_in(&home, "a")));
+        daemon.save(&crate::testing::queued(4, spec_in(&home, "a")));
         assert!(log_of(&daemon).contains("cannot save task 4"));
     }
 
@@ -2035,7 +2037,7 @@ mod tests {
         // It has run 10 seconds.
         for (estimate, late) in [(None, false), (Some(11), false), (Some(10), false)] {
             change(&daemon, 2, |task| {
-                task.started_ms = Some(now_ms() - 10_500);
+                task.force_started(Some(now_ms() - 10_500));
                 task.spec.estimate_secs = estimate;
             });
             daemon.notice();
@@ -2112,7 +2114,7 @@ mod tests {
 
     fn finished(home: &Folder, daemon: &Daemon, id: u64, finished_ms: u64) {
         add(daemon, id, State::Succeeded, spec_in(home, "a"));
-        change(daemon, id, |task| task.finished_ms = Some(finished_ms));
+        change(daemon, id, |task| task.force_finished(finished_ms));
         daemon.save(&daemon.core().tasks[&id].clone());
         std::fs::write(daemon.store.log_path(id), [b'x'; 5000]).unwrap();
     }
@@ -2228,7 +2230,6 @@ mod tests {
         let daemon = daemon(&home);
         let events = daemon.subscribe(None);
         let mut spec = spec_in(&home, "a");
-        spec.env = Some(BTreeMap::from([("NAME".into(), "value".into())]));
         spec.env_file = Some(FileCopy {
             path: "file.env".into(),
             text: "NAME=value".into(),
@@ -2239,14 +2240,15 @@ mod tests {
             forced: true,
             matched: Some(3),
         });
-        assert_eq!(daemon.submit(spec).unwrap(), 1);
+        let env = BTreeMap::from([("NAME".into(), "value".into())]);
+        assert_eq!(daemon.submit(testing::with_env(spec, env)).unwrap(), 1);
         assert_eq!(daemon.submit(after(spec_in(&home, "b"), 1)).unwrap(), 2);
         assert!(daemon.submit(after(spec_in(&home, "c"), 9)).is_err());
         assert_eq!(
             heard(&events),
             [(Kind::Added, Some(1)), (Kind::Added, Some(2))]
         );
-        assert_eq!(daemon.store.load_task(2).unwrap().state, State::Queued);
+        assert_eq!(daemon.store.load_task(2).unwrap().state(), State::Queued);
         assert_eq!(daemon.env_file(1).unwrap().path, "file.env");
         assert!(daemon.env_file(2).is_none());
         assert_eq!(daemon.refusal(1).unwrap().matched, Some(3));
@@ -2262,7 +2264,7 @@ mod tests {
         assert_eq!(snapshot.waiting.len(), 2);
 
         // One that waits for a failed task never starts.
-        change(&daemon, 1, |task| testing::set_state(task, State::Failed));
+        change(&daemon, 1, |task| task.force_state(State::Failed));
         let id = daemon.submit(after(spec_in(&home, "d"), 1)).unwrap();
         assert_eq!(state(&daemon, id), State::Cancelled);
     }
@@ -2327,8 +2329,8 @@ mod tests {
             .unwrap();
 
         let task = run_next(&daemon);
-        assert_eq!((task.state, task.exit_code), (State::Failed, Some(3)));
-        assert_eq!(task.note.as_deref(), Some("1 of 3 runs passed"));
+        assert_eq!((task.state(), task.exit_code()), (State::Failed, Some(3)));
+        assert_eq!(task.note(), Some("1 of 3 runs passed"));
         let log = task_log(&daemon, task.id);
         let ours: Vec<&str> = log.lines().filter(|l| l.starts_with("rtq: ")).collect();
         assert_eq!(
@@ -2355,8 +2357,11 @@ mod tests {
         let line = script_in(&home, &sleep(1));
         daemon.submit(repeated(spec_in(&home, &line), 3)).unwrap();
         let task = run_next(&daemon);
-        assert_eq!((task.state, task.exit_code), (State::Succeeded, Some(0)));
-        assert_eq!(task.note.as_deref(), Some("3 of 3 runs passed"));
+        assert_eq!(
+            (task.state(), task.exit_code()),
+            (State::Succeeded, Some(0))
+        );
+        assert_eq!(task.note(), Some("3 of 3 runs passed"));
         let whole = task.run_secs(now_ms()).unwrap();
         let one = daemon.core().history.estimate(&line).unwrap();
         assert_eq!(one, whole.div_ceil(3));
@@ -2374,7 +2379,7 @@ mod tests {
         let single = next.own_estimates.unwrap().scripts_secs.unwrap();
         assert_eq!(own.scripts_secs, Some(10 * single));
         // And so is the history that is looked up for a task that has no more.
-        let bare = Task::new(4, repeated(spec_in(&home, &line), 10));
+        let bare = crate::testing::queued(4, repeated(spec_in(&home, &line), 10));
         let history = daemon.core().history.clone();
         assert_eq!(sched::expected(&bare, &history).0, Some(10 * one));
     }
@@ -2390,8 +2395,8 @@ mod tests {
         spec.cwd = home.path().join("sub").display().to_string();
         daemon.submit(spec).unwrap();
         let task = run_next(&daemon);
-        assert_eq!((task.state, task.exit_code), (State::Failed, Some(1)));
-        assert_eq!(task.note.as_deref(), Some("1 of 3 runs passed"));
+        assert_eq!((task.state(), task.exit_code()), (State::Failed, Some(1)));
+        assert_eq!(task.note(), Some("1 of 3 runs passed"));
         assert!(task_log(&daemon, task.id).contains("rtq: could not start: "));
     }
 
@@ -2404,8 +2409,8 @@ mod tests {
         spec.shell = false;
         daemon.submit(spec).unwrap();
         let task = run_next(&daemon);
-        assert_eq!((task.state, task.exit_code), (State::Failed, None));
-        assert!(task.note.unwrap().starts_with("could not start: "));
+        assert_eq!((task.state(), task.exit_code()), (State::Failed, None));
+        assert!(task.note().unwrap().starts_with("could not start: "));
     }
 
     /// Runs a task of three long runs on a thread, and returns once the first
@@ -2432,9 +2437,9 @@ mod tests {
         daemon.cancel(1).unwrap();
         running.join().unwrap();
         let task = daemon.core().tasks[&1].clone();
-        assert_eq!(task.state, State::Cancelled);
+        assert_eq!(task.state(), State::Cancelled);
         assert_eq!(
-            task.note.as_deref(),
+            task.note(),
             Some("0 of 0 runs passed, stopped before all 3")
         );
         assert!(!task_log(&daemon, 1).contains("rtq: run 2 of 3"));
@@ -2449,11 +2454,8 @@ mod tests {
         drop(daemon.stop(Stopping::Stop, true, false));
         running.join().unwrap();
         let task = daemon.core().tasks[&1].clone();
-        assert_eq!(task.state, State::Queued);
-        assert_eq!(
-            task.note.as_deref(),
-            Some("killed to stop rtq; runs again first")
-        );
+        assert_eq!(task.state(), State::Queued);
+        assert_eq!(task.note(), Some("killed to stop rtq; runs again first"));
         assert!(!task_log(&daemon, 1).contains("runs passed"));
     }
 
@@ -2472,7 +2474,7 @@ mod tests {
             "(sleep 3; mkdir left0 || mkdir left1) >/dev/null 2>&1 &".to_string()
         };
         daemon.submit(repeated(spec_in(&home, &line), 2)).unwrap();
-        assert_eq!(run_next(&daemon).state, State::Succeeded);
+        assert_eq!(run_next(&daemon).state(), State::Succeeded);
         while !home.path().join("left0").exists() || !home.path().join("left1").exists() {
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -2605,8 +2607,11 @@ mod tests {
         let daemon = daemon(&home);
         let mut spec = spec_in(&home, "a");
         spec.set_env = BTreeMap::from([("NAME".into(), "value".into())]);
-        spec.env_names = vec!["NAME".into()];
-        add(&daemon, 1, State::Succeeded, spec);
+        let listed = Submission {
+            env_names: vec!["NAME".into()],
+            ..Submission::from(spec)
+        };
+        add(&daemon, 1, State::Succeeded, listed);
         let names: Vec<String> = daemon.variables(1).into_iter().map(|v| v.name).collect();
         assert_eq!(names, ["NAME"]);
     }
@@ -2674,7 +2679,7 @@ mod tests {
             heard(&events),
             [(Kind::Cancelled, Some(3)), (Kind::Cancelled, Some(4))]
         );
-        assert_eq!(daemon.store.load_task(4).unwrap().state, State::Cancelled);
+        assert_eq!(daemon.store.load_task(4).unwrap().state(), State::Cancelled);
         assert_eq!(daemon.cancel(3).unwrap(), "task 3 had already cancelled");
 
         daemon.cancel(5).unwrap();
@@ -2718,7 +2723,7 @@ mod tests {
         add(&daemon, 3, State::Queued, after(spec_in(&home, "b"), 2));
         add(&daemon, 4, State::Queued, after(spec_in(&home, "c"), 3));
         assert_eq!(end_blocked(&mut daemon.core().tasks), [3, 4]);
-        assert!(daemon.core().tasks[&3].note.is_some());
+        assert!(daemon.core().tasks[&3].note().is_some());
     }
 
     #[test]
@@ -2741,31 +2746,31 @@ mod tests {
         let daemon = daemon(&home);
         for id in 1..=3 {
             add(&daemon, id, State::Running, spec_in(&home, "key"));
-            change(&daemon, id, |task| task.started_ms = Some(now_ms()));
+            change(&daemon, id, |task| task.force_started(Some(now_ms())));
         }
         daemon.core().seen.late.insert(1);
         daemon.core().cancel_early.insert(1);
         daemon.core().starting = Some(1);
         let events = daemon.subscribe(None);
 
-        daemon.complete(1, State::Failed, Some(2), Some("note".into()));
+        daemon.complete(1, Outcome::Failed(Some(2)), Some("note".into()));
         assert_eq!(heard(&events), [(Kind::Finished, Some(1))]);
         assert_eq!(daemon.store.history().len(), 0);
         let core = daemon.core();
         assert!(core.seen.late.is_empty() && core.cancel_early.is_empty());
         assert_eq!(core.starting, None);
-        assert_eq!(core.tasks[&1].exit_code, Some(2));
+        assert_eq!(core.tasks[&1].exit_code(), Some(2));
         drop(core);
 
-        daemon.complete(2, State::Cancelled, None, None);
+        daemon.complete(2, Outcome::Cancelled(None), None);
         assert_eq!(heard(&events), [(Kind::Cancelled, Some(2))]);
         // An ended task does not end again, and an unknown one not at all.
-        daemon.complete(2, State::Succeeded, None, None);
-        daemon.complete(9, State::Succeeded, None, None);
+        daemon.complete(2, Outcome::Succeeded, None);
+        daemon.complete(9, Outcome::Succeeded, None);
         assert_eq!(heard(&events), []);
         assert_eq!(state(&daemon, 2), State::Cancelled);
 
-        daemon.complete(3, State::Succeeded, Some(0), None);
+        daemon.complete(3, Outcome::Succeeded, None);
         assert_eq!(
             heard(&events),
             [(Kind::Finished, Some(3)), (Kind::QueueEmpty, None)]
@@ -2809,11 +2814,11 @@ mod tests {
         let cancels = std::thread::spawn(move || asked.cancel(1));
         std::thread::sleep(Duration::from_millis(200));
         assert!(!cancels.is_finished());
-        assert_eq!(daemon.core().tasks[&1].state, State::Queued);
+        assert_eq!(daemon.core().tasks[&1].state(), State::Queued);
         update::remove(&daemon.store).unwrap();
         daemon.await_confirmation(UNCONFIRMED_FOR);
         cancels.join().unwrap().unwrap();
-        assert_eq!(daemon.store.load_task(1).unwrap().state, State::Cancelled);
+        assert_eq!(daemon.store.load_task(1).unwrap().state(), State::Cancelled);
     }
 
     #[test]
@@ -2838,16 +2843,15 @@ mod tests {
         let home = Folder::new();
         let daemon = daemon(&home);
         add(&daemon, 1, State::Queued, Spec::default());
-        finish(
-            daemon.core().tasks.get_mut(&1).unwrap(),
-            State::Interrupted,
-            None,
-        );
+        change(&daemon, 1, |task| task.force_state(State::Interrupted));
         daemon.core().unconfirmed = true;
         daemon.core().unsaved = vec![1];
-        assert_eq!(daemon.store.load_task(1).unwrap().state, State::Queued);
+        assert_eq!(daemon.store.load_task(1).unwrap().state(), State::Queued);
         daemon.await_confirmation(UNCONFIRMED_FOR);
-        assert_eq!(daemon.store.load_task(1).unwrap().state, State::Interrupted);
+        assert_eq!(
+            daemon.store.load_task(1).unwrap().state(),
+            State::Interrupted
+        );
         assert!(daemon.core().unsaved.is_empty());
     }
 
@@ -2944,9 +2948,9 @@ mod tests {
         let daemon = daemon(&home);
         let mut child = busy(&home, &daemon);
         change(&daemon, 1, |task| {
-            task.spec.env = Some(BTreeMap::from([("NAME".into(), "value".into())]));
+            task.force_env(Some(BTreeMap::from([("NAME".into(), "value".into())])));
             task.spec.priority = Priority::Low;
-            task.started_ms = Some(now_ms());
+            task.force_started(Some(now_ms()));
         });
         daemon.core().seen.late.insert(1);
         let events = daemon.subscribe(None);
@@ -2955,9 +2959,9 @@ mod tests {
         assert!(until(|| child.try_wait().unwrap().is_some()));
         assert_eq!(heard(&events), [(Kind::Interrupted, Some(1))]);
         let saved = daemon.store.load_task(1).unwrap();
-        assert_eq!((saved.state, saved.first), (State::Queued, true));
-        assert_eq!(saved.started_ms, None);
-        assert!(saved.spec.env.is_some() && saved.note.is_some());
+        assert_eq!((saved.state(), saved.first()), (State::Queued, true));
+        assert_eq!(saved.started_ms(), None);
+        assert!(saved.env().is_some() && saved.note().is_some());
         assert!(daemon.core().seen.late.is_empty());
         assert_eq!([state(&daemon, 2), state(&daemon, 3)], [State::Queued; 2]);
         assert_eq!(daemon.core().waiting(&Config::default()), [1, 2, 3]);
@@ -2966,7 +2970,7 @@ mod tests {
         daemon.core().stopping = None;
         assert_eq!(daemon.take_next().unwrap().0, 1);
         let again = daemon.store.load_task(1).unwrap();
-        assert_eq!((again.first, again.note), (false, None));
+        assert_eq!((again.first(), again.note()), (false, None));
     }
 
     #[test]
@@ -3075,8 +3079,8 @@ mod tests {
         assert!(child.try_wait().unwrap().is_none());
         assert_eq!(state(&daemon, 1), State::Running);
         let removed = daemon.store.load_task(2).unwrap();
-        assert_eq!(removed.state, State::Cancelled);
-        assert!(removed.note.unwrap().contains("--clear"));
+        assert_eq!(removed.state(), State::Cancelled);
+        assert!(removed.note().unwrap().contains("--clear"));
 
         // With `force` as well nothing is left.
         drop(daemon.stop(Stopping::Stop, true, true));
@@ -3128,7 +3132,7 @@ mod tests {
 
         // These tasks are only in memory. The files cannot answer either search.
         for (id, line) in [(1, "lint"), (2, "build"), (3, "lint")] {
-            let task = Task::new(id, spec_in(&home, line));
+            let task = crate::testing::queued(id, spec_in(&home, line));
             daemon.core().tasks.insert(id, task);
         }
         for (typed, regex, limit, expected) in
@@ -3240,7 +3244,7 @@ mod tests {
         let cut_off = testing::task(1, State::Running, spec_in(&home, "a"));
         store.save_task(&cut_off).unwrap();
         store
-            .save_task(&Task::new(2, after(spec_in(&home, "b"), 1)))
+            .save_task(&crate::testing::queued(2, after(spec_in(&home, "b"), 1)))
             .unwrap();
 
         let (daemon, _, _) = start_daemon(store, false, no_web).unwrap();
@@ -3248,8 +3252,8 @@ mod tests {
         assert_eq!(state(&daemon, 2), State::Cancelled);
         // The helper of the tests fills a task as rtq does.
         for task in daemon.core().tasks.values() {
-            let made = testing::task(task.id, task.state, task.spec.clone());
-            assert_eq!(filled(task), filled(&made), "{:?}", task.state);
+            let made = testing::task(task.id, task.state(), task.spec.clone());
+            assert_eq!(filled(task), filled(&made), "{:?}", task.state());
         }
         assert_eq!(daemon.core().next_id, 3);
         let kinds: Vec<Kind> = heard(&daemon.subscribe(Some(0)))
@@ -3273,7 +3277,7 @@ mod tests {
 
         let (daemon, _, _) = start_daemon(store, true, no_web).unwrap();
         assert_eq!(state(&daemon, 1), State::Interrupted);
-        let saved = || daemon.store.load_task(1).unwrap().state;
+        let saved = || daemon.store.load_task(1).unwrap().state();
         assert_eq!(saved(), State::Running);
         update::remove(&daemon.store).unwrap();
         assert!(until(|| saved() == State::Interrupted));
@@ -3295,7 +3299,7 @@ mod tests {
                 let cut_off = testing::task(1, State::Running, spec_in(&home, "a"));
                 store.save_task(&cut_off).unwrap();
                 store
-                    .save_task(&Task::new(2, spec_in(&home, &sleep(1))))
+                    .save_task(&crate::testing::queued(2, spec_in(&home, &sleep(1))))
                     .unwrap();
             }
             let (daemon, _, _) = start_daemon(store, false, no_web).unwrap();
@@ -3460,15 +3464,15 @@ mod tests {
         // Prints nothing, so that the answer stays a number.
         std::fs::write(home.join(inner), "\n").unwrap();
         let daemon = daemon_in(home);
-        let mut spec = Spec {
+        let spec = Spec {
             command: vec!["true".into()],
             cwd: home.display().to_string(),
             estimator_shell: Some(line.into()),
-            env: Some(std::env::vars().collect()),
             ..Spec::default()
         };
+        let mut spec = testing::with_env(spec, std::env::vars().collect());
         crate::client::ask_estimator(&mut spec);
-        assert_eq!(spec.estimator_secs, Some(90));
+        assert_eq!(spec.spec.estimator_secs, Some(90));
         assert!(!home.join(inner).exists());
 
         let id = daemon.submit(spec).unwrap();
@@ -3513,7 +3517,7 @@ mod tests {
         daemon.run(id, spec);
         assert!(started.elapsed() < Duration::from_secs(15));
 
-        let state = daemon.core().tasks[&id].state;
+        let state = daemon.core().tasks[&id].state();
         assert_eq!(state, State::Cancelled);
     }
 }
@@ -3578,15 +3582,15 @@ mod properties {
             let line = format!("{before}\"{here}{name}\"{after}");
 
             let daemon = tests::daemon_in(home);
-            let mut spec = Spec {
+            let spec = Spec {
                 command: vec!["true".into()],
                 cwd: home.display().to_string(),
                 estimator_shell: Some(line),
-                env: Some(std::env::vars().collect()),
                 ..Spec::default()
             };
+            let mut spec = crate::testing::with_env(spec, std::env::vars().collect());
             crate::client::ask_estimator(&mut spec);
-            let answer = spec.estimator_secs;
+            let answer = spec.spec.estimator_secs;
             let id = daemon.submit(spec).unwrap();
             let _ = std::fs::remove_file(home.join(&name));
             let kept = daemon.estimator_script(id);
@@ -3632,9 +3636,10 @@ mod properties {
             let log = std::fs::read_to_string(daemon.store.log_path(id)).unwrap();
 
             let all = passes == times;
-            prop_assert_eq!(task.state, if all { State::Succeeded } else { State::Failed });
-            prop_assert_eq!(task.exit_code, Some(if all { 0 } else { 3 }));
-            prop_assert_eq!(task.note, Some(format!("{passes} of {times} runs passed")));
+            prop_assert_eq!(task.state(), if all { State::Succeeded } else { State::Failed });
+            prop_assert_eq!(task.exit_code(), Some(if all { 0 } else { 3 }));
+            let summary = format!("{passes} of {times} runs passed");
+            prop_assert_eq!(task.note(), Some(summary.as_str()));
             for run in 1..=times {
                 prop_assert!(log.contains(&format!("rtq: run {run} of {times}")), "{}", log);
                 let failed = format!("rtq: run {run} of {times} failed (exit 3)");
@@ -3669,14 +3674,16 @@ mod properties {
             std::fs::write(home.join("config.toml"), "order = \"fifo\"\nweb_port = 0\n").unwrap();
             let daemon = tests::daemon_in(home);
             let line = if cfg!(windows) { "ping -n 31 127.0.0.1 >nul" } else { "sleep 30" };
-            let spec = |after, low| Spec {
-                command: vec![line.into()],
-                shell: true,
-                cwd: home.display().to_string(),
-                env: Some(std::env::vars().collect()),
-                priority: if low { Priority::Low } else { Priority::Normal },
-                after,
-                ..Spec::default()
+            let spec = |after, low| {
+                let spec = Spec {
+                    command: vec![line.into()],
+                    shell: true,
+                    cwd: home.display().to_string(),
+                    priority: if low { Priority::Low } else { Priority::Normal },
+                    after,
+                    ..Spec::default()
+                };
+                crate::testing::with_env(spec, std::env::vars().collect())
             };
             let running = daemon.submit(spec(None, false)).unwrap();
             daemon.take_next().unwrap();
@@ -3695,7 +3702,7 @@ mod properties {
                 tree: Arc::new(tree),
                 cancelled: false,
                 ended: false,
-                processes: Arc::new(Mutex::new(Tracker::new(&Spec::default()))),
+                processes: Arc::new(Mutex::new(Tracker::new(&Submission::default()))),
                 usage: Arc::new(Mutex::new(Usage::new())),
             });
 

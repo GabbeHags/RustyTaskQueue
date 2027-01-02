@@ -79,7 +79,7 @@ pub fn order<'a>(
         }
     }
     // Stable, so the others keep their places.
-    queued.sort_by_key(|t| !t.first);
+    queued.sort_by_key(|t| !t.first());
     behind_what_they_wait_for(queued)
 }
 
@@ -105,11 +105,11 @@ fn behind_what_they_wait_for(mut sorted: Vec<&Task>) -> Vec<&Task> {
 /// ones found, as a task only waits for an earlier one.
 pub fn never_start(tasks: &BTreeMap<u64, Task>) -> Vec<(u64, String)> {
     let mut found: Vec<(u64, String)> = Vec::new();
-    for task in tasks.values().filter(|t| t.state == State::Queued) {
+    for task in tasks.values().filter(|t| t.state() == State::Queued) {
         let Some(after) = task.spec.after else {
             continue;
         };
-        let what = match tasks.get(&after).map(|t| t.state) {
+        let what = match tasks.get(&after).map(Task::state) {
             _ if found.iter().any(|(id, _)| *id == after) => "did not run",
             Some(State::Failed) => "failed",
             Some(State::Cancelled) => "was cancelled",
@@ -129,7 +129,7 @@ pub fn never_start(tasks: &BTreeMap<u64, Task>) -> Vec<(u64, String)> {
 /// They are not deleted, so the chain can still be followed and added again.
 pub fn waited_for(tasks: &BTreeMap<u64, Task>) -> BTreeSet<u64> {
     let mut found = BTreeSet::new();
-    for task in tasks.values().filter(|t| !t.state.is_finished()) {
+    for task in tasks.values().filter(|t| !t.state().is_finished()) {
         let mut next = task.spec.after;
         while let Some(id) = next {
             if !found.insert(id) {
@@ -190,9 +190,9 @@ pub fn over_limit<'a>(
     };
     let mut finished: Vec<(&Task, u64)> = tasks
         .into_iter()
-        .filter(|(t, _)| t.state.is_finished())
+        .filter(|(t, _)| t.state().is_finished())
         .collect();
-    finished.sort_by_key(|(t, _)| (t.finished_ms, t.id));
+    finished.sort_by_key(|(t, _)| (t.finished_ms(), t.id));
     let mut total: u64 = finished.iter().map(|(_, bytes)| bytes).sum();
     let mut over = Vec::new();
     for (task, bytes) in finished {
@@ -309,13 +309,13 @@ pub fn view(task: &Task, history: &History, log: String, now: u64) -> View {
     let (expected_secs, source) = expected(task, history);
     let run_secs = task.run_secs(now);
     let overdue_secs = match (run_secs, expected_secs) {
-        (Some(run), Some(exp)) if task.state == State::Running => run.saturating_sub(exp),
+        (Some(run), Some(exp)) if task.state() == State::Running => run.saturating_sub(exp),
         _ => 0,
     };
-    let waited_until = task.started_ms.or(task.finished_ms).unwrap_or(now);
+    let waited_until = task.started_ms().or(task.finished_ms()).unwrap_or(now);
     View {
         id: task.id,
-        state: task.state,
+        state: task.state(),
         title: task.spec.title(),
         command: task.spec.command_line(),
         rtq_command: task.spec.rtq_command.clone(),
@@ -334,13 +334,13 @@ pub fn view(task: &Task, history: &History, log: String, now: u64) -> View {
         needs: task.spec.needs.clone(),
         priority: task.spec.priority,
         submitted_ms: task.submitted_ms,
-        started_ms: task.started_ms,
-        finished_ms: task.finished_ms,
+        started_ms: task.started_ms(),
+        finished_ms: task.finished_ms(),
         added_at: task.added_text(),
         started_at: task.started_text(),
         finished_at: task.finished_text(),
-        exit_code: task.exit_code,
-        note: task.note.clone(),
+        exit_code: task.exit_code(),
+        note: task.note().map(str::to_string),
         waited_secs: waited_until.saturating_sub(task.submitted_ms) / 1000,
         run_secs,
         expected_secs,
@@ -370,7 +370,7 @@ fn tie<'a>(tasks: &[&Task], views: impl IntoIterator<Item = &'a mut View>) {
             followers.entry(after).or_default().push(task.id);
         }
     }
-    let states: BTreeMap<u64, State> = tasks.iter().map(|t| (t.id, t.state)).collect();
+    let states: BTreeMap<u64, State> = tasks.iter().map(|t| (t.id, t.state())).collect();
     for view in views {
         view.after_state = view.after.and_then(|id| states.get(&id).copied());
         view.after_pending = view.after_state.is_some_and(|s| !s.is_finished());
@@ -393,13 +393,13 @@ pub fn snapshot<'a>(
     let tasks: Vec<&Task> = tasks.into_iter().collect();
     let (mut running, mut queued, mut finished) = (Vec::new(), Vec::new(), Vec::new());
     for &task in &tasks {
-        match task.state {
+        match task.state() {
             State::Running => running.push(task),
             State::Queued => queued.push(task),
             _ => finished.push(task),
         }
     }
-    finished.sort_by_key(|t| std::cmp::Reverse((t.finished_ms, t.id)));
+    finished.sort_by_key(|t| std::cmp::Reverse((t.finished_ms(), t.id)));
     let finished_total = finished.len();
     let left_out = finished.split_off(finished_limit.min(finished.len()));
     let asked: BTreeSet<u64> = asked.iter().copied().collect();
@@ -454,13 +454,12 @@ pub fn snapshot<'a>(
 mod tests {
     use super::*;
     use crate::model::Spec;
-    use crate::testing;
 
     #[test]
     fn a_view_and_a_snapshot_carry_their_times_as_text() {
-        let mut task = Task::new(1, Default::default());
-        task.set_started(Some(1000));
-        task.set_finished(2000);
+        let mut task = crate::testing::task(1, State::Succeeded, Spec::default());
+        task.force_started(Some(1000));
+        task.force_finished(2000);
         let view = view(&task, &History::default(), String::new(), 3000);
         assert_eq!(view.added_at, task.added_text());
         assert_eq!(view.started_at, task.started_text());
@@ -486,7 +485,7 @@ mod tests {
     }
 
     fn task(id: u64, estimate: Option<u64>, submitted_secs: u64) -> Task {
-        let mut t = Task::new(
+        let mut t = crate::testing::queued(
             id,
             Spec {
                 estimate_secs: estimate,
@@ -560,9 +559,9 @@ mod tests {
     #[test]
     fn whoever_waits_for_a_task_that_did_not_succeed_never_starts() {
         let mut failed = task(1, None, 0);
-        testing::set_state(&mut failed, State::Failed);
+        failed.force_state(State::Failed);
         let mut succeeded = task(2, None, 0);
-        testing::set_state(&mut succeeded, State::Succeeded);
+        succeeded.force_state(State::Succeeded);
         let tasks = map([
             failed,
             succeeded,
@@ -587,11 +586,11 @@ mod tests {
     #[test]
     fn what_an_unfinished_task_waits_for_is_followed_to_the_start() {
         let mut first = task(1, None, 0);
-        testing::set_state(&mut first, State::Succeeded);
+        first.force_state(State::Succeeded);
         let mut second = then(2, 1, 1);
-        testing::set_state(&mut second, State::Succeeded);
+        second.force_state(State::Succeeded);
         let mut aside = task(4, None, 0);
-        testing::set_state(&mut aside, State::Succeeded);
+        aside.force_state(State::Succeeded);
         let tasks = map([first, second, then(3, 1, 2), aside]);
         assert_eq!(waited_for(&tasks), BTreeSet::from([1, 2]));
     }
@@ -669,8 +668,8 @@ mod tests {
         let mut t = task(1, None, 10);
         assert_eq!(waited(&t, 70), 60);
         assert_eq!(waited(&t, 130), 120);
-        testing::set_state(&mut t, State::Running);
-        t.started_ms = Some(100_000);
+        t.force_state(State::Running);
+        t.force_started(Some(100_000));
         assert_eq!(waited(&t, 130), 90);
     }
 
@@ -707,7 +706,7 @@ mod tests {
     #[test]
     fn a_view_says_how_the_task_it_waits_for_is_doing() {
         let mut failed = task(1, None, 0);
-        testing::set_state(&mut failed, State::Failed);
+        failed.force_state(State::Failed);
         // Task 9 has been deleted.
         let tasks = [failed, then(2, 1, 1), then(3, 1, 2), then(4, 1, 9)];
         let snap = snapshot(
@@ -730,8 +729,8 @@ mod tests {
     #[test]
     fn a_chain_is_named_by_its_first_task_even_when_tasks_are_left_out() {
         let finished = |mut t: Task, at: u64| {
-            testing::set_state(&mut t, State::Succeeded);
-            t.finished_ms = Some(at);
+            t.force_state(State::Succeeded);
+            t.force_finished(at);
             t
         };
         // Task 3 waited for task 2, which has been deleted.
@@ -768,8 +767,8 @@ mod tests {
     #[test]
     fn expected_start_adds_up_and_marks_unknowns() {
         let mut running = task(1, Some(100), 0);
-        testing::set_state(&mut running, State::Running);
-        running.started_ms = Some(0);
+        running.force_state(State::Running);
+        running.force_started(Some(0));
         let tasks = [
             running,
             task(2, Some(10), 0),
@@ -835,8 +834,8 @@ mod tests {
     fn the_oldest_finished_tasks_go_until_the_rest_fit() {
         let finished = |id, at| {
             let mut t = task(id, None, 0);
-            testing::set_state(&mut t, State::Succeeded);
-            t.finished_ms = Some(at);
+            t.force_state(State::Succeeded);
+            t.force_finished(at);
             t
         };
         let tasks = [
@@ -856,9 +855,9 @@ mod tests {
     #[test]
     fn only_a_running_task_is_overdue() {
         let mut t = task(1, Some(10), 0);
-        t.started_ms = Some(0);
-        t.finished_ms = Some(100_000);
-        testing::set_state(&mut t, State::Succeeded);
+        t.force_state(State::Succeeded);
+        t.force_started(Some(0));
+        t.force_finished(100_000);
         let view = view(&t, &History::default(), String::new(), 100_000);
         assert_eq!((view.late, view.overdue_secs), (false, 0));
     }
@@ -870,7 +869,6 @@ mod properties {
 
     use super::*;
     use crate::model::Spec;
-    use crate::testing;
 
     const STATES: [State; 6] = [
         State::Queued,
@@ -904,7 +902,7 @@ mod properties {
                                 after: after.filter(|_| waits),
                                 ..Spec::default()
                             };
-                            let mut task = Task::new(id, spec);
+                            let mut task = crate::testing::queued(id, spec);
                             task.submitted_ms = submitted_ms;
                             task
                         },
@@ -953,8 +951,8 @@ mod properties {
                         after: after.map(|at| at.index(id as usize) as u64),
                         ..Spec::default()
                     };
-                    let mut task = Task::new(id, spec);
-                    testing::set_state(&mut task, state);
+                    let mut task = crate::testing::queued(id, spec);
+                    task.force_state(state);
                     (id, task)
                 })
                 .collect()
@@ -971,9 +969,11 @@ mod properties {
                 tasks
                     .into_iter()
                     .map(|(id, (state, finished_ms, bytes))| {
-                        let mut task = Task::new(id, Spec::default());
-                        testing::set_state(&mut task, state);
-                        task.finished_ms = finished_ms;
+                        let mut task = crate::testing::queued(id, Spec::default());
+                        task.force_state(state);
+                        if let (true, Some(ms)) = (state.is_finished(), finished_ms) {
+                            task.force_finished(ms);
+                        }
                         (task, bytes)
                     })
                     .collect::<Vec<_>>()
@@ -1064,13 +1064,13 @@ mod properties {
             prop_assert_eq!(never.len(), found.len());
             let in_vain: BTreeSet<u64> = tasks
                 .values()
-                .filter(|task| task.state == State::Queued)
+                .filter(|task| task.state() == State::Queued)
                 .filter(|task| {
                     task.spec.after.is_some_and(|after| {
                         never.contains(&after)
                             || tasks.get(&after).is_none_or(|one| {
                                 matches!(
-                                    one.state,
+                                    one.state(),
                                     State::Failed | State::Cancelled | State::Interrupted
                                 )
                             })
@@ -1088,7 +1088,7 @@ mod properties {
             let kept = waited_for(&tasks);
             let wanted: BTreeSet<u64> = tasks
                 .values()
-                .filter(|task| !task.state.is_finished() || kept.contains(&task.id))
+                .filter(|task| !task.state().is_finished() || kept.contains(&task.id))
                 .filter_map(|task| task.spec.after)
                 .collect();
             prop_assert_eq!(kept, wanted);
@@ -1141,7 +1141,7 @@ mod properties {
         ) {
             let mut tasks = tasks;
             for (task, state) in tasks.iter_mut().zip(states) {
-                testing::set_state(task, state);
+                task.force_state(state);
                 // They play no part here, and the largest do not add up.
                 task.spec.estimate_secs = None;
             }
@@ -1158,8 +1158,8 @@ mod properties {
             for view in shown {
                 // Also of a task that is over the limit and so not shown.
                 let after = view.after.and_then(|id| tasks.iter().find(|t| t.id == id));
-                prop_assert_eq!(view.after_state, after.map(|t| t.state));
-                prop_assert_eq!(view.after_pending, after.is_some_and(|t| !t.state.is_finished()));
+                prop_assert_eq!(view.after_state, after.map(|t| t.state()));
+                prop_assert_eq!(view.after_pending, after.is_some_and(|t| !t.state().is_finished()));
             }
         }
 
@@ -1180,9 +1180,9 @@ mod properties {
             };
             let mut finished: Vec<&(Task, u64)> = tasks
                 .iter()
-                .filter(|(task, _)| task.state.is_finished())
+                .filter(|(task, _)| task.state().is_finished())
                 .collect();
-            finished.sort_by_key(|(task, _)| (task.finished_ms, task.id));
+            finished.sort_by_key(|(task, _)| (task.finished_ms(), task.id));
             let oldest: Vec<u64> = finished.iter().map(|(task, _)| task.id).collect();
             prop_assert!(oldest.starts_with(&over), "{:?} of {:?}", over, oldest);
             let kept: u64 = finished[over.len()..].iter().map(|(_, bytes)| bytes).sum();

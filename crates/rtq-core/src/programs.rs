@@ -1160,6 +1160,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Submission;
 
     #[test]
     fn a_quote_that_is_escaped_or_a_splat_starts_no_block_of_text() {
@@ -1168,14 +1169,13 @@ mod tests {
             text: Some("zq `\"a; zr\nzs @x"),
             state: Progress::Done,
         };
-        let ctx = script::context(&crate::model::Spec::default());
+        let ctx = script::context(&crate::model::Submission::default());
         let written: Vec<String> = read(&source, &ctx, &HashSet::new(), &mut HashSet::new())
             .into_iter()
             .map(|line| line.written)
             .collect();
         assert_eq!(written, ["zq \"a", "zr", "zs @x"]);
     }
-    use crate::model::Spec;
 
     /// Each line as it is left for splitting, one after the other.
     fn cleaned(dialect: Dialect, lines: &[&str]) -> Vec<String> {
@@ -1321,7 +1321,7 @@ mod tests {
         let source = source(path, text);
         read(
             &source,
-            &script::context(&Spec::default()),
+            &script::context(&Submission::default()),
             &HashSet::new(),
             &mut HashSet::new(),
         )
@@ -1426,7 +1426,7 @@ mod tests {
         let names = functions(std::slice::from_ref(&source));
         read(
             &source,
-            &script::context(&Spec::default()),
+            &script::context(&Submission::default()),
             &names,
             &mut HashSet::new(),
         )
@@ -1455,7 +1455,7 @@ mod tests {
     };
 
     fn found(sources: &[Source], processes: &[Ran], task: &Progressed) -> Vec<Program> {
-        let ctx = script::context(&Spec::default());
+        let ctx = script::context(&Submission::default());
         boxes(sources, &ctx, processes, &[], task, &[])
     }
 
@@ -1872,7 +1872,7 @@ mod tests {
                     ms: ms(line),
                 })
                 .collect();
-            let ctx = script::context(&Spec::default());
+            let ctx = script::context(&Submission::default());
             let programs = boxes(&sources, &ctx, &[], &[], &ENDED, &estimates);
             let rest = &programs[SHOWN - 1];
             (rest.expected_ms, rest.expected_at_least)

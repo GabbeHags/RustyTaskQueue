@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Spec, State, Task};
+use crate::model::{Asked, State, Task};
 use crate::platform::SHELL_DIALECT;
 use crate::wrappers;
 
@@ -88,8 +88,9 @@ impl Script {
 
 /// The script that the line of an estimator names, with those that it calls, as
 /// a copy to keep. Read before the line runs, which may change or remove them.
-pub(crate) fn of_estimator(spec: &Spec) -> Option<Script> {
-    let mut ctx = context(spec);
+pub(crate) fn of_estimator(asked: &impl Asked) -> Option<Script> {
+    let spec = asked.spec();
+    let mut ctx = context(asked);
     let target = in_line(spec.estimator_shell.as_ref()?, SHELL_DIALECT, ctx.clone())?;
     ctx.moved = target.moved;
     let mut script = crate::calls::tree(&target.file.ok()?, ctx, true);
@@ -103,11 +104,11 @@ pub(crate) fn shown(task: &Task, kept: Option<Script>) -> Option<Script> {
         return kept;
     }
     // A running task has no copy only for the moment before one is written.
-    if matches!(task.state, State::Queued | State::Running) {
-        return read(&task.spec, true);
+    if matches!(task.state(), State::Queued | State::Running) {
+        return read(task, true);
     }
-    let (path, _) = find(&task.spec)?;
-    let note = if task.started_ms.is_none() {
+    let (path, _) = find(task)?;
+    let note = if task.started_ms().is_none() {
         "The task never started, so there is no copy of the script."
     } else {
         "No copy of the script was kept for this task."
@@ -126,9 +127,9 @@ pub(crate) fn shown(task: &Task, kept: Option<Script>) -> Option<Script> {
 
 /// The script a task's command names, with those that it calls, read from disk
 /// now. `as_now` is false for the copy that is kept.
-pub(crate) fn read(spec: &Spec, as_now: bool) -> Option<Script> {
-    let (path, moved) = find(spec)?;
-    let mut ctx = context(spec);
+pub(crate) fn read(asked: &impl Asked, as_now: bool) -> Option<Script> {
+    let (path, moved) = find(asked)?;
+    let mut ctx = context(asked);
     ctx.moved = moved;
     Some(crate::calls::tree(&path, ctx, as_now))
 }
@@ -219,18 +220,19 @@ impl Ctx {
     }
 }
 
-pub(crate) fn context(spec: &Spec) -> Ctx {
+pub(crate) fn context(asked: &impl Asked) -> Ctx {
     Ctx {
-        cwd: PathBuf::from(&spec.cwd),
-        path: spec.search_path().map(OsString::from),
+        cwd: PathBuf::from(&asked.spec().cwd),
+        path: asked.search_path().map(OsString::from),
         moved: false,
         own: None,
     }
 }
 
 /// The script file a task's command names, and whether it runs after a `cd`.
-fn find(spec: &Spec) -> Option<(PathBuf, bool)> {
-    let ctx = context(spec);
+fn find(asked: &impl Asked) -> Option<(PathBuf, bool)> {
+    let spec = asked.spec();
+    let ctx = context(asked);
     let target = if spec.shell {
         in_line(&spec.command_line(), SHELL_DIALECT, ctx)
     } else {
@@ -740,6 +742,7 @@ fn after_sh(args: &[String], ctx: &Ctx) -> Option<Target> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Spec;
     use crate::testing::{self, Folder};
 
     #[test]
@@ -790,7 +793,7 @@ mod tests {
     }
 
     fn found(command: &[&str]) -> Option<PathBuf> {
-        find(&spec(command, false)).map(|(path, _)| path)
+        find(&crate::model::Submission::from(spec(command, false))).map(|(path, _)| path)
     }
 
     fn here(name: &str) -> Option<PathBuf> {
@@ -848,7 +851,9 @@ mod tests {
 
     #[test]
     fn finds_a_script_in_a_command_line() {
-        let in_shell = |line: &str| find(&spec(&[line], true)).map(|(path, _)| path);
+        let in_shell = |line: &str| {
+            find(&crate::model::Submission::from(spec(&[line], true))).map(|(path, _)| path)
+        };
         assert_eq!(
             in_shell("echo a > log.py && python \"my x.py\" 2>&1"),
             here("my x.py")
@@ -885,12 +890,12 @@ mod tests {
             note(&task).as_deref(),
             Some("The task never started, so there is no copy of the script.")
         );
-        task.started_ms = Some(1);
+        task.force_started(Some(1));
         assert_eq!(
             note(&task).as_deref(),
             Some("No copy of the script was kept for this task.")
         );
-        testing::set_state(&mut task, State::Running);
+        task.force_state(State::Running);
         assert_eq!(note(&task).as_deref(), Some("There is no such file."));
     }
 
@@ -1070,7 +1075,7 @@ mod tests {
     fn marks_a_script_after_a_working_directory_as_moved() {
         for option in ["-wd", "-WorkingDirectory"] {
             let command = ["powershell", option, "sub", "-File", "x.ps1"].map(String::from);
-            let ctx = context(&Spec::default());
+            let ctx = context(&crate::model::Submission::from(Spec::default()));
             let target = in_words(&command, Dialect::Direct, &ctx).unwrap();
             assert_eq!(
                 (target.word.as_str(), target.moved),
@@ -1157,7 +1162,7 @@ mod properties {
                 cwd: "task-folder".into(),
                 ..Spec::default()
             };
-            let found = find(&spec).map(|(path, _)| path);
+            let found = find(&crate::model::Submission::from(spec.clone())).map(|(path, _)| path);
             prop_assert_eq!(found, Some(std::path::Path::new("task-folder").join("x.ps1")));
         }
     }

@@ -178,6 +178,7 @@ impl<const PROCESSES: bool> Model<PROCESSES> {
     fn finish(&mut self, id: u64, state: State, code: Option<i32>) {
         let task = self.tasks.get_mut(&id).unwrap();
         task.state = state;
+        task.first = false;
         task.code = Some(code);
     }
 
@@ -521,7 +522,7 @@ struct Queue<const PROCESSES: bool> {
     daemon: Arc<Daemon>,
     events: Subscription,
     /// The task that was taken and has no process yet, with what it runs.
-    taken: Option<(u64, Spec)>,
+    taken: Option<(u64, Submission)>,
     /// The thread that runs the task that has one.
     running: Option<JoinHandle<()>>,
     /// The tasks that have ended, which are not to change any more.
@@ -563,23 +564,22 @@ fn take_up_queue(home: &Folder) -> (Arc<Daemon>, Subscription) {
 }
 
 impl<const PROCESSES: bool> Queue<PROCESSES> {
-    fn spec(&self, starts: bool) -> Spec {
+    fn spec(&self, starts: bool) -> Submission {
         let program = if starts {
             std::env::current_exe().unwrap().display().to_string()
         } else {
             NO_PROGRAM.into()
         };
-        Spec {
+        let spec = Spec {
             cwd: self.home.path().display().to_string(),
             key: "job".into(),
-            env: Some(
-                std::env::vars_os()
-                    .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-                    .filter(|(k, _)| !k.starts_with('='))
-                    .collect(),
-            ),
             ..testing::spec(&[&program, "--exact", HELPER])
-        }
+        };
+        let env = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .filter(|(k, _)| !k.starts_with('='))
+            .collect();
+        testing::with_env(spec, env)
     }
 
     /// Starts the run of the taken task, and waits until it has its process.
@@ -664,13 +664,15 @@ impl<const PROCESSES: bool> StateMachineTest for Queue<PROCESSES> {
                 } else {
                     newest.unwrap().after
                 };
-                let added = daemon.submit(Spec {
+                let mut new = queue.spec(starts);
+                new.spec = Spec {
                     priority,
                     after,
                     repeat,
                     estimate_secs: Some(estimate),
-                    ..queue.spec(starts)
-                });
+                    ..new.spec
+                };
+                let added = daemon.submit(new);
                 assert_eq!(added.ok(), (!model.refused).then_some(model.last_id));
             }
             Step::Cancel(place) => {
@@ -692,7 +694,7 @@ impl<const PROCESSES: bool> StateMachineTest for Queue<PROCESSES> {
             }
             Step::Take => {
                 queue.taken = daemon.take_next();
-                let starts = |(id, _): &(u64, Spec)| model.tasks[id].starts;
+                let starts = |(id, _): &(u64, Submission)| model.tasks[id].starts;
                 if PROCESSES && queue.taken.as_ref().is_some_and(starts) {
                     queue.start();
                 }
@@ -703,17 +705,17 @@ impl<const PROCESSES: bool> StateMachineTest for Queue<PROCESSES> {
                     queue.join(code);
                 } else {
                     let (id, spec) = queue.taken.take().unwrap();
-                    if spec.command[0] == NO_PROGRAM {
+                    if spec.spec.command[0] == NO_PROGRAM {
                         daemon.run(id, spec);
                     } else {
                         // What `run` would make of it, without the process.
                         let cancelled = daemon.core().cancel_early.contains(&id);
-                        let (state, code) = match (cancelled, passed) {
-                            (true, _) => (State::Cancelled, None),
-                            (false, true) => (State::Succeeded, Some(code)),
-                            (false, false) => (State::Failed, Some(code)),
+                        let outcome = match (cancelled, passed) {
+                            (true, _) => Outcome::Cancelled(None),
+                            (false, true) => Outcome::Succeeded,
+                            (false, false) => Outcome::Failed(Some(code)),
                         };
-                        daemon.complete(id, state, code, None);
+                        daemon.complete(id, outcome, None);
                     }
                 }
             }
@@ -735,8 +737,8 @@ impl<const PROCESSES: bool> StateMachineTest for Queue<PROCESSES> {
             Step::DeleteOld => {
                 // Only what ended some time ago is deleted.
                 for task in daemon.core().tasks.values_mut() {
-                    if task.state.is_finished() {
-                        task.set_finished(1);
+                    if task.state().is_finished() {
+                        task.force_finished(1);
                         daemon.save(task);
                     }
                 }
@@ -749,8 +751,8 @@ impl<const PROCESSES: bool> StateMachineTest for Queue<PROCESSES> {
         queue.daemon.notice();
         let ended: Vec<(u64, State)> = {
             let core = queue.daemon.core();
-            let tasks = core.tasks.values().filter(|t| t.state.is_finished());
-            tasks.map(|t| (t.id, t.state)).collect()
+            let tasks = core.tasks.values().filter(|t| t.state().is_finished());
+            tasks.map(|t| (t.id, t.state())).collect()
         };
         // Compared before this step's own are added.
         for (id, state) in ended {
@@ -795,29 +797,29 @@ impl<const PROCESSES: bool> Queue<PROCESSES> {
             .or_else(|| core.running.keys().next().copied());
         assert_eq!(busy, model.busy.map(|busy| busy.id));
         assert_eq!(core.running.len(), usize::from(model.live().is_some()));
-        let running = core.tasks.values().filter(|t| t.state == State::Running);
+        let running = core.tasks.values().filter(|t| t.state() == State::Running);
         assert!(running.count() <= 1);
 
         for (id, task) in &core.tasks {
             let expected = &model.tasks[id];
-            assert_eq!(task.state, expected.state, "task {id}");
+            assert_eq!(task.state(), expected.state, "task {id}");
             assert_eq!(task.spec.priority, expected.priority, "task {id}");
             assert_eq!(task.spec.after, expected.after, "task {id}");
             assert_eq!(task.spec.repeat, expected.repeat, "task {id}");
             assert_eq!(task.spec.resubmit_of, expected.resubmit_of, "task {id}");
-            assert_eq!(task.first, expected.first, "task {id}");
-            assert_eq!(task.started_ms.is_some(), expected.started, "task {id}");
-            let finished = task.state.is_finished();
-            assert_eq!(task.finished_ms.is_some(), finished, "task {id}");
-            assert_eq!(task.finished_at.is_some(), finished, "task {id}");
-            assert_eq!(task.spec.env.is_none(), finished, "task {id}");
+            assert_eq!(task.first(), expected.first, "task {id}");
+            assert_eq!(task.started_ms().is_some(), expected.started, "task {id}");
+            let finished = task.state().is_finished();
+            assert_eq!(task.finished_ms().is_some(), finished, "task {id}");
+            assert_eq!(task.finished_text().is_some(), finished, "task {id}");
+            assert_eq!(task.env().is_none(), finished, "task {id}");
             if let Some(code) = expected.code {
-                assert_eq!(task.exit_code, code, "task {id}");
+                assert_eq!(task.exit_code(), code, "task {id}");
             }
-            if task.state == State::Queued
+            if task.state() == State::Queued
                 && let Some(after) = task.spec.after
             {
-                let after = core.tasks[&after].state;
+                let after = core.tasks[&after].state();
                 assert!(
                     !after.is_finished() || after == State::Succeeded,
                     "task {id} waits for one that {after:?}"
