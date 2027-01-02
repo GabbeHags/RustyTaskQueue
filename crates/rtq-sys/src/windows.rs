@@ -25,10 +25,11 @@ use windows_sys::Win32::System::IO::{
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectAssociateCompletionPortInformation, JobObjectBasicAccountingInformation,
-    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
-    SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectAssociateCompletionPortInformation,
+    JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject,
 };
 use windows_sys::Win32::System::SystemServices::{
     JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS, JOB_OBJECT_MSG_EXIT_PROCESS, JOB_OBJECT_MSG_NEW_PROCESS,
@@ -112,9 +113,13 @@ impl ProcessTree {
     }
 
     fn set_limits(&self, flags: u32) -> io::Result<()> {
-        // SAFETY: the struct is plain data, and zero is a valid value.
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        info.BasicLimitInformation.LimitFlags = flags;
+        let info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+            BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
+                LimitFlags: flags,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         // SAFETY: the pointer and size describe `info`.
         let ok = unsafe {
             SetInformationJobObject(
@@ -332,8 +337,7 @@ fn whole(time: FILETIME) -> u64 {
 
 /// The id of the process that started this one.
 fn parent(process: &OwnedHandle) -> Option<u32> {
-    // SAFETY: plain data, and zero is a valid value.
-    let mut info: PROCESS_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut info = PROCESS_BASIC_INFORMATION::default();
     let size = size_of_val(&info) as u32;
     // SAFETY: the handle is open, and the pointer and size describe `info`.
     let status = unsafe {
@@ -406,9 +410,10 @@ pub fn command_line(pid: u32) -> Option<String> {
 fn resume(pid: u32) -> io::Result<()> {
     // SAFETY: plain snapshot call.
     let snapshot = owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) })?;
-    // SAFETY: plain data.
-    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
-    entry.dwSize = size_of::<THREADENTRY32>() as u32;
+    let mut entry = THREADENTRY32 {
+        dwSize: size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
     // SAFETY: the snapshot is open and `dwSize` is set.
     let mut more = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) };
     while more != 0 {
@@ -466,8 +471,7 @@ pub fn close_std_handles() {
 pub fn run_message_loop(every_millis: u32, mut after: impl FnMut()) {
     // SAFETY: a thread timer without a window or callback.
     let timer = unsafe { SetTimer(std::ptr::null_mut(), 0, every_millis, None) };
-    // SAFETY: the struct is plain data, and zero is a valid value.
-    let mut message: MSG = unsafe { std::mem::zeroed() };
+    let mut message = MSG::default();
     // SAFETY: `message` is valid for writes.
     while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {
         // SAFETY: the message was filled in by GetMessageW.
