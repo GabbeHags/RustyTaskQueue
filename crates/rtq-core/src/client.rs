@@ -2509,7 +2509,8 @@ mod updates {
 
         assert_eq!(add(&store, task(&folder, None)).unwrap(), 1);
         assert_eq!(add(&store, task(&folder, Some(1))).unwrap(), 2);
-        assert!(add(&store, task(&folder, Some(7))).is_err());
+        let refused = add(&store, task(&folder, Some(7))).unwrap_err();
+        assert_eq!(refused.to_string(), "there is no task 7 to wait for");
         let state = |id| store.load_task(id).unwrap().state();
         assert_eq!([state(1), state(2)], [State::Queued; 2]);
         cancel(&store, 1).unwrap();
