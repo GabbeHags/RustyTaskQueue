@@ -916,6 +916,69 @@ impl<H> Queue<H> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Spec;
+    use crate::testing;
+
+    fn queue() -> Queue<()> {
+        Queue::new(History::default(), History::default(), 1)
+    }
+
+    #[test]
+    fn only_a_finished_task_that_nothing_waits_for_is_deleted() {
+        let mut queue = queue();
+        queue.put(testing::task(1, State::Queued, Spec::default()));
+        queue.put(testing::task(2, State::Succeeded, Spec::default()));
+        let waits = Spec {
+            after: Some(2),
+            ..Spec::default()
+        };
+        queue.put(testing::task(3, State::Queued, waits));
+        for id in [1, 2, 4] {
+            let refused = queue.apply(0, Input::Delete(id)).err();
+            assert_eq!(refused, Some(Refused::NotNow), "task {id}");
+        }
+        assert_eq!(queue.ids(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_forced_stop_kills_no_process_of_a_run_that_has_ended() {
+        for ended in [false, true] {
+            let mut queue = queue();
+            queue.put(testing::task(1, State::Running, Spec::default()));
+            queue.occupy(1, ());
+            if ended {
+                assert!(queue.apply(0, Input::LastRunEnded).is_ok());
+            }
+            let stop = Input::Stop {
+                then: Stopping::Stop,
+                force: true,
+                clear: false,
+            };
+            let effects = queue.apply(0, stop).unwrap();
+            let kills = effects.iter().any(|e| matches!(e, Effect::Kill));
+            assert_eq!(kills, !ended);
+        }
+    }
+
+    #[test]
+    fn what_is_told_has_the_time_that_the_queue_was_given() {
+        let mut queue = queue();
+        let task = queue.draft(5, Spec::default().into(), None).unwrap();
+        let effects = queue.apply(5, Input::Add(Box::new(task))).unwrap();
+        let times: Vec<u64> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Tell(event) => Some(event.at_ms),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(times, [5]);
+    }
+}
+
 /// Any row of inputs, also ones that mean nothing when they come, given to the
 /// queue alone. Beside it are kept the files that its effects write.
 #[cfg(test)]
