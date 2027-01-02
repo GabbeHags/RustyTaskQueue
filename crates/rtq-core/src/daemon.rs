@@ -309,15 +309,7 @@ impl Daemon {
         for effect in core.queue.apply(now, input)? {
             match effect {
                 Effect::Save(task) => self.save(&task),
-                Effect::Tell(event) => {
-                    if event.event == Kind::Deleted
-                        && let Some(id) = event.id
-                    {
-                        core.sizes.remove(&id);
-                        core.kept.remove(&id);
-                    }
-                    self.tell(event);
-                }
+                Effect::Tell(event) => self.tell(event),
                 Effect::Log(message) => self.info(&message),
                 Effect::Answer(answer) => done.answer = Some(answer),
                 Effect::Start(id, submission) => done.start = Some((id, *submission)),
@@ -453,6 +445,8 @@ impl Daemon {
                 match self.store.remove_task(id) {
                     Ok(()) => {
                         self.info(&format!("task {id} deleted to stay within keep_logs_gb"));
+                        core.sizes.remove(&id);
+                        core.kept.remove(&id);
                         let _ = self.apply(core, Input::Delete(id));
                     }
                     Err(e) => {
@@ -1858,6 +1852,8 @@ mod tests {
         let kept = daemon.core().queue.ids();
         assert_eq!(kept, [3, 4, 5]);
         assert!(!daemon.store.task_dir(2).exists());
+        // Also the files of the one that is waited for.
+        assert!(kept.iter().all(|&id| daemon.store.task_dir(id).exists()));
         assert!(log_of(&daemon).contains("task 2 deleted"));
     }
 
@@ -2936,6 +2932,8 @@ mod tests {
         let (daemon, _, _) = start_daemon(store, false, no_web).unwrap();
         assert_eq!(state(&daemon, 1), State::Interrupted);
         assert_eq!(state(&daemon, 2), State::Cancelled);
+        let saved = |id| daemon.store.load_task(id).unwrap().state();
+        assert_eq!([saved(1), saved(2)], [State::Interrupted, State::Cancelled]);
         // The helper of the tests fills a task as rtq does.
         for task in daemon.core().queue.all().into_values() {
             let made = testing::task(task.id, task.state(), task.spec.clone());
@@ -2967,6 +2965,14 @@ mod tests {
         assert_eq!(saved(), State::Running);
         update::remove(&daemon.store).unwrap();
         assert!(until(|| saved() == State::Interrupted));
+    }
+
+    #[test]
+    fn a_task_cannot_wait_for_one_that_is_not_there() {
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        let refused = daemon.submit(after(spec_in(&home, "a"), 7)).unwrap_err();
+        assert_eq!(refused.to_string(), "there is no task 7 to wait for");
     }
 
     #[test]
