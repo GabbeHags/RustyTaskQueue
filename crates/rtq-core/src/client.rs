@@ -24,6 +24,7 @@ use crate::model::{
 };
 use crate::platform::{PATH_LIST_SEPARATOR, same_name, url_opener};
 use crate::project;
+use crate::queue;
 use crate::sched::{self, Snapshot};
 use crate::script;
 use crate::search::{self, Query};
@@ -775,7 +776,15 @@ fn add_stopped(store: &Store, mut submission: Submission) -> Result<u64> {
         bail!("{} to wait for", store.no_task(after));
     }
     let id = store.last_id() + 1;
-    let task = daemon::new_task(id, submission, script, &store.history(), &store.parts());
+    let task: Task = queue::new_task(
+        now_ms(),
+        id,
+        submission,
+        script,
+        &store.history(),
+        &store.parts(),
+    )
+    .into();
     store.save_task(&task)?;
     kept.save(store, id, |warning| {
         // Not `eprintln!`, which panics when nobody reads it.
@@ -788,7 +797,7 @@ fn add_stopped(store: &Store, mut submission: Submission) -> Result<u64> {
     );
     // What it waits for may have failed before it was added.
     tasks.insert(id, task);
-    for ended in daemon::end_blocked(&mut tasks) {
+    for ended in queue::end_blocked(now_ms(), &mut tasks) {
         store.save_task(&tasks[&ended])?;
     }
     Ok(id)
@@ -1115,11 +1124,11 @@ fn cancel_stopped(store: &Store, id: u64) -> Result<String> {
     let task: Task = task.cancel(now_ms(), None).into();
     store.save_task(&task)?;
     tasks.insert(id, task);
-    let ended = daemon::end_blocked(&mut tasks);
+    let ended = queue::end_blocked(now_ms(), &mut tasks);
     for id in &ended {
         store.save_task(&tasks[id])?;
     }
-    Ok(daemon::removed(id, &ended))
+    Ok(queue::removed(id, &ended))
 }
 
 /// What clearing the queue would remove, to ask before doing it. `None` when
@@ -1234,7 +1243,7 @@ fn clear_stopped(store: &Store) -> Result<()> {
         .context("rtq started just now; run the command again")?;
     for task in store.load_tasks() {
         if let Staged::Queued(task) = task.stage() {
-            store.save_task(&daemon::remove_by_clear(task).into())?;
+            store.save_task(&queue::remove_by_clear(now_ms(), task))?;
         }
     }
     Ok(())

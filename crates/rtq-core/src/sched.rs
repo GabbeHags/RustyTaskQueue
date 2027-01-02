@@ -1,10 +1,11 @@
 //! Which task goes next, and what the queue looks like from outside. No side effects.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{OwnEstimates, Priority, Resource, State, Stopping, Task, date_text};
+use crate::model::{AnyState, OwnEstimates, Priority, Resource, State, Stopping, Task, date_text};
 use crate::store::{Config, History, Order};
 
 /// Assumed for a task of unknown length when no waiting task has an estimate.
@@ -21,7 +22,7 @@ pub enum Source {
 }
 
 /// How long a task is expected to run, and where that number comes from.
-pub fn expected(task: &Task, history: &History) -> (Option<u64>, Source) {
+pub fn expected<S: AnyState + ?Sized>(task: &Task<S>, history: &History) -> (Option<u64>, Source) {
     if let Some(secs) = task.spec.estimate_secs {
         (Some(secs), Source::Guess)
     } else if let Some(secs) = task.own_estimates.and_then(|own| own.estimator_secs) {
@@ -40,12 +41,12 @@ pub fn expected(task: &Task, history: &History) -> (Option<u64>, Source) {
 /// The queued tasks in the order they will start. A low priority task comes
 /// after every normal one, whatever the order and however long it has waited.
 /// Only a task that was killed to stop rtq comes before everything.
-pub fn order<'a>(
-    queued: Vec<&'a Task>,
+pub fn order<'a, S: AnyState + ?Sized>(
+    queued: Vec<&'a Task<S>>,
     history: &History,
     config: &Config,
     now: u64,
-) -> Vec<&'a Task> {
+) -> Vec<&'a Task<S>> {
     let mut queued = queued;
     match config.order {
         Order::Fifo => queued.sort_by_key(|t| (t.spec.priority, t.id)),
@@ -62,7 +63,7 @@ pub fn order<'a>(
                 known.get(known.len() / 2).copied().unwrap_or(UNKNOWN_SECS)
             };
             let (normal, low) = (middle(Priority::Normal), middle(Priority::Low));
-            let score = |t: &Task| {
+            let score = |t: &Task<S>| {
                 let waited = now.saturating_sub(t.submitted_ms) as f64 / 1000.0;
                 let (middle, aging) = match t.spec.priority {
                     Priority::Normal => (normal, config.aging),
@@ -85,7 +86,7 @@ pub fn order<'a>(
 
 /// Moves each task behind the queued one it waits for, which it would otherwise
 /// be shown and counted as starting before.
-fn behind_what_they_wait_for(mut sorted: Vec<&Task>) -> Vec<&Task> {
+fn behind_what_they_wait_for<S: ?Sized>(mut sorted: Vec<&Task<S>>) -> Vec<&Task<S>> {
     let mut unplaced: BTreeSet<u64> = sorted.iter().map(|t| t.id).collect();
     let mut placed = Vec::with_capacity(sorted.len());
     while !sorted.is_empty() {
@@ -103,13 +104,15 @@ fn behind_what_they_wait_for(mut sorted: Vec<&Task>) -> Vec<&Task> {
 /// The queued tasks that can never start, as what one waits for did not succeed,
 /// and why. One pass in the order of the ids also finds those that wait for the
 /// ones found, as a task only waits for an earlier one.
-pub fn never_start(tasks: &BTreeMap<u64, Task>) -> Vec<(u64, String)> {
+pub fn never_start<T: Borrow<Task<S>>, S: AnyState + ?Sized>(
+    tasks: &BTreeMap<u64, T>,
+) -> Vec<(u64, String)> {
     let mut found: Vec<(u64, String)> = Vec::new();
-    for task in tasks.values().filter(|t| t.state() == State::Queued) {
-        let Some(after) = task.spec.after else {
+    for task in tasks.values().map(Borrow::borrow) {
+        let Some(after) = task.spec.after.filter(|_| task.state() == State::Queued) else {
             continue;
         };
-        let what = match tasks.get(&after).map(Task::state) {
+        let what = match tasks.get(&after).map(|t| t.borrow().state()) {
             _ if found.iter().any(|(id, _)| *id == after) => "did not run",
             Some(State::Failed) => "failed",
             Some(State::Cancelled) => "was cancelled",
@@ -127,15 +130,18 @@ pub fn never_start(tasks: &BTreeMap<u64, Task>) -> Vec<(u64, String)> {
 
 /// The tasks that one which has not ended waits for, directly or through others.
 /// They are not deleted, so the chain can still be followed and added again.
-pub fn waited_for(tasks: &BTreeMap<u64, Task>) -> BTreeSet<u64> {
+pub fn waited_for<T: Borrow<Task<S>>, S: AnyState + ?Sized>(
+    tasks: &BTreeMap<u64, T>,
+) -> BTreeSet<u64> {
     let mut found = BTreeSet::new();
-    for task in tasks.values().filter(|t| !t.state().is_finished()) {
+    let all = tasks.values().map(Borrow::borrow);
+    for task in all.filter(|t| !t.state().is_finished()) {
         let mut next = task.spec.after;
         while let Some(id) = next {
             if !found.insert(id) {
                 break;
             }
-            next = tasks.get(&id).and_then(|t| t.spec.after);
+            next = tasks.get(&id).and_then(|t| t.borrow().spec.after);
         }
     }
     found
@@ -181,14 +187,14 @@ pub fn reordered(before: &[u64], after: &[u64]) -> bool {
 /// The ids of the finished tasks to delete so that the rest fit in `limit`
 /// bytes, those that finished longest ago first. `tasks` pairs each with its
 /// size. Waiting and running tasks do not count.
-pub fn over_limit<'a>(
-    tasks: impl IntoIterator<Item = (&'a Task, u64)>,
+pub fn over_limit<'a, S: AnyState + ?Sized + 'a>(
+    tasks: impl IntoIterator<Item = (&'a Task<S>, u64)>,
     limit: Option<u64>,
 ) -> Vec<u64> {
     let Some(limit) = limit else {
         return Vec::new();
     };
-    let mut finished: Vec<(&Task, u64)> = tasks
+    let mut finished: Vec<(&Task<S>, u64)> = tasks
         .into_iter()
         .filter(|(t, _)| t.state().is_finished())
         .collect();
@@ -305,7 +311,12 @@ impl Snapshot {
     }
 }
 
-pub fn view(task: &Task, history: &History, log: String, now: u64) -> View {
+pub fn view<S: AnyState + ?Sized>(
+    task: &Task<S>,
+    history: &History,
+    log: String,
+    now: u64,
+) -> View {
     let (expected_secs, source) = expected(task, history);
     let run_secs = task.run_secs(now);
     let overdue_secs = match (run_secs, expected_secs) {
@@ -356,7 +367,10 @@ pub fn view(task: &Task, history: &History, log: String, now: u64) -> View {
 
 /// Fills in what a view cannot know from its task alone. It takes every task,
 /// as those left out of a snapshot still hold a chain together.
-fn tie<'a>(tasks: &[&Task], views: impl IntoIterator<Item = &'a mut View>) {
+fn tie<'a, S: AnyState + ?Sized>(
+    tasks: &[&Task<S>],
+    views: impl IntoIterator<Item = &'a mut View>,
+) {
     let mut sorted = tasks.to_vec();
     sorted.sort_by_key(|t| t.id);
     let mut first = BTreeMap::new();
@@ -381,8 +395,8 @@ fn tie<'a>(tasks: &[&Task], views: impl IntoIterator<Item = &'a mut View>) {
 
 /// The queue as shown. The tasks `asked` for are among the finished ones even
 /// when the limit would leave them out.
-pub fn snapshot<'a>(
-    tasks: impl IntoIterator<Item = &'a Task>,
+pub fn snapshot<'a, S: AnyState + ?Sized + 'a>(
+    tasks: impl IntoIterator<Item = &'a Task<S>>,
     history: &History,
     config: &Config,
     log_of: impl Fn(u64) -> String,
@@ -390,7 +404,7 @@ pub fn snapshot<'a>(
     finished_limit: usize,
     asked: &[u64],
 ) -> Snapshot {
-    let tasks: Vec<&Task> = tasks.into_iter().collect();
+    let tasks: Vec<&Task<S>> = tasks.into_iter().collect();
     let (mut running, mut queued, mut finished) = (Vec::new(), Vec::new(), Vec::new());
     for &task in &tasks {
         match task.state() {
@@ -405,7 +419,7 @@ pub fn snapshot<'a>(
     let asked: BTreeSet<u64> = asked.iter().copied().collect();
     finished.extend(left_out.into_iter().filter(|t| asked.contains(&t.id)));
 
-    let make = |t: &Task| view(t, history, log_of(t.id), now);
+    let make = |t: &Task<S>| view(t, history, log_of(t.id), now);
     let running: Vec<View> = running.into_iter().map(make).collect();
 
     let mut ahead = 0;

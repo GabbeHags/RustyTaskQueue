@@ -209,7 +209,7 @@ pub(crate) mod tests {
             name: Some(text.to_string()),
             ..Spec::default()
         };
-        store.save_task(&Task::new(id, spec).into()).unwrap();
+        store.save_task(&Task::new(id, spec)).unwrap();
         let script = Script {
             path: text.into(),
             text: Some(text.into()),

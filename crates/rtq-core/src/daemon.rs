@@ -8,7 +8,7 @@ use std::process::ExitStatus;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
 use crate::chain;
@@ -24,11 +24,9 @@ use crate::ipc::{self, Request, Response};
 use crate::journal::{self, Chunk, Cursor, Journal, Level};
 use crate::launch;
 use crate::lookup::FileCopy;
-use crate::model::{
-    Asked, Finished, Outcome, OwnEstimates, Queued, Spec, Staged, State, Stopping, Submission,
-    Task, now_ms,
-};
+use crate::model::{AnyTask, Asked, Outcome, Spec, State, Stopping, Submission, Task, now_ms};
 use crate::processes::{Ask, Tracker, Tree, View};
+use crate::queue::{Effect, Input, Queue, Refused};
 use crate::repeat;
 use crate::sched::{self, Snapshot};
 use crate::script::{self, Script};
@@ -57,12 +55,9 @@ const UNCONFIRMED_FOR: Duration = Duration::from_secs(120);
 /// How long a new rtq waits for the one it takes over from to be gone.
 const TAKE_OVER_WAIT: Duration = Duration::from_secs(15);
 
+/// What ends and watches the process of the run.
 struct Running {
     tree: Arc<ProcessTree>,
-    cancelled: bool,
-    /// Its process has ended by itself, and only the record of it is left to
-    /// make.
-    ended: bool,
     processes: Arc<Mutex<Tracker>>,
     usage: Arc<Mutex<Usage>>,
 }
@@ -127,43 +122,19 @@ fn watch(tree: &ProcessTree, processes: &Mutex<Tracker>) {
 }
 
 struct Core {
-    tasks: BTreeMap<u64, Task>,
-    history: History,
-    /// Run times of scripts and programs, in milliseconds.
-    parts: History,
+    queue: Queue<Running>,
     /// The disk use of finished tasks, filled in when there is a limit.
     sizes: BTreeMap<u64, u64>,
     /// What a search read of finished tasks, which no longer changes. Empty
     /// until something is searched for.
     kept: BTreeMap<u64, Arc<search::Kept>>,
-    next_id: u64,
-    running: BTreeMap<u64, Running>,
-    /// Cancelled while their process was being started, so there was nothing
-    /// to end yet.
-    cancel_early: BTreeSet<u64>,
-    /// Marked as running, with its process not yet started.
-    starting: Option<u64>,
-    /// Set once rtq was asked to stop: no other task starts.
-    stopping: Option<Stopping>,
-    /// How many requests to stop are not answered yet. rtq stays until then.
-    unanswered: u32,
-    /// Past taking back.
-    ending: bool,
-    /// Started by an update that has not said yet that this program works: no
-    /// task starts, and no file of the queue is changed.
-    unconfirmed: bool,
-    /// The tasks that were changed while unconfirmed, to be saved after: the
-    /// old program may not read what this one writes.
-    unsaved: Vec<u64>,
     seen: Seen,
 }
 
-/// What listeners have been told about things that change without any code
-/// running at that moment: a task gets late, or a settings file is edited.
+/// What listeners have been told about the settings, which can be edited
+/// without any code running, and what tidying last failed at.
 #[derive(Default)]
 struct Seen {
-    late: BTreeSet<u64>,
-    waiting: Vec<u64>,
     /// The settings as one text, to compare.
     settings: String,
     /// The settings one by one, to say which changed.
@@ -174,33 +145,13 @@ struct Seen {
     tidy_failed: BTreeSet<String>,
 }
 
-impl Core {
-    /// Whether no task is to start, however many wait.
-    fn holds(&self) -> bool {
-        self.stopping.is_some() || self.unconfirmed
-    }
-
-    fn waiting(&self, config: &Config) -> Vec<u64> {
-        let queued = self
-            .tasks
-            .values()
-            .filter(|t| t.state() == State::Queued)
-            .collect();
-        sched::order(queued, &self.history, config, now_ms())
-            .iter()
-            .map(|t| t.id)
-            .collect()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.tasks.values().all(|t| t.state().is_finished())
-    }
-
-    /// How rtq is to end, once nothing keeps it.
-    fn ends_now(&self) -> Option<Stopping> {
-        let idle = self.running.is_empty() && self.starting.is_none();
-        self.stopping.filter(|_| idle && self.unanswered == 0)
-    }
+/// What is left to do once the effects of an input are carried out, which
+/// needs the queue let go of, or is for whoever gave the input.
+#[derive(Default)]
+struct Done {
+    answer: Option<String>,
+    start: Option<(u64, Submission)>,
+    exit: Option<Stopping>,
 }
 
 /// What a new task brings that is kept in a file of its own.
@@ -242,46 +193,13 @@ impl Kept {
     }
 }
 
-/// The task that is added under `id`, with what rtq expects of it. `script` is
-/// what it runs, as read now.
-pub(crate) fn new_task(
-    id: u64,
-    submission: Submission,
-    script: Option<Script>,
-    history: &History,
-    parts: &History,
-) -> Task {
-    let mut task: Task = Task::new(id, submission).into();
-    if let Some(script) = script {
-        task.script_estimates = estimate::scripts(&script, &task, parts);
-        task.program_estimates = estimate::programs(&script, &task, parts);
-    }
-    // The first is the task's own script. Nothing at all is no estimate.
-    let sum = task.script_estimates.first().filter(|e| e.ms > 0);
-    let secs = |complete: bool| {
-        sum.filter(|e| e.complete == complete)
-            .map(|e| e.ms.div_ceil(1000))
-    };
-    // What rtq knows is of one run. What the submitter or the estimator says is
-    // of the whole task.
-    let runs = u64::from(task.spec.runs());
-    let all = |one: Option<u64>| one.map(|secs| secs.saturating_mul(runs));
-    task.own_estimates = Some(OwnEstimates {
-        estimator_secs: task.spec.estimator_secs.take(),
-        history_secs: all(history.estimate(&task.spec.key)),
-        scripts_secs: all(secs(true)),
-        scripts_at_least_secs: all(secs(false)),
-    });
-    task
-}
-
 /// Keeps rtq from ending until whoever asked it to stop has the answer.
 #[must_use = "rtq may end as soon as this is dropped"]
 pub struct Answering<'a>(&'a Daemon);
 
 impl Drop for Answering<'_> {
     fn drop(&mut self) {
-        self.0.core().unanswered -= 1;
+        let _ = self.0.apply(&mut self.0.core(), Input::Answered);
         self.0.changed.notify_all();
     }
 }
@@ -383,6 +301,49 @@ impl Daemon {
         self.events.send(event);
     }
 
+    /// Gives the queue an input and does what it says to, with the queue still
+    /// held, so that files and listeners hear of changes in their order.
+    fn apply(&self, core: &mut Core, input: Input<Running>) -> Result<Done, Refused> {
+        let now = now_ms();
+        let mut done = Done::default();
+        for effect in core.queue.apply(now, input)? {
+            match effect {
+                Effect::Save(task) => self.save(&task),
+                Effect::Tell(event) => {
+                    if event.event == Kind::Deleted
+                        && let Some(id) = event.id
+                    {
+                        core.sizes.remove(&id);
+                        core.kept.remove(&id);
+                    }
+                    self.tell(event);
+                }
+                Effect::Log(message) => self.info(&message),
+                Effect::Answer(answer) => done.answer = Some(answer),
+                Effect::Start(id, submission) => done.start = Some((id, *submission)),
+                Effect::Kill => {
+                    if let Some(running) = core.queue.current_process() {
+                        running.tree.kill();
+                    }
+                }
+                // Lets go of a tree that no thread watches.
+                Effect::Release(running) => {
+                    if let Some(tree) = Arc::into_inner(running.tree) {
+                        tree.release();
+                    }
+                }
+                Effect::RecordRun { key, secs } => {
+                    if let Err(e) = self.store.record_run(&key, secs, now) {
+                        self.warn(&format!("cannot write history: {e:#}"));
+                    }
+                }
+                Effect::Learn(task) => self.learn(core, &task),
+                Effect::Exit(then) => done.exit = Some(then),
+            }
+        }
+        Ok(done)
+    }
+
     fn save(&self, task: &Task) {
         if let Err(e) = self.store.save_task(task) {
             self.warn(&format!("cannot save task {}: {e:#}", task.id));
@@ -446,34 +407,12 @@ impl Daemon {
             core.seen.settings = settings;
             self.events.send(Event::new(Kind::SettingsChanged));
         }
-        let now = now_ms();
-        let late: Vec<u64> = core
-            .running
-            .keys()
-            .filter(|id| !core.seen.late.contains(id))
-            .filter_map(|id| core.tasks.get(id))
-            .filter(|t| {
-                let expected = sched::expected(t, &core.history).0;
-                t.run_secs(now)
-                    .zip(expected)
-                    .is_some_and(|(run, x)| run > x)
-            })
-            .map(|t| t.id)
-            .collect();
-        for id in late {
-            core.seen.late.insert(id);
-            self.tell(Event::task(Kind::Late, id, State::Running));
-        }
-        let waiting = core.waiting(&config);
-        if sched::reordered(&core.seen.waiting, &waiting) {
-            self.events.send(Event::new(Kind::Reordered));
-        }
-        core.seen.waiting = waiting;
+        let _ = self.apply(&mut core, Input::Look(&config));
     }
 
     /// Deletes what is over the limits in the settings.
     fn tidy(&self) {
-        if self.core().unconfirmed {
+        if self.core().queue.unconfirmed() {
             return;
         }
         // With settings that cannot be read, nothing is deleted.
@@ -487,39 +426,34 @@ impl Daemon {
         if let Some(limit) = store::limit_bytes(config.keep_logs_gb) {
             let now = now_ms();
             // A finished task stops growing, so it is measured only once.
-            let settled = |t: &Task| {
+            let settled = |t: &AnyTask| {
                 t.state().is_finished()
                     && now.saturating_sub(t.finished_ms().unwrap_or(0)) >= KEEP_AT_LEAST_MS
             };
-            for task in core.tasks.values().filter(|t| settled(t)) {
+            let tasks = core.queue.all();
+            for task in tasks.values().filter(|t| settled(t)) {
                 core.sizes
                     .entry(task.id)
                     .or_insert_with(|| self.store.task_bytes(task.id));
             }
-            let kept = sched::waited_for(&core.tasks);
-            let sized = core
-                .tasks
+            let kept = core.queue.waited_for();
+            let sized = tasks
                 .values()
                 .filter(|t| t.state().is_finished() && !kept.contains(&t.id))
-                .map(|t| {
+                .map(|&t| {
                     let bytes = core.sizes.get(&t.id).copied();
                     (t, bytes.unwrap_or_else(|| self.store.task_bytes(t.id)))
                 });
-            for id in sched::over_limit(sized, Some(limit)) {
-                // Whoever waits for a task must get to see how it ended.
-                if !core.tasks.get(&id).is_some_and(settled) {
-                    continue;
-                }
+            // Whoever waits for a task must get to see how it ended.
+            let over: Vec<u64> = sched::over_limit(sized, Some(limit))
+                .into_iter()
+                .filter(|id| tasks.get(id).is_some_and(|t| settled(t)))
+                .collect();
+            for id in over {
                 match self.store.remove_task(id) {
                     Ok(()) => {
-                        core.tasks.remove(&id);
-                        core.sizes.remove(&id);
-                        core.kept.remove(&id);
                         self.info(&format!("task {id} deleted to stay within keep_logs_gb"));
-                        self.events.send(Event {
-                            id: Some(id),
-                            ..Event::new(Kind::Deleted)
-                        });
+                        let _ = self.apply(core, Input::Delete(id));
                     }
                     Err(e) => {
                         failed.insert(format!("{e:#}"));
@@ -528,11 +462,14 @@ impl Daemon {
             }
         }
         let keep = usize::try_from(config.keep_history).unwrap_or(usize::MAX);
-        if keep > 0 && (core.history.len() > keep || core.parts.kinds() > keep) {
+        if keep > 0 && (core.queue.history().len() > keep || core.queue.parts().kinds() > keep) {
             match self.store.trim_history(keep) {
                 Ok(()) => {
-                    core.history = self.store.history();
-                    core.parts = self.store.parts();
+                    let history = Input::History {
+                        tasks: self.store.history(),
+                        parts: self.store.parts(),
+                    };
+                    let _ = self.apply(core, history);
                     self.info("run times deleted to stay within keep_history");
                 }
                 Err(e) => {
@@ -552,8 +489,8 @@ impl Daemon {
         let log_of = |id| self.store.log_path(id).display().to_string();
         let now = now_ms();
         let mut snapshot = sched::snapshot(
-            core.tasks.values(),
-            &core.history,
+            core.queue.all().into_values(),
+            core.queue.history(),
             &config,
             log_of,
             now,
@@ -561,7 +498,7 @@ impl Daemon {
             ids,
         );
         snapshot.daemon_running = true;
-        snapshot.stopping = core.stopping;
+        snapshot.stopping = core.queue.stopping();
         snapshot
     }
 
@@ -577,10 +514,8 @@ impl Daemon {
     fn matching_ids(&self, query: &Query, limit: usize) -> (Vec<u64>, usize) {
         let unread: Vec<(u64, bool)> = {
             let core = self.core();
-            let unread = core
-                .tasks
-                .values()
-                .filter(|t| !core.kept.contains_key(&t.id));
+            let tasks = core.queue.all().into_values();
+            let unread = tasks.filter(|t| !core.kept.contains_key(&t.id));
             unread.map(|t| (t.id, t.state().is_finished())).collect()
         };
         // Read while the queue is not held.
@@ -599,11 +534,12 @@ impl Daemon {
             for (id, finished, kept) in read {
                 if !finished {
                     unfinished.insert(id, kept);
-                } else if core.tasks.contains_key(&id) {
+                } else if core.queue.get(id).is_some() {
                     core.kept.insert(id, kept);
                 }
             }
-            let tasks = core.tasks.values().cloned().collect::<Vec<_>>();
+            let tasks = core.queue.all().into_values().map(|t| t.to_task());
+            let tasks = tasks.collect::<Vec<_>>();
             (tasks, core.kept.clone(), unfinished)
         };
         let mut ids = search::matching(query, &tasks, |id| {
@@ -619,19 +555,20 @@ impl Daemon {
     /// The variables of one task, apart from the snapshot: they are too many to
     /// send with every list.
     pub fn environment(&self, id: u64) -> Option<Vec<(String, Option<String>)>> {
-        Some(self.core().tasks.get(&id)?.environment())
+        Some(self.core().queue.get(id)?.environment())
     }
 
     /// Apart from the view of the task: these change after it has ended.
     pub fn resubmits(&self, id: u64) -> Resubmits {
         let core = self.core();
-        let of = core.tasks.get(&id).and_then(|t| t.spec.resubmit_of);
+        let of = core.queue.get(id).and_then(|t| t.spec.resubmit_of);
         Resubmits {
             of,
-            of_kept: of.is_some_and(|of| core.tasks.contains_key(&of)),
+            of_kept: of.is_some_and(|of| core.queue.get(of).is_some()),
             later: core
-                .tasks
-                .values()
+                .queue
+                .all()
+                .into_values()
                 .filter(|t| t.spec.resubmit_of == Some(id))
                 .map(|t| t.id)
                 .collect(),
@@ -644,14 +581,14 @@ impl Daemon {
         // Cloned, so that the queue is not held while files are read.
         let (old, new, same_after) = {
             let core = self.core();
-            let new = core.tasks.get(&id)?;
-            let old = core.tasks.get(&new.spec.resubmit_of?)?;
+            let new = core.queue.get(id)?;
+            let old = core.queue.get(new.spec.resubmit_of?)?;
             let same_after = new
                 .spec
                 .after
-                .and_then(|after| core.tasks.get(&after))
+                .and_then(|after| core.queue.get(after))
                 .is_some_and(|after| after.spec.resubmit_of == old.spec.after);
-            (old.clone(), new.clone(), same_after)
+            (old.to_task(), new.to_task(), same_after)
         };
         let now = now_ms();
         let compared = |task| {
@@ -672,10 +609,15 @@ impl Daemon {
 
     /// The variables that `rtq` and the scripts of a task change or use.
     pub fn variables(&self, id: u64) -> Vec<Variable> {
-        let Some(task) = self.core().tasks.get(&id).cloned() else {
+        let Some(task) = self.task(id) else {
             return Vec::new();
         };
         variables::variables(&task, self.env_file(id).as_ref(), self.script(id).as_ref())
+    }
+
+    /// A copy of one task, so that the queue is not held while files are read.
+    fn task(&self, id: u64) -> Option<Task> {
+        self.core().queue.get(id).map(|task| task.to_task())
     }
 
     /// The env file of a task, if it was given one.
@@ -689,84 +631,48 @@ impl Daemon {
         // Read before the queue is locked, as it may be slow.
         let script = script::read(&submission, false);
         let mut core = self.core();
-        // Saved now, it would not be run by this process, and whoever sent it
-        // would not hear of it.
-        if core.ending {
-            bail!(ipc::ENDING);
-        }
-        if let Some(after) = submission.spec.after
-            && !core.tasks.contains_key(&after)
-        {
-            bail!("{} to wait for", self.store.no_task(after));
-        }
-        let task = new_task(core.next_id, submission, script, &core.history, &core.parts);
+        let refused = |refused| match refused {
+            Refused::NoTask(after) => anyhow!("{} to wait for", self.store.no_task(after)),
+            _ => anyhow!(ipc::ENDING),
+        };
+        let task = core
+            .queue
+            .draft(now_ms(), submission, script)
+            .map_err(refused)?;
+        let id = task.id;
         self.store.save_task(&task)?;
         // Only for reading later, so a task is not turned away over it.
-        kept.save(&self.store, task.id, |warning| self.warn(&warning));
-        core.next_id += 1;
-        let id = task.id;
-        core.tasks.insert(id, task);
-        self.tell(Event::task(Kind::Added, id, State::Queued));
-        // What it waits for may have failed before it was added.
-        self.end_blocked(&mut core);
+        kept.save(&self.store, id, |warning| self.warn(&warning));
+        self.apply(&mut core, Input::Add(Box::new(task)))
+            .map_err(refused)?;
         self.changed.notify_all();
         Ok(id)
     }
 
     /// Keeps rtq from ending until the value is dropped.
     fn hold(&self) -> Answering<'_> {
-        self.core().unanswered += 1;
+        let _ = self.apply(&mut self.core(), Input::Hold);
         Answering(self)
     }
 
     fn cancel(&self, id: u64) -> Result<String> {
         let mut core = self.core();
-        // A change now would be written by a program that may be taken back.
-        while core.unconfirmed {
-            if core.stopping.is_some() {
-                bail!("the update did not confirm this new rtq; try again");
-            }
-            core = self.changed.wait(core).unwrap_or_else(|e| e.into_inner());
-        }
-        let core = &mut *core;
-        let task = core.tasks.get(&id);
-        match task.with_context(|| self.store.no_task(id))?.state() {
-            State::Queued => {
-                if let Some(task) = Task::take_queued(&mut core.tasks, id) {
-                    let task: Task = task.cancel(now_ms(), None).into();
-                    self.save(&task);
-                    core.tasks.insert(id, task);
+        loop {
+            match self.apply(&mut core, Input::Cancel(id)) {
+                Ok(done) => {
+                    self.changed.notify_all();
+                    return done.answer.context("the cancel was not answered");
                 }
-                self.tell(Event::task(Kind::Cancelled, id, State::Cancelled));
-                let ended = self.end_blocked(core);
-                if core.is_empty() {
-                    self.events.send(Event::new(Kind::QueueEmpty));
+                // Until the update says that this program stays.
+                Err(Refused::Unconfirmed) => {
+                    if core.queue.stopping().is_some() {
+                        bail!("the update did not confirm this new rtq; try again");
+                    }
+                    core = self.changed.wait(core).unwrap_or_else(|e| e.into_inner());
                 }
-                self.changed.notify_all();
-                Ok(removed(id, &ended))
+                Err(_) => bail!(self.store.no_task(id)),
             }
-            State::Running => {
-                if let Some(running) = core.running.get_mut(&id) {
-                    running.cancelled = true;
-                    running.tree.kill();
-                } else {
-                    core.cancel_early.insert(id);
-                }
-                self.info(&format!("task {id} asked to stop"));
-                Ok(format!("task {id} is being stopped"))
-            }
-            state => Ok(format!("task {id} had already {}", state.label())),
         }
-    }
-
-    /// Ends the waiting tasks that can no longer start, and returns them.
-    fn end_blocked(&self, core: &mut Core) -> Vec<u64> {
-        let ended = end_blocked(&mut core.tasks);
-        for &id in &ended {
-            self.save(&core.tasks[&id]);
-            self.tell(Event::task(Kind::Cancelled, id, State::Cancelled));
-        }
-        ended
     }
 
     /// The refusal file a task was checked against, if there was one.
@@ -777,7 +683,7 @@ impl Daemon {
     /// The script a task runs, if its command names one.
     pub fn script(&self, id: u64) -> Option<Script> {
         // Cloned, so that the queue is not held while files are read.
-        let task = self.core().tasks.get(&id)?.clone();
+        let task = self.task(id)?;
         script::shown(&task, self.store.load_script(id))
     }
 
@@ -797,7 +703,7 @@ impl Daemon {
     /// The processes a task has started. `None` if none were recorded, as for
     /// a task that has not started.
     pub fn processes(&self, id: u64) -> Option<Tree> {
-        let running = self.core().running.get(&id).map(|r| r.processes.clone());
+        let running = self.core().queue.process(id).map(|r| r.processes.clone());
         match running {
             Some(tracker) => Some(
                 tracker
@@ -812,7 +718,7 @@ impl Daemon {
 
     /// Parts of the tree of those processes, without a copy of all of it.
     pub fn process_view(&self, id: u64, asked: &[Ask]) -> Option<View> {
-        let running = self.core().running.get(&id).map(|r| r.processes.clone());
+        let running = self.core().queue.process(id).map(|r| r.processes.clone());
         match running {
             Some(tracker) => Some(
                 tracker
@@ -828,7 +734,7 @@ impl Daemon {
     /// What a task used over time. `None` for a task that has not started or
     /// ran before this was recorded.
     pub fn usage(&self, id: u64) -> Option<Usage> {
-        let running = self.core().running.get(&id).map(|r| r.usage.clone());
+        let running = self.core().queue.process(id).map(|r| r.usage.clone());
         match running {
             Some(usage) => Some(usage.lock().unwrap_or_else(|e| e.into_inner()).clone()),
             None => self.store.load_usage(id),
@@ -844,7 +750,7 @@ impl Daemon {
 
     /// The scripts of a task as a graph, with how far it has got.
     pub fn graph(&self, id: u64) -> Option<Graph> {
-        let task = self.core().tasks.get(&id)?.clone();
+        let task = self.task(id)?;
         let processes = self.processes(id);
         let tree = processes.as_ref();
         let warning = chain::warning(&task.spec).map(str::to_string);
@@ -874,7 +780,7 @@ impl Daemon {
     /// the line with one command to each of its lines, and what those call.
     /// `None` for a task whose graph is not of such a line.
     pub fn chain_script(&self, id: u64) -> Option<Script> {
-        let task = self.core().tasks.get(&id)?.clone();
+        let task = self.task(id)?;
         match chain::of_task(&task.spec) {
             Some((chain::Parsed::Steps(steps), dialect)) => {
                 Some(self.read_chain(&task, &steps, dialect).0)
@@ -947,7 +853,7 @@ impl Daemon {
     }
 
     /// Keeps how long the scripts and programs of a successful task took.
-    fn learn(&self, parts: &mut History, task: &Task) {
+    fn learn(&self, core: &mut Core, task: &Task) {
         let Some(tree) = self.store.load_processes(task.id) else {
             return;
         };
@@ -961,9 +867,7 @@ impl Daemon {
         if let Err(e) = self.store.record_parts(&learned, now_ms()) {
             self.warn(&format!("cannot write history: {e:#}"));
         }
-        for (key, value) in learned {
-            parts.add(key, value);
-        }
+        let _ = self.apply(core, Input::Learned(learned));
     }
 
     /// Stops rtq, or restarts it, once the running task has ended: the queue
@@ -977,85 +881,19 @@ impl Daemon {
         } else {
             then
         };
-        let mut core = self.core();
-        core.unanswered += 1;
-        core.stopping = Some(then);
-        let core = &mut *core;
-        let was_empty = core.is_empty();
-        // In this order, so that `clear` also removes what `force` puts back.
-        if force {
-            self.kill_running(core);
-        }
-        if clear {
-            self.clear(core);
-        }
-        if !force && (!core.running.is_empty() || core.starting.is_some()) {
-            self.info("rtq stops once the running task has ended");
-            self.events.send(Event::new(Kind::StopPending));
-        }
-        if !was_empty && core.is_empty() {
-            self.events.send(Event::new(Kind::QueueEmpty));
-        }
+        let stop = Input::Stop { then, force, clear };
+        let _ = self.apply(&mut self.core(), stop);
         Answering(self)
     }
 
     /// Takes back a stop that waits for the running task. Removed tasks stay
     /// removed.
     fn resume(&self) -> Result<()> {
-        let mut core = self.core();
-        if core.ending {
+        if self.apply(&mut self.core(), Input::Resume).is_err() {
             bail!("rtq is already stopping");
         }
-        if core.stopping.take().is_some() {
-            self.info("the stop was taken back");
-            self.events.send(Event::new(Kind::StopWithdrawn));
-            self.changed.notify_all();
-        }
+        self.changed.notify_all();
         Ok(())
-    }
-
-    fn clear(&self, core: &mut Core) {
-        let ids: Vec<u64> = core.tasks.keys().copied().collect();
-        for id in ids {
-            if let Some(task) = Task::take_queued(&mut core.tasks, id) {
-                let task: Task = remove_by_clear(task).into();
-                // Its process, if it was killed, was ended by rtq.
-                if let Some(running) = core.running.get_mut(&id) {
-                    running.cancelled = true;
-                }
-                self.save(&task);
-                self.tell(Event::task(Kind::Cancelled, id, State::Cancelled));
-                core.tasks.insert(id, task);
-            }
-        }
-    }
-
-    /// Kills the running task and puts it back in the queue, unless it was
-    /// cancelled or has ended anyway. It is not finished, so its environment
-    /// is kept.
-    fn kill_running(&self, core: &mut Core) {
-        let mut cut_off: Vec<u64> = core
-            .running
-            .iter()
-            .filter(|(_, running)| !running.ended)
-            .map(|(&id, running)| {
-                running.tree.kill();
-                (id, running.cancelled)
-            })
-            .filter_map(|(id, cancelled)| (!cancelled).then_some(id))
-            .collect();
-        cut_off.extend(core.starting.filter(|id| !core.cancel_early.contains(id)));
-        for id in cut_off {
-            if let Some(task) = Task::take_running(&mut core.tasks, id) {
-                let task: Task = task
-                    .requeue("killed to stop rtq; runs again first".into())
-                    .into();
-                self.save(&task);
-                core.tasks.insert(id, task);
-                core.seen.late.remove(&id);
-                self.tell(Event::task(Kind::Interrupted, id, State::Queued));
-            }
-        }
     }
 
     /// Ends this process. Nothing is running any more.
@@ -1092,12 +930,14 @@ impl Daemon {
             // Wait for work, or for the end.
             let mut core = self.core();
             loop {
-                if let Some(then) = core.ends_now() {
-                    core.ending = true;
+                if core.queue.ends_now().is_some()
+                    && let Ok(done) = self.apply(&mut core, Input::End)
+                    && let Some(then) = done.exit
+                {
                     drop(core);
                     self.end(then);
                 }
-                if !core.holds() && core.tasks.values().any(|t| t.state() == State::Queued) {
+                if core.queue.ready() {
                     break;
                 }
                 core = self.changed.wait(core).unwrap_or_else(|e| e.into_inner());
@@ -1113,31 +953,8 @@ impl Daemon {
     /// Picks the next queued task and marks it running.
     fn take_next(&self) -> Option<(u64, Submission)> {
         let (config, _) = self.settings();
-        let mut core = self.core();
-        if core.holds() {
-            return None;
-        }
-        let queued = core
-            .tasks
-            .values()
-            .filter(|t| t.state() == State::Queued)
-            .collect();
-        let id = sched::order(queued, &core.history, &config, now_ms())
-            .first()?
-            .id;
-        let task: Task = Task::take_queued(&mut core.tasks, id)?
-            .start(now_ms())
-            .into();
-        self.save(&task);
-        self.tell(Event::task(Kind::Started, id, State::Running));
-        let submission = Submission {
-            spec: task.spec.clone(),
-            env: task.env().cloned(),
-            env_names: Vec::new(),
-        };
-        core.tasks.insert(id, task);
-        core.starting = Some(id);
-        Some((id, submission))
+        let done = self.apply(&mut self.core(), Input::Start(&config));
+        done.ok()?.start
     }
 
     fn run(&self, id: u64, submission: Submission) {
@@ -1161,38 +978,19 @@ impl Daemon {
                     let message = format!("could not start: {e:#}");
                     self.add_to_log(id, &message);
                     if run == 1 {
-                        self.complete(id, Outcome::Failed(None), Some(message));
+                        self.complete(Outcome::Failed(None), Some(message));
                         return;
                     }
                     tally.add(run, false, None);
                     continue;
                 }
             };
-            let before = {
-                let mut core = self.core();
-                // A cancel or a forced stop may have arrived while the process
-                // started, or since the run before.
-                let cancelled = core.cancel_early.remove(&id)
-                    || core.running.get(&id).is_some_and(|r| r.cancelled);
-                if cancelled || !is_running(&core, id) {
-                    tree.kill();
-                }
-                core.starting = None;
-                core.running.insert(
-                    id,
-                    Running {
-                        tree: tree.clone(),
-                        cancelled,
-                        ended: false,
-                        processes: processes.clone(),
-                        usage: usage.clone(),
-                    },
-                )
+            let running = Running {
+                tree: tree.clone(),
+                processes: processes.clone(),
+                usage: usage.clone(),
             };
-            // Lets go of the tree of the run before, which no thread watches.
-            if let Some(tree) = before.and_then(|r| Arc::into_inner(r.tree)) {
-                tree.release();
-            }
+            let _ = self.apply(&mut self.core(), Input::Spawned(running));
             // On a thread of its own, so that the end of the task is seen at
             // once.
             let watcher = {
@@ -1208,10 +1006,8 @@ impl Daemon {
             let ended_as = child.wait();
             // Between two runs the task has not ended, so a forced stop puts it
             // back in the queue.
-            if run == times
-                && let Some(running) = self.core().running.get_mut(&id)
-            {
-                running.ended = true;
+            if run == times {
+                let _ = self.apply(&mut self.core(), Input::LastRunEnded);
             }
             drop(task_ended);
             tree.wake();
@@ -1219,10 +1015,7 @@ impl Daemon {
             let _ = sampler.join();
             // Once more, for what the task leaves behind.
             look(&tree, &processes);
-            let over = {
-                let core = self.core();
-                core.running.get(&id).is_some_and(|r| r.cancelled) || !is_running(&core, id)
-            };
+            let over = self.core().queue.run_is_over();
             // A run that rtq ended says nothing about the command.
             if spec.repeat.is_some() && !over {
                 let passed = ended_as.as_ref().is_ok_and(ExitStatus::success);
@@ -1242,8 +1035,10 @@ impl Daemon {
         // the page never finds neither.
         let (cancelled, state) = {
             let core = self.core();
-            let cancelled = core.running.get(&id).is_some_and(|r| r.cancelled);
-            (cancelled, core.tasks.get(&id).map(Task::state))
+            (
+                core.queue.run_cancelled(),
+                core.queue.get(id).map(|task| task.state()),
+            )
         };
         // A task that was put back in the queue has not run, as far as it is
         // concerned.
@@ -1253,11 +1048,7 @@ impl Daemon {
             self.keep_usage(id, &usage);
             self.keep_found(id, &submission, &processes);
         }
-        let running = self.core().running.remove(&id);
-        let cancelled = running.as_ref().is_some_and(|r| r.cancelled);
-        if let Some(tree) = running.and_then(|r| Arc::into_inner(r.tree)) {
-            tree.release();
-        }
+        let cancelled = self.core().queue.run_cancelled();
         let note = spec.repeat.map(|_| tally.summary());
         if ran && spec.repeat.is_some() {
             self.add_to_log(id, &tally.log_line());
@@ -1276,9 +1067,9 @@ impl Daemon {
                 } else {
                     Outcome::Failed(status.code())
                 };
-                self.complete(id, outcome, note);
+                self.complete(outcome, note);
             }
-            Some(Err(e)) => self.complete(id, Outcome::Failed(None), Some(e.to_string())),
+            Some(Err(e)) => self.complete(Outcome::Failed(None), Some(e.to_string())),
             // Every task runs at least once, or has returned above.
             None => {}
         }
@@ -1295,82 +1086,10 @@ impl Daemon {
         }
     }
 
-    fn complete(&self, id: u64, outcome: Outcome, note: Option<String>) {
-        let mut core = self.core();
-        let core = &mut *core;
-        // Left behind when the process never started, or had already ended.
-        core.cancel_early.remove(&id);
-        core.starting = None;
-        core.seen.late.remove(&id);
-        let Some(task) = Task::take_running(&mut core.tasks, id) else {
-            return;
-        };
-        let task: Task = task.end(now_ms(), outcome, note).into();
-        let state = outcome.state();
-        if state == State::Succeeded {
-            // Of one run, so that the history is the same with and without
-            // `--repeat`.
-            let secs = task.run_secs(now_ms()).unwrap_or(0);
-            let secs = secs.div_ceil(u64::from(task.spec.runs()));
-            core.history.add(task.spec.key.clone(), secs);
-            if let Err(e) = self.store.record_run(&task.spec.key, secs, now_ms()) {
-                self.warn(&format!("cannot write history: {e:#}"));
-            }
-            self.learn(&mut core.parts, &task);
-        }
-        self.save(&task);
-        core.tasks.insert(id, task);
-        let kind = match state {
-            State::Cancelled => Kind::Cancelled,
-            _ => Kind::Finished,
-        };
-        self.tell(Event::task(kind, id, state));
-        self.end_blocked(core);
-        if core.is_empty() {
-            self.events.send(Event::new(Kind::QueueEmpty));
-        }
+    /// Ends the run, and the task if it still has it.
+    fn complete(&self, outcome: Outcome, note: Option<String>) {
+        let _ = self.apply(&mut self.core(), Input::Ended(outcome, note));
     }
-}
-
-fn is_running(core: &Core, id: u64) -> bool {
-    core.tasks
-        .get(&id)
-        .is_some_and(|task| task.state() == State::Running)
-}
-
-/// Ends a waiting task for `rtq stop --clear`.
-pub(crate) fn remove_by_clear(task: Task<Queued>) -> Task<Finished> {
-    task.cancel(now_ms(), Some("removed by `rtq stop --clear`".into()))
-}
-
-/// Marks the queued tasks that can never start as cancelled, with the reason,
-/// and returns them. The caller saves them.
-pub(crate) fn end_blocked(tasks: &mut BTreeMap<u64, Task>) -> Vec<u64> {
-    let mut ended = Vec::new();
-    for (id, why) in sched::never_start(tasks) {
-        if let Some(task) = Task::take_queued(tasks, id) {
-            tasks.insert(id, task.cancel(now_ms(), Some(why)).into());
-            ended.push(id);
-        }
-    }
-    ended
-}
-
-/// What a cancel of a waiting task says, with the tasks it took along.
-pub(crate) fn removed(id: u64, ended: &[u64]) -> String {
-    let mut message = format!("task {id} removed from the queue");
-    if !ended.is_empty() {
-        let ids: Vec<String> = ended.iter().map(u64::to_string).collect();
-        let (noun, them) = match ids.len() {
-            1 => ("task", "it"),
-            _ => ("tasks", "them"),
-        };
-        message += &format!(
-            "; {noun} {}, waiting for {them} or for each other, will not run",
-            ids.join(", ")
-        );
-    }
-    message
 }
 
 /// The log, ready for what one run prints. A repeated task keeps the runs
@@ -1519,14 +1238,7 @@ impl Daemon {
         if let Err(e) = self.store.migrate_config() {
             self.warn(&format!("cannot bring the settings up to date: {e:#}"));
         }
-        let mut core = self.core();
-        for id in std::mem::take(&mut core.unsaved) {
-            if let Some(task) = core.tasks.get(&id) {
-                self.save(task);
-            }
-        }
-        core.unconfirmed = false;
-        drop(core);
+        let _ = self.apply(&mut self.core(), Input::Confirm);
         self.changed.notify_all();
     }
 }
@@ -1611,57 +1323,25 @@ fn log_panics(store: &Store) {
 /// The queue as its files have it, with what is to be said of taking it up.
 /// Tasks that were cut off are ended, and saved unless `unconfirmed`.
 fn take_up(store: &Store, config: &Config, unconfirmed: bool) -> Result<(Core, Vec<Event>)> {
-    let mut tasks = BTreeMap::new();
-    let mut changed = Vec::new();
-    let mut startup = vec![Event::new(Kind::RtqStarted)];
-    for task in store.load_tasks() {
-        // Left over from a run that ended without cleaning up.
-        let task = match task.stage() {
-            Staged::Running(task) => {
-                let note = Some("rtq ended while the task ran".into());
-                let task: Task = task.end(now_ms(), Outcome::Interrupted, note).into();
-                changed.push(task.id);
-                startup.push(Event::task(Kind::Interrupted, task.id, task.state()));
-                task
-            }
-            Staged::Queued(task) => task.into(),
-            Staged::Finished(task) => task.into(),
-        };
-        tasks.insert(task.id, task);
-    }
-    for id in end_blocked(&mut tasks) {
-        changed.push(id);
-        startup.push(Event::task(Kind::Cancelled, id, State::Cancelled));
-    }
-    if !unconfirmed {
-        for id in std::mem::take(&mut changed) {
-            store.save_task(&tasks[&id])?;
+    let empty = Queue::new(store.history(), store.parts(), store.last_id() + 1);
+    let tasks = store.load_tasks();
+    let (queue, effects) = Queue::take_up(now_ms(), tasks, empty, config, unconfirmed);
+    let mut startup = Vec::new();
+    for effect in effects {
+        match effect {
+            Effect::Save(task) => store.save_task(&task)?,
+            Effect::Tell(event) => startup.push(event),
+            _ => {}
         }
     }
     let mut core = Core {
-        history: store.history(),
-        parts: store.parts(),
+        queue,
         sizes: BTreeMap::new(),
         kept: BTreeMap::new(),
-        next_id: store.last_id() + 1,
-        tasks,
-        running: BTreeMap::new(),
-        cancel_early: BTreeSet::new(),
-        starting: None,
-        stopping: None,
-        unanswered: 0,
-        ending: false,
-        unconfirmed,
-        unsaved: changed,
         seen: Seen::default(),
     };
     core.seen.settings = settings_text(config);
     core.seen.values = setting_values(config);
-    core.seen.waiting = core.waiting(config);
-    // Some tasks were cut off and nothing is left to do.
-    if startup.len() > 1 && core.is_empty() {
-        startup.push(Event::new(Kind::QueueEmpty));
-    }
     Ok((core, startup))
 }
 
@@ -1740,6 +1420,7 @@ mod tests {
 
     use super::*;
     use crate::model::Priority;
+    use crate::queue::{self, removed};
     use crate::testing::{self, Folder};
 
     /// The daemon of the queue in `folder`, as a scheduler can share it.
@@ -1768,7 +1449,7 @@ mod tests {
     }
 
     /// Which of the fields that depend on its state a task has.
-    pub(super) fn filled(task: &Task) -> (bool, bool, Option<i32>, bool) {
+    pub(super) fn filled(task: &AnyTask) -> (bool, bool, Option<i32>, bool) {
         (
             task.started_ms().is_some(),
             task.finished_ms().is_some(),
@@ -1789,17 +1470,15 @@ mod tests {
     fn add(daemon: &Daemon, id: u64, state: State, spec: impl Into<Submission>) {
         let task = testing::task(id, state, spec);
         daemon.save(&task);
-        let mut core = daemon.core();
-        core.next_id = core.next_id.max(id + 1);
-        core.tasks.insert(id, task);
+        daemon.core().queue.put(task);
     }
 
     fn change(daemon: &Daemon, id: u64, change: impl FnOnce(&mut Task)) {
-        change(daemon.core().tasks.get_mut(&id).unwrap());
+        daemon.core().queue.change(id, change);
     }
 
     fn state(daemon: &Daemon, id: u64) -> State {
-        daemon.core().tasks[&id].state()
+        daemon.core().queue.task(id).state()
     }
 
     fn after(mut spec: Spec, id: u64) -> Spec {
@@ -1813,17 +1492,15 @@ mod tests {
         let (child, tree) = start(&spec_in(home, &sleep(30)).into(), &log).unwrap();
         let running = Running {
             tree: Arc::new(tree),
-            cancelled: false,
-            ended: false,
             processes: Arc::new(Mutex::new(Tracker::new(&Submission::default()))),
             usage: Arc::new(Mutex::new(Usage::new())),
         };
-        daemon.core().running.insert(id, running);
+        daemon.core().queue.occupy(id, running);
         child
     }
 
     fn end(daemon: &Daemon, id: u64, mut child: std::process::Child) {
-        daemon.core().running[&id].tree.kill();
+        daemon.core().queue.process(id).unwrap().tree.kill();
         child.wait().unwrap();
     }
 
@@ -1930,14 +1607,20 @@ mod tests {
     fn what_waits_is_listed_in_order_and_the_queue_is_empty_when_all_ended() {
         let home = Folder::new();
         let daemon = daemon(&home);
-        assert!(daemon.core().is_empty());
-        assert_eq!(daemon.core().waiting(&Config::default()), Vec::<u64>::new());
+        assert!(daemon.core().queue.is_empty());
+        assert_eq!(
+            daemon.core().queue.waiting(&Config::default(), now_ms()),
+            Vec::<u64>::new()
+        );
         add(&daemon, 4, State::Succeeded, spec_in(&home, "a"));
         add(&daemon, 5, State::Running, spec_in(&home, "b"));
-        assert!(!daemon.core().is_empty());
+        assert!(!daemon.core().queue.is_empty());
         add(&daemon, 6, State::Queued, spec_in(&home, "c"));
         add(&daemon, 7, State::Queued, spec_in(&home, "d"));
-        assert_eq!(daemon.core().waiting(&Config::default()), [6, 7]);
+        assert_eq!(
+            daemon.core().queue.waiting(&Config::default(), now_ms()),
+            [6, 7]
+        );
     }
 
     #[test]
@@ -2115,7 +1798,7 @@ mod tests {
     fn finished(home: &Folder, daemon: &Daemon, id: u64, finished_ms: u64) {
         add(daemon, id, State::Succeeded, spec_in(home, "a"));
         change(daemon, id, |task| task.force_finished(finished_ms));
-        daemon.save(&daemon.core().tasks[&id].clone());
+        daemon.save(&daemon.core().queue.task(id));
         std::fs::write(daemon.store.log_path(id), [b'x'; 5000]).unwrap();
     }
 
@@ -2172,7 +1855,7 @@ mod tests {
         home.write("config.toml", "keep_logs_gb = 0.000001");
         daemon.tidy();
         assert_eq!(heard(&events), [(Kind::Deleted, Some(2))]);
-        let kept: Vec<u64> = daemon.core().tasks.keys().copied().collect();
+        let kept = daemon.core().queue.ids();
         assert_eq!(kept, [3, 4, 5]);
         assert!(!daemon.store.task_dir(2).exists());
         assert!(log_of(&daemon).contains("task 2 deleted"));
@@ -2191,11 +1874,13 @@ mod tests {
                     daemon.store.record_run(key, 1, at as u64).unwrap();
                 }
             }
-            daemon.core().history = daemon.store.history();
-            daemon.core().parts = daemon.store.parts();
+            daemon
+                .core()
+                .queue
+                .set_history(daemon.store.history(), daemon.store.parts());
             let kinds = || {
                 let core = daemon.core();
-                core.history.len() + core.parts.kinds()
+                core.queue.history().len() + core.queue.parts().kinds()
             };
             for keep in [0, 3] {
                 home.write("config.toml", &format!("keep_history = {keep}"));
@@ -2312,7 +1997,7 @@ mod tests {
     fn run_next(daemon: &Daemon) -> Task {
         let (id, spec) = daemon.take_next().unwrap();
         daemon.run(id, spec);
-        daemon.core().tasks[&id].clone()
+        daemon.core().queue.task(id)
     }
 
     fn task_log(daemon: &Daemon, id: u64) -> String {
@@ -2344,9 +2029,9 @@ mod tests {
                 "rtq: 1 of 3 runs passed; failed: 2, 3",
             ]
         );
-        assert!(daemon.core().running.is_empty());
+        assert!(daemon.core().queue.run_of().is_none());
         // A task that failed teaches nothing.
-        assert_eq!(daemon.core().history.estimate(&task.spec.key), None);
+        assert_eq!(daemon.core().queue.history().estimate(&task.spec.key), None);
     }
 
     #[test]
@@ -2363,16 +2048,16 @@ mod tests {
         );
         assert_eq!(task.note(), Some("3 of 3 runs passed"));
         let whole = task.run_secs(now_ms()).unwrap();
-        let one = daemon.core().history.estimate(&line).unwrap();
+        let one = daemon.core().queue.history().estimate(&line).unwrap();
         assert_eq!(one, whole.div_ceil(3));
         // The script ran thrice, so its own time is not learned from this.
         daemon.submit(spec_in(&home, &line)).unwrap();
-        let next = daemon.core().tasks[&2].clone();
+        let next = daemon.core().queue.task(2);
         assert_eq!(next.script_estimates[0].path, task.script_estimates[0].path);
         assert_eq!(next.own_estimates.unwrap().history_secs, Some(one));
 
         daemon.submit(repeated(spec_in(&home, &line), 10)).unwrap();
-        let tenfold = daemon.core().tasks[&3].clone();
+        let tenfold = daemon.core().queue.task(3);
         let own = tenfold.own_estimates.unwrap();
         assert_eq!(own.history_secs, Some(10 * one));
         // What its programs took is of one run too.
@@ -2380,7 +2065,7 @@ mod tests {
         assert_eq!(own.scripts_secs, Some(10 * single));
         // And so is the history that is looked up for a task that has no more.
         let bare = crate::testing::queued(4, repeated(spec_in(&home, &line), 10));
-        let history = daemon.core().history.clone();
+        let history = daemon.core().queue.history().clone();
         assert_eq!(sched::expected(&bare, &history).0, Some(10 * one));
     }
 
@@ -2422,7 +2107,7 @@ mod tests {
         let (id, spec) = daemon.take_next().unwrap();
         let runner = daemon.clone();
         let running = std::thread::spawn(move || runner.run(id, spec));
-        while !daemon.core().running.contains_key(&id) {
+        while !daemon.core().queue.process(id).is_some() {
             std::thread::sleep(Duration::from_millis(10));
         }
         running
@@ -2436,7 +2121,7 @@ mod tests {
         let running = long_runs(&home, &daemon);
         daemon.cancel(1).unwrap();
         running.join().unwrap();
-        let task = daemon.core().tasks[&1].clone();
+        let task = daemon.core().queue.task(1);
         assert_eq!(task.state(), State::Cancelled);
         assert_eq!(
             task.note(),
@@ -2453,7 +2138,7 @@ mod tests {
         let running = long_runs(&home, &daemon);
         drop(daemon.stop(Stopping::Stop, true, false));
         running.join().unwrap();
-        let task = daemon.core().tasks[&1].clone();
+        let task = daemon.core().queue.task(1);
         assert_eq!(task.state(), State::Queued);
         assert_eq!(task.note(), Some("killed to stop rtq; runs again first"));
         assert!(!task_log(&daemon, 1).contains("runs passed"));
@@ -2490,7 +2175,7 @@ mod tests {
         let runner = daemon.clone();
         let running = std::thread::spawn(move || runner.run(id, spec));
         let processes = loop {
-            if let Some(running) = daemon.core().running.get(&id) {
+            if let Some(running) = daemon.core().queue.process(id) {
                 break running.processes.clone();
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -2498,7 +2183,7 @@ mod tests {
         // Held, so that the task cannot be completed once its process has ended.
         let held = processes.lock().unwrap();
         let waited = Instant::now();
-        while !daemon.core().running[&id].ended {
+        while !daemon.core().queue.last_run_ended() {
             assert!(waited.elapsed() < Duration::from_secs(20), "never ended");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -2516,21 +2201,21 @@ mod tests {
         let daemon = daemon(&home);
         let line = script_in(&home, &sleep(1));
         let first = daemon.submit(spec_in(&home, &line)).unwrap();
-        let estimates = daemon.core().tasks[&first].own_estimates.unwrap();
+        let estimates = daemon.core().queue.task(first).own_estimates.unwrap();
         assert_eq!(estimates.scripts_secs, None);
         let (id, spec) = daemon.take_next().unwrap();
         daemon.run(id, spec);
 
         assert_eq!(state(&daemon, id), State::Succeeded);
-        assert!(daemon.core().running.is_empty());
+        assert!(daemon.core().queue.run_of().is_none());
         assert!(!daemon.processes(id).unwrap().processes.is_empty());
         assert!(daemon.usage(id).is_some());
         assert!(daemon.store.load_script(id).is_some());
         assert_eq!(daemon.graph(id).unwrap().nodes.len(), 1);
-        assert!(daemon.core().history.estimate(&line).is_some());
+        assert!(daemon.core().queue.history().estimate(&line).is_some());
 
         let second = daemon.submit(spec_in(&home, &line)).unwrap();
-        let estimates = daemon.core().tasks[&second].own_estimates.unwrap();
+        let estimates = daemon.core().queue.task(second).own_estimates.unwrap();
         assert!(estimates.scripts_secs.is_some_and(|secs| secs > 0));
         assert_eq!(estimates.scripts_at_least_secs, None);
     }
@@ -2541,7 +2226,7 @@ mod tests {
         let daemon = daemon(&home);
         let line = script_in(&home, "");
         let id = daemon.submit(spec_in(&home, &line)).unwrap();
-        let task = daemon.core().tasks[&id].clone();
+        let task = daemon.core().queue.task(id);
         assert_eq!(task.script_estimates[0].ms, 0);
         let estimates = task.own_estimates.unwrap();
         assert_eq!(estimates.scripts_secs, None);
@@ -2586,7 +2271,7 @@ mod tests {
         let child = occupy(&home, &daemon, 1);
         let (tracker, usage) = {
             let core = daemon.core();
-            let running = &core.running[&1];
+            let running = core.queue.process(1).unwrap();
             (running.processes.clone(), running.usage.clone())
         };
         tracker.lock().unwrap().missed();
@@ -2696,8 +2381,7 @@ mod tests {
         add(&daemon, 1, State::Running, spec_in(&home, "a"));
         let mut child = occupy(&home, &daemon, 1);
         assert_eq!(daemon.cancel(1).unwrap(), "task 1 is being stopped");
-        assert!(daemon.core().running[&1].cancelled);
-        assert!(daemon.core().cancel_early.is_empty());
+        assert!(daemon.core().queue.run_cancelled());
         assert!(until(|| child.try_wait().unwrap().is_some()));
     }
 
@@ -2722,8 +2406,11 @@ mod tests {
         add(&daemon, 2, State::Failed, spec_in(&home, "a"));
         add(&daemon, 3, State::Queued, after(spec_in(&home, "b"), 2));
         add(&daemon, 4, State::Queued, after(spec_in(&home, "c"), 3));
-        assert_eq!(end_blocked(&mut daemon.core().tasks), [3, 4]);
-        assert!(daemon.core().tasks[&3].note().is_some());
+        let mut tasks: BTreeMap<u64, Task> = (daemon.core().queue.all().into_iter())
+            .map(|(id, task)| (id, task.to_task()))
+            .collect();
+        assert_eq!(queue::end_blocked(now_ms(), &mut tasks), [3, 4]);
+        assert!(tasks[&3].note().is_some());
     }
 
     #[test]
@@ -2732,45 +2419,44 @@ mod tests {
         let daemon = daemon(&home);
         assert!(daemon.take_next().is_none());
         add(&daemon, 3, State::Queued, spec_in(&home, "a"));
-        daemon.core().stopping = Some(Stopping::Stop);
+        daemon.core().queue.hold_back(Some(Stopping::Stop), false);
         assert!(daemon.take_next().is_none());
-        daemon.core().stopping = None;
+        daemon.core().queue.hold_back(None, false);
         assert_eq!(daemon.take_next().unwrap().0, 3);
         assert_eq!(state(&daemon, 3), State::Running);
-        assert_eq!(daemon.core().starting, Some(3));
+        assert_eq!(daemon.core().queue.starting(), Some(3));
     }
 
     #[test]
     fn how_a_task_ended_is_kept_and_told() {
         let home = Folder::new();
         let daemon = daemon(&home);
-        for id in 1..=3 {
+        let events = daemon.subscribe(None);
+        let run = |id| {
             add(&daemon, id, State::Running, spec_in(&home, "key"));
             change(&daemon, id, |task| task.force_started(Some(now_ms())));
-        }
-        daemon.core().seen.late.insert(1);
-        daemon.core().cancel_early.insert(1);
-        daemon.core().starting = Some(1);
-        let events = daemon.subscribe(None);
+        };
+        add(&daemon, 4, State::Queued, spec_in(&home, "other"));
 
-        daemon.complete(1, Outcome::Failed(Some(2)), Some("note".into()));
+        run(1);
+        daemon.complete(Outcome::Failed(Some(2)), Some("note".into()));
         assert_eq!(heard(&events), [(Kind::Finished, Some(1))]);
         assert_eq!(daemon.store.history().len(), 0);
-        let core = daemon.core();
-        assert!(core.seen.late.is_empty() && core.cancel_early.is_empty());
-        assert_eq!(core.starting, None);
-        assert_eq!(core.tasks[&1].exit_code(), Some(2));
-        drop(core);
+        assert_eq!(daemon.core().queue.run_of(), None);
+        assert_eq!(daemon.core().queue.task(1).exit_code(), Some(2));
 
-        daemon.complete(2, Outcome::Cancelled(None), None);
+        run(2);
+        daemon.complete(Outcome::Cancelled(None), None);
         assert_eq!(heard(&events), [(Kind::Cancelled, Some(2))]);
-        // An ended task does not end again, and an unknown one not at all.
-        daemon.complete(2, Outcome::Succeeded, None);
-        daemon.complete(9, Outcome::Succeeded, None);
+        // There is no run left to end.
+        daemon.complete(Outcome::Succeeded, None);
         assert_eq!(heard(&events), []);
         assert_eq!(state(&daemon, 2), State::Cancelled);
 
-        daemon.complete(3, Outcome::Succeeded, None);
+        daemon.cancel(4).unwrap();
+        heard(&events);
+        run(3);
+        daemon.complete(Outcome::Succeeded, None);
         assert_eq!(
             heard(&events),
             [(Kind::Finished, Some(3)), (Kind::QueueEmpty, None)]
@@ -2809,12 +2495,12 @@ mod tests {
         let daemon = daemon(&home);
         update::record(&daemon.store, now_ms()).unwrap();
         add(&daemon, 1, State::Queued, Spec::default());
-        daemon.core().unconfirmed = true;
+        daemon.core().queue.hold_back(None, true);
         let asked = daemon.clone();
         let cancels = std::thread::spawn(move || asked.cancel(1));
         std::thread::sleep(Duration::from_millis(200));
         assert!(!cancels.is_finished());
-        assert_eq!(daemon.core().tasks[&1].state(), State::Queued);
+        assert_eq!(daemon.core().queue.task(1).state(), State::Queued);
         update::remove(&daemon.store).unwrap();
         daemon.await_confirmation(UNCONFIRMED_FOR);
         cancels.join().unwrap().unwrap();
@@ -2828,7 +2514,7 @@ mod tests {
         let daemon = daemon(&home);
         update::record(&daemon.store, now_ms()).unwrap();
         add(&daemon, 1, State::Queued, Spec::default());
-        daemon.core().unconfirmed = true;
+        daemon.core().queue.hold_back(None, true);
         let asked = daemon.clone();
         let cancels = std::thread::spawn(move || asked.cancel(1));
         std::thread::sleep(Duration::from_millis(200));
@@ -2844,15 +2530,15 @@ mod tests {
         let daemon = daemon(&home);
         add(&daemon, 1, State::Queued, Spec::default());
         change(&daemon, 1, |task| task.force_state(State::Interrupted));
-        daemon.core().unconfirmed = true;
-        daemon.core().unsaved = vec![1];
+        daemon.core().queue.hold_back(None, true);
+        daemon.core().queue.set_unsaved(vec![1]);
         assert_eq!(daemon.store.load_task(1).unwrap().state(), State::Queued);
         daemon.await_confirmation(UNCONFIRMED_FOR);
         assert_eq!(
             daemon.store.load_task(1).unwrap().state(),
             State::Interrupted
         );
-        assert!(daemon.core().unsaved.is_empty());
+        assert!(daemon.core().queue.unsaved().is_empty());
     }
 
     #[test]
@@ -2862,16 +2548,16 @@ mod tests {
         let daemon = daemon(&home);
         update::record(&daemon.store, now_ms()).unwrap();
         add(&daemon, 1, State::Queued, Spec::default());
-        daemon.core().unconfirmed = true;
+        daemon.core().queue.hold_back(None, true);
         assert!(daemon.take_next().is_none());
 
         let held = daemon.clone();
         let waits = std::thread::spawn(move || held.await_confirmation(UNCONFIRMED_FOR));
         std::thread::sleep(Duration::from_millis(200));
-        assert!(daemon.core().unconfirmed);
+        assert!(daemon.core().queue.unconfirmed());
         update::remove(&daemon.store).unwrap();
         waits.join().unwrap();
-        assert!(!daemon.core().unconfirmed);
+        assert!(!daemon.core().queue.unconfirmed());
         assert_eq!(daemon.take_next().unwrap().0, 1);
     }
 
@@ -2882,9 +2568,9 @@ mod tests {
         for (stopping, unconfirmed) in [(false, false), (true, false), (false, true), (true, true)]
         {
             let mut core = daemon.core();
-            core.stopping = stopping.then_some(Stopping::Stop);
-            core.unconfirmed = unconfirmed;
-            assert_eq!(core.holds(), stopping || unconfirmed);
+            core.queue
+                .hold_back(stopping.then_some(Stopping::Stop), unconfirmed);
+            assert_eq!(core.queue.holds(), stopping || unconfirmed);
         }
     }
 
@@ -2895,9 +2581,9 @@ mod tests {
         let daemon = daemon(&home);
         update::record(&daemon.store, now_ms()).unwrap();
         add(&daemon, 1, State::Queued, Spec::default());
-        daemon.core().unconfirmed = true;
+        daemon.core().queue.hold_back(None, true);
         daemon.await_confirmation(Duration::from_millis(100));
-        assert_eq!(daemon.core().ends_now(), Some(Stopping::Stop));
+        assert_eq!(daemon.core().queue.ends_now(), Some(Stopping::Stop));
         assert!(daemon.take_next().is_none());
         assert_eq!(state(&daemon, 1), State::Queued);
     }
@@ -2914,7 +2600,7 @@ mod tests {
         drop(answering);
         assert_eq!(heard(&events), [(Kind::StopPending, None)]);
         assert_eq!(daemon.snapshot(&[], 0).stopping, Some(Stopping::Stop));
-        assert_eq!(daemon.core().ends_now(), None);
+        assert_eq!(daemon.core().queue.ends_now(), None);
         assert!(child.try_wait().unwrap().is_none());
         assert_eq!([1, 2, 3].map(|id| state(&daemon, id))[0], State::Running);
         assert!(daemon.take_next().is_none());
@@ -2930,14 +2616,14 @@ mod tests {
     fn rtq_ends_once_nothing_runs_and_the_answer_is_out() {
         let home = Folder::new();
         let daemon = daemon(&home);
-        assert_eq!(daemon.core().ends_now(), None);
+        assert_eq!(daemon.core().queue.ends_now(), None);
         let answering = daemon.stop(Stopping::Restart, false, false);
-        assert_eq!(daemon.core().ends_now(), None);
+        assert_eq!(daemon.core().queue.ends_now(), None);
         drop(answering);
-        assert_eq!(daemon.core().ends_now(), Some(Stopping::Restart));
-        daemon.core().starting = Some(1);
-        assert_eq!(daemon.core().ends_now(), None);
-        daemon.core().ending = true;
+        assert_eq!(daemon.core().queue.ends_now(), Some(Stopping::Restart));
+        add(&daemon, 1, State::Running, spec_in(&home, "a"));
+        assert_eq!(daemon.core().queue.ends_now(), None);
+        daemon.core().queue.set_ending();
         assert!(daemon.resume().is_err());
     }
 
@@ -2952,7 +2638,7 @@ mod tests {
             task.spec.priority = Priority::Low;
             task.force_started(Some(now_ms()));
         });
-        daemon.core().seen.late.insert(1);
+        *daemon.core().queue.late() = true;
         let events = daemon.subscribe(None);
 
         drop(daemon.stop(Stopping::Stop, true, false));
@@ -2962,12 +2648,14 @@ mod tests {
         assert_eq!((saved.state(), saved.first()), (State::Queued, true));
         assert_eq!(saved.started_ms(), None);
         assert!(saved.env().is_some() && saved.note().is_some());
-        assert!(daemon.core().seen.late.is_empty());
         assert_eq!([state(&daemon, 2), state(&daemon, 3)], [State::Queued; 2]);
-        assert_eq!(daemon.core().waiting(&Config::default()), [1, 2, 3]);
+        assert_eq!(
+            daemon.core().queue.waiting(&Config::default(), now_ms()),
+            [1, 2, 3]
+        );
 
-        daemon.core().running.clear();
-        daemon.core().stopping = None;
+        daemon.core().queue.clear_run();
+        daemon.core().queue.hold_back(None, false);
         assert_eq!(daemon.take_next().unwrap().0, 1);
         let again = daemon.store.load_task(1).unwrap();
         assert_eq!((again.first(), again.note()), (false, None));
@@ -2981,11 +2669,10 @@ mod tests {
             let daemon = daemon(&home);
             add(&daemon, 1, State::Running, spec_in(&home, "a"));
             let child = occupy(&home, &daemon, 1);
-            {
-                let mut core = daemon.core();
-                let running = core.running.get_mut(&1).unwrap();
-                running.ended = ended;
-                running.cancelled = !ended;
+            if ended {
+                let _ = daemon.apply(&mut daemon.core(), Input::LastRunEnded);
+            } else {
+                daemon.core().queue.cancel_run();
             }
             drop(daemon.stop(Stopping::Stop, true, false));
             assert_eq!(state(&daemon, 1), State::Running);
@@ -3003,8 +2690,7 @@ mod tests {
         assert_eq!(state(&daemon, 1), State::Queued);
 
         add(&daemon, 2, State::Running, spec_in(&home, "b"));
-        daemon.core().starting = Some(2);
-        daemon.core().cancel_early.insert(2);
+        daemon.core().queue.cancel_run();
         drop(daemon.stop(Stopping::Stop, true, false));
         assert_eq!(state(&daemon, 2), State::Running);
     }
@@ -3014,7 +2700,7 @@ mod tests {
         let (id, spec) = daemon.take_next().unwrap();
         let running = daemon.clone();
         let run = std::thread::spawn(move || running.run(id, spec));
-        assert!(until(|| daemon.core().running.contains_key(&id)));
+        assert!(until(|| daemon.core().queue.process(id).is_some()));
         meanwhile(daemon);
         run.join().unwrap();
         id
@@ -3133,7 +2819,7 @@ mod tests {
         // These tasks are only in memory. The files cannot answer either search.
         for (id, line) in [(1, "lint"), (2, "build"), (3, "lint")] {
             let task = crate::testing::queued(id, spec_in(&home, line));
-            daemon.core().tasks.insert(id, task);
+            daemon.core().queue.put(task);
         }
         for (typed, regex, limit, expected) in
             [("lint", false, 1, vec![3]), ("^bu.ld$", true, 5, vec![2])]
@@ -3251,11 +2937,11 @@ mod tests {
         assert_eq!(state(&daemon, 1), State::Interrupted);
         assert_eq!(state(&daemon, 2), State::Cancelled);
         // The helper of the tests fills a task as rtq does.
-        for task in daemon.core().tasks.values() {
+        for task in daemon.core().queue.all().into_values() {
             let made = testing::task(task.id, task.state(), task.spec.clone());
             assert_eq!(filled(task), filled(&made), "{:?}", task.state());
         }
-        assert_eq!(daemon.core().next_id, 3);
+        assert_eq!(daemon.core().queue.next_id(), 3);
         let kinds: Vec<Kind> = heard(&daemon.subscribe(Some(0)))
             .into_iter()
             .map(|(kind, _)| kind)
@@ -3351,7 +3037,7 @@ mod tests {
         let daemon = daemon(&home);
         update::record(&home.store(), now_ms()).unwrap();
         let answering = daemon.stop(Stopping::Restart, false, false);
-        assert_eq!(daemon.core().stopping, Some(Stopping::Stop));
+        assert_eq!(daemon.core().queue.stopping(), Some(Stopping::Stop));
         drop(answering);
     }
 
@@ -3360,16 +3046,16 @@ mod tests {
         let home = Folder::new();
         let daemon = daemon(&home);
         let (first, second) = (daemon.hold(), daemon.hold());
-        assert_eq!(daemon.core().unanswered, 2);
+        assert_eq!(daemon.core().queue.unanswered(), 2);
         drop((first, second));
-        assert_eq!(daemon.core().unanswered, 0);
+        assert_eq!(daemon.core().queue.unanswered(), 0);
     }
 
     #[test]
     fn an_ending_rtq_takes_no_task() {
         let home = Folder::new();
         let daemon = daemon(&home);
-        daemon.core().ending = true;
+        daemon.core().queue.set_ending();
         let error = daemon.submit(Spec::default()).unwrap_err();
         assert_eq!(error.to_string(), ipc::ENDING);
         assert!(home.store().load_tasks().is_empty());
@@ -3400,11 +3086,11 @@ mod tests {
         {
             let mut core = fresh.core();
             for task in old.store.load_tasks() {
-                core.tasks.insert(task.id, task);
+                core.queue.put(task);
             }
-            assert_eq!(end_blocked(&mut core.tasks), Vec::<u64>::new());
+            assert_eq!(sched::never_start(&core.queue.all()), []);
         }
-        fresh.core().waiting(&config)
+        fresh.core().queue.waiting(&config, now_ms())
     }
 
     /// A daemon on the folder `home`, without its threads and its port.
@@ -3417,20 +3103,9 @@ mod tests {
             in_use: Config::default().read_at_start(),
             last_config: Mutex::default(),
             core: Mutex::new(Core {
-                tasks: BTreeMap::new(),
-                history: History::default(),
-                parts: History::default(),
+                queue: Queue::new(History::default(), History::default(), 1),
                 sizes: BTreeMap::new(),
                 kept: BTreeMap::new(),
-                next_id: 1,
-                running: BTreeMap::new(),
-                cancel_early: BTreeSet::new(),
-                starting: None,
-                stopping: None,
-                unanswered: 0,
-                ending: false,
-                unconfirmed: false,
-                unsaved: Vec::new(),
                 seen: Seen::default(),
             }),
             changed: Condvar::new(),
@@ -3478,7 +3153,7 @@ mod tests {
         let id = daemon.submit(spec).unwrap();
         std::fs::remove_file(home.join(name)).unwrap();
         let kept = daemon.estimator_script(id).unwrap();
-        let in_task = daemon.core().tasks[&id].spec.estimator_script.is_some();
+        let in_task = daemon.core().queue.task(id).spec.estimator_script.is_some();
         let of_command = daemon.script(id);
 
         assert_eq!(kept.text.as_deref(), Some(text));
@@ -3517,7 +3192,7 @@ mod tests {
         daemon.run(id, spec);
         assert!(started.elapsed() < Duration::from_secs(15));
 
-        let state = daemon.core().tasks[&id].state();
+        let state = daemon.core().queue.task(id).state();
         assert_eq!(state, State::Cancelled);
     }
 }
@@ -3632,7 +3307,7 @@ mod properties {
             let id = daemon.submit(spec).unwrap();
             let (_, spec) = daemon.take_next().unwrap();
             daemon.run(id, spec);
-            let task = daemon.core().tasks[&id].clone();
+            let task = daemon.core().queue.task(id);
             let log = std::fs::read_to_string(daemon.store.log_path(id)).unwrap();
 
             let all = passes == times;
@@ -3689,19 +3364,16 @@ mod properties {
             daemon.take_next().unwrap();
             for (after, low) in &queue {
                 // Any of the earlier tasks, the running one among them.
-                let next = daemon.core().next_id;
+                let next = daemon.core().queue.next_id();
                 let after = after.map(|i| 1 + i.index(next as usize - 1) as u64);
                 daemon.submit(spec(after, *low)).unwrap();
             }
             let config = daemon.settings().0;
-            let waiting = daemon.core().waiting(&config);
+            let waiting = daemon.core().queue.waiting(&config, now_ms());
             let log = home.join("running.log");
             let (mut child, tree) = start(&spec(None, false), &log).unwrap();
-            daemon.core().starting = None;
-            daemon.core().running.insert(running, Running {
+            daemon.core().queue.occupy(running, Running {
                 tree: Arc::new(tree),
-                cancelled: false,
-                ended: false,
                 processes: Arc::new(Mutex::new(Tracker::new(&Submission::default()))),
                 usage: Arc::new(Mutex::new(Usage::new())),
             });
@@ -3714,11 +3386,11 @@ mod properties {
                 true
             } else {
                 let ran_on = child.try_wait().unwrap().is_none();
-                daemon.core().running[&running].tree.kill();
+                daemon.core().queue.process(running).unwrap().tree.kill();
                 child.wait().unwrap();
                 !ran_on
             };
-            daemon.core().running.clear();
+            daemon.core().queue.clear_run();
             // As the next rtq reads it.
             let next = tests::restarted(daemon);
 
@@ -3790,7 +3462,7 @@ mod properties {
             let daemon = tests::daemon_in(&home);
             for (id, line) in [(1, line), (2, "echo no script")] {
                 let task = testing::task(id, state, spec(line));
-                daemon.core().tasks.insert(id, task);
+                daemon.core().queue.put(task);
             }
             let graph = daemon.graph(1);
             let script = daemon.script_run(1);

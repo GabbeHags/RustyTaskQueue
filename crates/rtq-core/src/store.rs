@@ -17,7 +17,7 @@ use crate::formats::{self, Format, Unreadable};
 use crate::found::{self, Found};
 use crate::journal::{Journal, Level, Limits};
 use crate::lookup::FileCopy;
-use crate::model::Task;
+use crate::model::{AnyState, Task};
 use crate::platform;
 use crate::processes::Tree;
 use crate::sched;
@@ -547,7 +547,7 @@ impl Store {
         self.home.join("in_use.lock")
     }
 
-    pub fn save_task(&self, task: &Task) -> Result<()> {
+    pub fn save_task<S: AnyState>(&self, task: &Task<S>) -> Result<()> {
         fs::create_dir_all(self.task_dir(task.id))?;
         let path = self.task_file(task.id);
         refuse_newer(&formats::TASK, &path)?;
