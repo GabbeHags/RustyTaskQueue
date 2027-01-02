@@ -2,7 +2,7 @@
 //! It guards against slips only. What a script does is not seen.
 
 use anyhow::{Context, Result};
-use regex_lite::Regex;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::lookup::Found;
@@ -116,13 +116,13 @@ mod tests {
 #[cfg(test)]
 mod properties {
     use proptest::prelude::*;
-    use regex_lite::Regex;
+    use regex::Regex;
 
     use super::*;
 
     const PIECES: &[&str] = &[
         "cargo", "build", " ", "\n", "\r\n", "#", "^", "$", ".", "*", "+", "(", ")", "[", "]", "{",
-        "}", "|", "\\", "?", "\u{feff}",
+        "}", "|", "\\", "?", "\u{feff}", "ö", "\\w", "\\b", "(?i)",
     ];
 
     /// Lines that are good patterns, comments or empty, so that some match.
@@ -133,6 +133,9 @@ mod properties {
         "  --release  ",
         ".*",
         "a|b",
+        "(?i)örn",
+        r"\w+",
+        r"\brm\b",
         "# cargo",
         "",
         "\t",
@@ -180,7 +183,7 @@ mod properties {
             lines in proptest::collection::vec(proptest::sample::select(LINES), 0..8),
             end in prop_oneof![Just("\n"), Just("\r\n")],
             mark in prop_oneof![Just(""), Just("\u{feff}")],
-            command in "(cargo|build| |a|b|--release|x){0,6}",
+            command in "(cargo|build| |a|b|--release|x|rm|ärm|ÖRN){0,6}",
         ) {
             let found = check(&format!("{mark}{}", lines.join(end)), &command).unwrap();
             let first = lines.iter().position(|line| {

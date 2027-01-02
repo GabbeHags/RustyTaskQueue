@@ -2298,6 +2298,37 @@ fn a_refused_command_is_only_added_with_force() {
 }
 
 #[test]
+fn a_refusal_file_knows_letters_of_other_alphabets() {
+    let rtq = Rtq::new("deny-letters");
+    let file = rtq.home.join(".rtq-deny");
+    let config = ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(16)
+    };
+    TestRunner::new(config)
+        .run(&"[a-zåäöéλж]{1,8}", |word| {
+            // Case is ignored for these letters too, they are part of a `\w+`,
+            // and `\b` sees no edge between one of them and an English letter.
+            let text = format!("^echo (?i){word}$\n^true \\w+$\nrm\\b\n");
+            std::fs::write(&file, text).unwrap();
+            let refused = [
+                (format!("echo {}", word.to_uppercase()), "(?i)"),
+                (format!("true {word}"), "\\w+"),
+            ];
+            for (command, pattern) in refused {
+                let out = rtq.run(&["submit", "--shell", &command]);
+                let error = String::from_utf8_lossy(&out.stderr);
+                prop_assert_eq!(out.status.code(), Some(121), "{}", error);
+                prop_assert!(error.contains(pattern), "{}", error);
+            }
+            // An added task shows that the last pattern did not match.
+            rtq.ok(&["submit", "--shell", &format!("echo rmö{word}")]);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn the_refusal_file_comes_from_the_folder_and_else_from_the_settings() {
     let rtq = Rtq::new("deny-lookup");
     let set = rtq.home.join("set");
