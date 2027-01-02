@@ -1989,6 +1989,22 @@ mod tests {
         assert!(task.note().unwrap().starts_with("could not start: "));
     }
 
+    #[test]
+    fn a_task_cancelled_while_it_starts_ends_as_cancelled_if_it_cannot_start() {
+        let _limit = crate::testing::time_limit();
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        let mut spec = spec_in(&home, "rtq-no-such-program");
+        spec.shell = false;
+        daemon.submit(spec).unwrap();
+        let (id, spec) = daemon.take_next().unwrap();
+        daemon.cancel(id).unwrap();
+        daemon.run(id, spec);
+        let task = daemon.core().queue.task(id);
+        assert_eq!((task.state(), task.exit_code()), (State::Cancelled, None));
+        assert!(task.note().unwrap().starts_with("could not start: "));
+    }
+
     /// Runs a task of three long runs on a thread, and returns once the first
     /// has begun.
     fn long_runs(home: &Folder, daemon: &Arc<Daemon>) -> std::thread::JoinHandle<()> {

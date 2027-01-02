@@ -482,11 +482,11 @@ impl<const PROCESSES: bool> ReferenceStateMachine for Model<PROCESSES> {
             }
             Step::End { passed } => {
                 let busy = model.busy.unwrap();
-                if !model.tasks.get(&busy.id).is_some_and(|t| t.starts) {
-                    // Also when it was cancelled while it was being started.
-                    model.complete(State::Failed, None);
-                } else if busy.cancelled {
+                // Also when it was cancelled while starting and cannot start.
+                if busy.cancelled {
                     model.complete(State::Cancelled, None);
+                } else if !model.tasks.get(&busy.id).is_some_and(|t| t.starts) {
+                    model.complete(State::Failed, None);
                 } else if passed {
                     model.complete(State::Succeeded, Some(0));
                 } else {

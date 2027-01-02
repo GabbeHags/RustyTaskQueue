@@ -233,7 +233,7 @@ impl Recorded {
             daemon.add_to_log(record.id, &tally.log_line());
         }
         let note = repeated.then(|| tally.summary());
-        // Asked again: a cancel may have come while the record was written.
+        // For the exit code of the last run. The queue sees to the state.
         let cancelled = daemon.core().queue.standing() == Some(Standing::Cancelled);
         match status {
             Ok(status) => {
