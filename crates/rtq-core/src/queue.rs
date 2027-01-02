@@ -72,20 +72,38 @@ pub(crate) fn removed(id: u64, ended: &[u64]) -> String {
     message
 }
 
-/// The task of the run, as long as the run has one.
+/// What has become of the task of the run.
 enum Held {
-    /// Boxed, as it is far larger than the other.
-    Here(Box<Task<Running>>),
+    /// It is the one that runs.
+    Here {
+        /// Boxed, as it is far larger than the rest.
+        task: Box<Task<Running>>,
+        /// Asked to end, which also holds for a process that is yet to start.
+        cancelled: bool,
+        /// Listeners were told that it is late.
+        late: bool,
+    },
     /// A forced stop put the task back in the queue, and its run is still to be
     /// wound down.
     PutBack(u64),
+    /// It was put back and then removed from there, so it will not run again
+    /// and what it did is recorded.
+    Removed(u64),
 }
 
 impl Held {
+    fn new(task: Task<Running>) -> Held {
+        Held::Here {
+            task: Box::new(task),
+            cancelled: false,
+            late: false,
+        }
+    }
+
     fn id(&self) -> u64 {
         match self {
-            Held::Here(task) => task.id,
-            Held::PutBack(id) => *id,
+            Held::Here { task, .. } => task.id,
+            Held::PutBack(id) | Held::Removed(id) => *id,
         }
     }
 }
@@ -94,22 +112,47 @@ impl Held {
 enum Process<H> {
     /// Marked as running, with its process not yet started.
     Starting,
-    Started {
-        handle: H,
-        /// The last process has ended by itself, and only the record of it is
-        /// left to make.
-        ended: bool,
-    },
+    Running(H),
+    /// The last process has ended by itself, and only the record of it is left
+    /// to make.
+    LastEnded(H),
+}
+
+impl<H> Process<H> {
+    fn handle(&self) -> Option<&H> {
+        match self {
+            Process::Starting => None,
+            Process::Running(handle) | Process::LastEnded(handle) => Some(handle),
+        }
+    }
+
+    /// The one way a process leaves the run, so that none is dropped without
+    /// being released.
+    fn release(self, effects: &mut Vec<Effect<H>>) {
+        match self {
+            Process::Starting => {}
+            Process::Running(handle) | Process::LastEnded(handle) => {
+                effects.push(Effect::Release(handle));
+            }
+        }
+    }
 }
 
 /// The one run. There is a place for one, so two tasks cannot run at once.
 struct Run<H> {
     task: Held,
     process: Process<H>,
-    /// Asked to end, which also holds for a process that is yet to start.
-    cancelled: bool,
-    /// Listeners were told that it is late.
-    late: bool,
+}
+
+/// Where the run stands with its task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Standing {
+    /// The task runs, and its other runs are still to come.
+    Wanted,
+    /// The task is to end as cancelled.
+    Cancelled,
+    PutBack,
+    Removed,
 }
 
 /// What happens to the queue.
@@ -328,26 +371,26 @@ impl<H> Queue<H> {
                 let run = self.run.as_mut().ok_or(Refused::NotNow)?;
                 // A cancel or a forced stop may have arrived while the process
                 // started, or since the run before.
-                if run.cancelled || matches!(run.task, Held::PutBack(_)) {
+                if !matches!(
+                    run.task,
+                    Held::Here {
+                        cancelled: false,
+                        ..
+                    }
+                ) {
                     effects.push(Effect::Kill);
                 }
-                let started = Process::Started {
-                    handle,
-                    ended: false,
-                };
-                if let Process::Started { handle, .. } =
-                    std::mem::replace(&mut run.process, started)
-                {
-                    effects.push(Effect::Release(handle));
-                }
+                std::mem::replace(&mut run.process, Process::Running(handle)).release(&mut effects);
             }
-            Input::LastRunEnded => match &mut self.run {
-                Some(Run {
-                    process: Process::Started { ended, .. },
-                    ..
-                }) => *ended = true,
-                _ => return Err(Refused::NotNow),
-            },
+            Input::LastRunEnded => {
+                let run = self.run.as_mut().ok_or(Refused::NotNow)?;
+                run.process = match std::mem::replace(&mut run.process, Process::Starting) {
+                    Process::Starting => return Err(Refused::NotNow),
+                    Process::Running(handle) | Process::LastEnded(handle) => {
+                        Process::LastEnded(handle)
+                    }
+                };
+            }
             Input::Ended(outcome, note) => self.end_run(now, outcome, note, &mut effects)?,
             Input::Stop { then, force, clear } => {
                 self.stop(now, then, force, clear, &mut effects);
@@ -430,7 +473,7 @@ impl<H> Queue<H> {
         if self.unconfirmed {
             return Err(Refused::Unconfirmed);
         }
-        if let Some(task) = self.queued.remove(&id) {
+        if let Some(task) = self.take_waiting(id) {
             self.finished.insert(id, task.cancel(now, None));
             effects.extend(self.save(id));
             effects.push(told(
@@ -442,11 +485,16 @@ impl<H> Queue<H> {
                 effects.push(told(now, Event::new(Kind::QueueEmpty)));
             }
             effects.push(Effect::Answer(removed(id, &ended)));
-        } else if let Some(run) = self.run.as_mut().filter(|run| run.task.id() == id)
-            && matches!(run.task, Held::Here(_))
+        } else if let Some(Run {
+            task: Held::Here {
+                task, cancelled, ..
+            },
+            process,
+        }) = &mut self.run
+            && task.id == id
         {
-            run.cancelled = true;
-            if matches!(run.process, Process::Started { .. }) {
+            *cancelled = true;
+            if process.handle().is_some() {
                 effects.push(Effect::Kill);
             }
             effects.push(Effect::Log(format!("task {id} asked to stop")));
@@ -478,10 +526,8 @@ impl<H> Queue<H> {
             env_names: Vec::new(),
         };
         self.run = Some(Run {
-            task: Held::Here(Box::new(task)),
+            task: Held::new(task),
             process: Process::Starting,
-            cancelled: false,
-            late: false,
         });
         effects.extend(self.save(id));
         effects.push(told(now, Event::task(Kind::Started, id, State::Running)));
@@ -497,11 +543,9 @@ impl<H> Queue<H> {
         effects: &mut Vec<Effect<H>>,
     ) -> Result<(), Refused> {
         let run = self.run.take().ok_or(Refused::NotNow)?;
-        if let Process::Started { handle, .. } = run.process {
-            effects.push(Effect::Release(handle));
-        }
+        run.process.release(effects);
         // One that was put back has not run, as far as it is concerned.
-        let Held::Here(task) = run.task else {
+        let Held::Here { task, .. } = run.task else {
             return Ok(());
         };
         let task = task.end(now, outcome, note);
@@ -569,37 +613,40 @@ impl<H> Queue<H> {
         let Some(mut run) = self.run.take() else {
             return;
         };
-        let ended = matches!(run.process, Process::Started { ended: true, .. });
-        if !ended && matches!(run.process, Process::Started { .. }) {
-            effects.push(Effect::Kill);
-        }
-        if !ended && !run.cancelled {
-            run.task = match run.task {
-                Held::Here(task) => {
-                    let task = task.requeue("killed to stop rtq; runs again first".into());
-                    let id = task.id;
-                    self.queued.insert(id, task);
-                    effects.extend(self.save(id));
-                    let event = Event::task(Kind::Interrupted, id, State::Queued);
-                    effects.push(told(now, event));
-                    Held::PutBack(id)
+        match run.process {
+            Process::LastEnded(_) => {}
+            Process::Starting | Process::Running(_) => {
+                if run.process.handle().is_some() {
+                    effects.push(Effect::Kill);
                 }
-                put_back => put_back,
-            };
+                run.task = match run.task {
+                    Held::Here {
+                        task,
+                        cancelled: false,
+                        ..
+                    } => {
+                        let task = task.requeue("killed to stop rtq; runs again first".into());
+                        let id = task.id;
+                        self.queued.insert(id, task);
+                        effects.extend(self.save(id));
+                        let event = Event::task(Kind::Interrupted, id, State::Queued);
+                        effects.push(told(now, event));
+                        Held::PutBack(id)
+                    }
+                    as_it_was => as_it_was,
+                };
+            }
         }
         self.run = Some(run);
     }
 
     fn clear(&mut self, now: u64, effects: &mut Vec<Effect<H>>) {
-        for (id, task) in std::mem::take(&mut self.queued) {
+        let waiting: Vec<u64> = self.queued.keys().copied().collect();
+        for id in waiting {
+            let Some(task) = self.take_waiting(id) else {
+                continue;
+            };
             self.finished.insert(id, remove_by_clear(now, task));
-            // Its process, if it was killed, was ended by rtq.
-            if let Some(run) = &mut self.run
-                && run.task.id() == id
-                && matches!(run.process, Process::Started { .. })
-            {
-                run.cancelled = true;
-            }
             effects.extend(self.save(id));
             effects.push(told(
                 now,
@@ -608,12 +655,23 @@ impl<H> Queue<H> {
         }
     }
 
+    /// Takes a waiting task out of the queue to end it.
+    fn take_waiting(&mut self, id: u64) -> Option<Task<Queued>> {
+        let task = self.queued.remove(&id)?;
+        if let Some(run) = &mut self.run
+            && matches!(run.task, Held::PutBack(put_back) if put_back == id)
+        {
+            run.task = Held::Removed(id);
+        }
+        Some(task)
+    }
+
     /// Ends the waiting tasks that can no longer start, and returns them.
     fn cancel_blocked(&mut self, now: u64) -> Vec<u64> {
         sched::never_start(&self.all())
             .into_iter()
             .filter_map(|(id, why)| {
-                let task = self.queued.remove(&id)?;
+                let task = self.take_waiting(id)?;
                 self.finished.insert(id, task.cancel(now, Some(why)));
                 Some(id)
             })
@@ -634,15 +692,17 @@ impl<H> Queue<H> {
     }
 
     fn look(&mut self, now: u64, config: &Config, effects: &mut Vec<Effect<H>>) {
-        if let Some(run) = &mut self.run
-            && let Held::Here(task) = &run.task
-            && matches!(run.process, Process::Started { .. })
-            && !run.late
+        if let Some(Run {
+            task: Held::Here { task, late, .. },
+            process,
+        }) = &mut self.run
+            && process.handle().is_some()
+            && !*late
         {
             let expected = sched::expected(task, &self.history).0;
             let ran = task.run_secs(now);
             if ran.zip(expected).is_some_and(|(run, x)| run > x) {
-                run.late = true;
+                *late = true;
                 let event = Event::task(Kind::Late, task.id, State::Running);
                 effects.push(told(now, event));
             }
@@ -663,7 +723,7 @@ impl<H> Queue<H> {
             return Some(task);
         }
         if let Some(Run {
-            task: Held::Here(task),
+            task: Held::Here { task, .. },
             ..
         }) = &self.run
             && task.id == id
@@ -677,8 +737,8 @@ impl<H> Queue<H> {
     pub(crate) fn all(&self) -> BTreeMap<u64, &AnyTask> {
         let queued = self.queued.values().map(|task| task as &AnyTask);
         let running = self.run.iter().filter_map(|run| match &run.task {
-            Held::Here(task) => Some(&**task as &AnyTask),
-            Held::PutBack(_) => None,
+            Held::Here { task, .. } => Some(&**task as &AnyTask),
+            Held::PutBack(_) | Held::Removed(_) => None,
         });
         let finished = self.finished.values().map(|task| task as &AnyTask);
         let all = queued.chain(running).chain(finished);
@@ -688,7 +748,7 @@ impl<H> Queue<H> {
     /// Whether no task runs or waits.
     pub(crate) fn is_empty(&self) -> bool {
         self.queued.is_empty()
-            && !matches!(&self.run, Some(run) if matches!(run.task, Held::Here(_)))
+            && !matches!(&self.run, Some(run) if matches!(run.task, Held::Here { .. }))
     }
 
     /// The waiting tasks in the order they are to start.
@@ -723,29 +783,26 @@ impl<H> Queue<H> {
     /// The process of the run, if it is the one of task `id`.
     pub(crate) fn process(&self, id: u64) -> Option<&H> {
         let run = self.run.as_ref().filter(|run| run.task.id() == id)?;
-        match &run.process {
-            Process::Started { handle, .. } => Some(handle),
-            Process::Starting => None,
-        }
+        run.process.handle()
     }
 
     /// The process of whichever task runs.
     pub(crate) fn current_process(&self) -> Option<&H> {
-        self.process(self.run.as_ref()?.task.id())
+        self.run.as_ref()?.process.handle()
     }
 
-    /// Whether the run has been asked to end.
-    pub(crate) fn run_cancelled(&self) -> bool {
-        self.run.as_ref().is_some_and(|run| run.cancelled)
-    }
-
-    /// Whether no other process of the run is to start: it was cancelled, or
-    /// its task is no longer the one that runs.
-    pub(crate) fn run_is_over(&self) -> bool {
-        match &self.run {
-            Some(run) => run.cancelled || matches!(run.task, Held::PutBack(_)),
-            None => true,
-        }
+    /// Where the run stands, if there is one.
+    pub(crate) fn standing(&self) -> Option<Standing> {
+        Some(match self.run.as_ref()?.task {
+            Held::Here {
+                cancelled: false, ..
+            } => Standing::Wanted,
+            Held::Here {
+                cancelled: true, ..
+            } => Standing::Cancelled,
+            Held::PutBack(_) => Standing::PutBack,
+            Held::Removed(_) => Standing::Removed,
+        })
     }
 
     pub(crate) fn history(&self) -> &History {
@@ -790,13 +847,14 @@ impl<H> Queue<H> {
             }
             // The run of the task stays as far as it had come.
             Staged::Running(task) => match &mut self.run {
-                Some(run) if run.task.id() == id => run.task = Held::Here(Box::new(task)),
+                Some(run) if run.task.id() == id => match &mut run.task {
+                    Held::Here { task: here, .. } => **here = task,
+                    gone => *gone = Held::new(task),
+                },
                 _ => {
                     self.run = Some(Run {
-                        task: Held::Here(Box::new(task)),
+                        task: Held::new(task),
                         process: Process::Starting,
-                        cancelled: false,
-                        late: false,
                     });
                 }
             },
@@ -824,8 +882,7 @@ impl<H> Queue<H> {
     /// The task of the run, and whether its process has started.
     pub(crate) fn run_of(&self) -> Option<(u64, bool)> {
         let run = self.run.as_ref()?;
-        let started = matches!(run.process, Process::Started { .. });
-        Some((run.task.id(), started))
+        Some((run.task.id(), run.process.handle().is_some()))
     }
 
     pub(crate) fn starting(&self) -> Option<u64> {
@@ -839,7 +896,7 @@ impl<H> Queue<H> {
         matches!(
             &self.run,
             Some(Run {
-                process: Process::Started { ended: true, .. },
+                process: Process::LastEnded(_),
                 ..
             })
         )
@@ -853,14 +910,14 @@ impl<H> Queue<H> {
             self.put(task);
         }
         let run = self.run.as_mut().filter(|run| run.task.id() == id).unwrap();
-        run.process = Process::Started {
-            handle,
-            ended: false,
-        };
+        run.process = Process::Running(handle);
     }
 
     pub(crate) fn cancel_run(&mut self) {
-        self.run.as_mut().unwrap().cancelled = true;
+        match &mut self.run.as_mut().unwrap().task {
+            Held::Here { cancelled, .. } => *cancelled = true,
+            Held::PutBack(_) | Held::Removed(_) => panic!("the run has no task"),
+        }
     }
 
     pub(crate) fn clear_run(&mut self) {
@@ -868,7 +925,10 @@ impl<H> Queue<H> {
     }
 
     pub(crate) fn late(&mut self) -> &mut bool {
-        &mut self.run.as_mut().unwrap().late
+        match &mut self.run.as_mut().unwrap().task {
+            Held::Here { late, .. } => late,
+            Held::PutBack(_) | Held::Removed(_) => panic!("the run has no task"),
+        }
     }
 
     pub(crate) fn next_id(&self) -> u64 {
@@ -947,6 +1007,75 @@ mod tests {
             let kills = effects.iter().any(|e| matches!(e, Effect::Kill));
             assert_eq!(kills, !ended);
         }
+    }
+
+    /// A queue whose task 1 runs, with its process yet to start.
+    fn taken() -> Queue<()> {
+        let mut queue = queue();
+        queue.put(testing::task(1, State::Running, Spec::default()));
+        queue
+    }
+
+    fn forced_stop(clear: bool) -> Input<'static, ()> {
+        Input::Stop {
+            then: Stopping::Stop,
+            force: true,
+            clear,
+        }
+    }
+
+    #[test]
+    fn the_run_says_what_has_become_of_its_task() {
+        assert_eq!(queue().standing(), None);
+        let mut queue = taken();
+        assert_eq!(queue.standing(), Some(Standing::Wanted));
+        queue.apply(0, Input::Cancel(1)).unwrap();
+        assert_eq!(queue.standing(), Some(Standing::Cancelled));
+
+        // Removed with the stop, and later by a cancel of what was put back.
+        for clear in [true, false] {
+            let mut queue = taken();
+            queue.apply(0, forced_stop(clear)).unwrap();
+            if !clear {
+                assert_eq!(queue.standing(), Some(Standing::PutBack));
+                queue.apply(0, Input::Cancel(1)).unwrap();
+            }
+            assert_eq!(queue.standing(), Some(Standing::Removed));
+        }
+    }
+
+    #[test]
+    fn a_process_that_starts_for_a_task_that_is_not_to_run_is_killed() {
+        let stops = [None, Some(Input::Cancel(1)), Some(forced_stop(false))];
+        for (stop, wanted) in stops.into_iter().zip([true, false, false]) {
+            let mut queue = taken();
+            if let Some(stop) = stop {
+                queue.apply(0, stop).unwrap();
+            }
+            let effects = queue.apply(0, Input::Spawned(())).unwrap();
+            let kills = effects.iter().any(|e| matches!(e, Effect::Kill));
+            assert_eq!(kills, !wanted);
+        }
+    }
+
+    #[test]
+    fn each_process_of_a_run_is_released_once() {
+        let mut queue = taken();
+        let refused = queue.apply(0, Input::LastRunEnded).err();
+        assert_eq!(refused, Some(Refused::NotNow));
+        let mut released = Vec::new();
+        let inputs = [
+            Input::Spawned(()),
+            Input::Spawned(()),
+            Input::LastRunEnded,
+            Input::Ended(Outcome::Succeeded, None),
+        ];
+        for input in inputs {
+            let effects = queue.apply(0, input).unwrap();
+            let releases = effects.iter().filter(|e| matches!(e, Effect::Release(())));
+            released.push(releases.count());
+        }
+        assert_eq!(released, [0, 1, 0, 1]);
     }
 
     #[test]
@@ -1039,10 +1168,11 @@ mod properties {
         let run = queue.run.as_ref().map(|run| {
             let process = match run.process {
                 Process::Starting => None,
-                Process::Started { handle, ended } => Some((handle, ended)),
+                Process::Running(handle) => Some((handle, false)),
+                Process::LastEnded(handle) => Some((handle, true)),
             };
-            let put_back = matches!(run.task, Held::PutBack(_));
-            (run.task.id(), put_back, process, run.cancelled, run.late)
+            let late = matches!(run.task, Held::Here { late: true, .. });
+            (run.task.id(), queue.standing(), process, late)
         });
         format!(
             "{tasks:?} {run:?} {} {:?} {} {} {} {:?} {:?}",
@@ -1155,8 +1285,8 @@ mod properties {
             let queue = &self.queue;
             // Each task is in one place.
             let running = queue.run.iter().filter_map(|run| match &run.task {
-                Held::Here(task) => Some(task.id),
-                Held::PutBack(_) => None,
+                Held::Here { task, .. } => Some(task.id),
+                Held::PutBack(_) | Held::Removed(_) => None,
             });
             let ids: Vec<u64> = (queue.queued.keys().copied())
                 .chain(running)
@@ -1174,6 +1304,16 @@ mod properties {
                         task.id
                     );
                 }
+            }
+            // What the run says of a task that it no longer has is so.
+            match queue.run.as_ref().map(|run| &run.task) {
+                Some(Held::PutBack(id)) => assert!(queue.queued.contains_key(id)),
+                // Its files may have been deleted since.
+                Some(Held::Removed(id)) => {
+                    let state = queue.get(*id).map(AnyTask::state);
+                    assert!(matches!(state, None | Some(State::Cancelled)), "{state:?}");
+                }
+                _ => {}
             }
             // The one process that the queue holds is the only one not let go of.
             let held: BTreeSet<u32> = queue.current_process().copied().into_iter().collect();
