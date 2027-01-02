@@ -545,8 +545,17 @@ impl<H> Queue<H> {
         let run = self.run.take().ok_or(Refused::NotNow)?;
         run.process.release(effects);
         // One that was put back has not run, as far as it is concerned.
-        let Held::Here { task, .. } = run.task else {
+        let Held::Here {
+            task, cancelled, ..
+        } = run.task
+        else {
             return Ok(());
+        };
+        // Whatever the run came to, also when it could not start: whoever
+        // cancelled it was told that it is being stopped.
+        let outcome = match cancelled {
+            true => Outcome::Cancelled(outcome.exit_code()),
+            false => outcome,
         };
         let task = task.end(now, outcome, note);
         let id = task.id;
@@ -1059,6 +1068,22 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_run_ends_as_cancelled_whatever_it_came_to() {
+        let cases = [
+            (Outcome::Failed(None), None),
+            (Outcome::Failed(Some(3)), Some(3)),
+            (Outcome::Succeeded, Some(0)),
+        ];
+        for (outcome, code) in cases {
+            let mut queue = taken();
+            queue.apply(0, Input::Cancel(1)).unwrap();
+            queue.apply(0, Input::Ended(outcome, None)).unwrap();
+            let task = queue.task(1);
+            assert_eq!((task.state(), task.exit_code()), (State::Cancelled, code));
+        }
+    }
+
+    #[test]
     fn each_process_of_a_run_is_released_once() {
         let mut queue = taken();
         let refused = queue.apply(0, Input::LastRunEnded).err();
@@ -1269,6 +1294,10 @@ mod properties {
                 }
             };
             let spawns = matches!(input, Input::Spawned(_));
+            let cancelled = (self.queue.run.as_ref())
+                .filter(|_| self.queue.standing() == Some(Standing::Cancelled))
+                .filter(|_| matches!(input, Input::Ended(..)))
+                .map(|run| run.task.id());
             let before = held(&self.queue);
             match self.queue.apply(self.now, input) {
                 Ok(effects) => {
@@ -1276,6 +1305,9 @@ mod properties {
                         self.processes.insert(self.spawned);
                     }
                     self.carry_out(effects);
+                    if let Some(id) = cancelled {
+                        assert_eq!(self.queue.get(id).unwrap().state(), State::Cancelled);
+                    }
                 }
                 Err(_) => assert_eq!(held(&self.queue), before, "a refusal changes nothing"),
             }
