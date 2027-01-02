@@ -785,7 +785,7 @@ impl Store {
                 let kept = sched::waited_for(&tasks);
                 let sized: Vec<(&Task, u64)> = tasks
                     .values()
-                    .filter(|t| t.state.is_finished() && !kept.contains(&t.id))
+                    .filter(|t| t.state().is_finished() && !kept.contains(&t.id))
                     .map(|t| (t, self.task_bytes(t.id)))
                     .collect();
                 let over = |gb| sched::over_limit(sized.clone(), limit_bytes(gb));
@@ -1186,7 +1186,9 @@ mod tests {
         // Left by an update that was cut off.
         folder.write("trial/history.jsonl", "old");
         folder.write("trial/tasks/9/task.json", "{}");
-        store.save_task(&Task::new(3, Spec::default())).unwrap();
+        store
+            .save_task(&crate::testing::queued(3, Spec::default()))
+            .unwrap();
         folder.write("queue/config.toml", "web_port = 1\n");
         folder.write("queue/logs/rtq.log", "not wanted");
 
@@ -1246,7 +1248,7 @@ mod tests {
         let script = Script::read(Path::new("none.sh"));
         let found = Found::from([("a.sh".to_string(), script.clone())]);
         vec![
-            store.save_task(&Task::new(1, Spec::default())),
+            store.save_task(&crate::testing::queued(1, Spec::default())),
             store.save_script(1, &script),
             store.save_chain(1, &script),
             store.save_estimator_script(1, &script),
@@ -1398,7 +1400,7 @@ mod tests {
         );
         let store = folder.store();
         let task = store.load_tasks().pop().expect("the task is read");
-        assert_eq!((task.id, task.state), (3, State::Queued));
+        assert_eq!((task.id, task.state()), (3, State::Queued));
         assert_eq!(task.spec.command, ["cargo", "test"]);
         assert_eq!(task.spec.after, Some(2));
     }
@@ -1639,7 +1641,7 @@ mod tests {
             ..Spec::default()
         };
         let mut task = testing::task(id, State::Succeeded, spec);
-        task.finished_ms = Some(id);
+        task.force_finished(id);
         task
     }
 
@@ -1868,7 +1870,7 @@ mod tests {
         let folder = Folder::new();
         let store = folder.store();
         // The first is kept for the task that waits for it, the other two go.
-        let waiting = Task::new(
+        let waiting = crate::testing::queued(
             3,
             Spec {
                 after: Some(1),
@@ -1951,7 +1953,7 @@ mod properties {
     use proptest::sample::select;
 
     use super::{History, kind_of};
-    use crate::model::{Spec, Task};
+    use crate::model::Spec;
     use crate::testing::Folder;
 
     /// What the lines of a file should be after trimming: all those of the
@@ -2055,7 +2057,7 @@ mod properties {
             let store = folder.store();
             let mut left: Vec<u64> = ids.iter().copied().collect();
             for &id in &left {
-                store.save_task(&Task::new(id, Spec::default())).unwrap();
+                store.save_task(&crate::testing::queued(id, Spec::default())).unwrap();
             }
             let highest = *left.last().unwrap();
             for index in removed {

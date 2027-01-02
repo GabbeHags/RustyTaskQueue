@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::model::Spec;
+use crate::model::Submission;
 use crate::sched::Snapshot;
 use crate::store::DaemonInfo;
 
@@ -21,14 +21,14 @@ pub const ENDING: &str = "rtq is ending";
 #[derive(Serialize, Deserialize)]
 pub enum Request {
     Ping,
-    Submit(Box<Spec>),
+    Submit(Box<Submission>),
     /// A task that waits for another. A request of its own, so that an older
     /// background process turns it down instead of starting it too soon.
-    SubmitAfter(Box<Spec>),
+    SubmitAfter(Box<Submission>),
     /// A task that runs several times, which may also wait for another. A
     /// request of its own, so that an older background process turns it down
     /// instead of running it once.
-    SubmitRepeat(Box<Spec>),
+    SubmitRepeat(Box<Submission>),
     Cancel(u64),
     /// Answered with the ids of matching tasks, closest first. If an older
     /// background process hangs up, the command searches the files instead.

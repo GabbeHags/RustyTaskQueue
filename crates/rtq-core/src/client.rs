@@ -19,7 +19,8 @@ use crate::ipc::{self, Request, Response};
 use crate::journal::{Journal, Level};
 use crate::lookup::{self, FileCopy};
 use crate::model::{
-    HIDDEN, Priority, Resource, Spec, State, Stopping, Task, is_secret_name, now_ms,
+    Asked, HIDDEN, Outcome, Priority, Resource, Spec, Staged, Stopping, Submission, Task,
+    is_secret_name, now_ms,
 };
 use crate::platform::{PATH_LIST_SEPARATOR, same_name, url_opener};
 use crate::project;
@@ -453,24 +454,25 @@ fn inherit(given: SubmitOptions, old: &Spec) -> SubmitOptions {
 
 /// The environment to run a task again in, before the variables given with
 /// `--env` and `--secret-env` now.
-fn old_env(old: &Spec, kept: Option<FileCopy>, given: &SubmitOptions) -> Result<Env> {
+fn old_env(old: &Task, kept: Option<FileCopy>, given: &SubmitOptions) -> Result<Env> {
     // Only a file that is named now: one that would be found was either read for
     // the old task, or came after it.
     let file = match &given.env_file {
         Some(path) => lookup::find(Some(path), Path::new(""), ENV_FILE, "")?,
         None => None,
     };
-    if let Some(all) = &old.env {
+    if let Some(all) = old.env() {
         let mut env = Env {
             all: all.clone(),
-            set: old.set_env.clone(),
-            prepended: old.prepended.clone(),
+            set: old.spec.set_env.clone(),
+            prepended: old.spec.prepended.clone(),
             file: kept,
         };
         add_file(&mut env, file)?;
         return Ok(env);
     }
     // The task has finished, so only what was given and may be shown is left.
+    let old = &old.spec;
     let mut set_env = old.set_env.clone();
     set_env.retain(|_, value| value != HIDDEN);
     let mut env = Env {
@@ -513,8 +515,9 @@ fn old_env(old: &Spec, kept: Option<FileCopy>, given: &SubmitOptions) -> Result<
 
 /// The names of the hidden values that are not the same in `new` as in `old`,
 /// which only tells something while `old` still has its values.
-fn changed_secrets(old: &Spec, new: &Spec) -> Option<Vec<String>> {
-    let (before, after) = (old.env.as_ref()?, new.env.as_ref()?);
+fn changed_secrets(old: &impl Asked, new: &Submission) -> Option<Vec<String>> {
+    let (before, after) = (old.env()?, new.env.as_ref()?);
+    let (old, new) = (old.spec(), &new.spec);
     let value = |env: &BTreeMap<String, String>, name: &str| {
         find_name(env, name).map(|name| env[name].clone())
     };
@@ -532,7 +535,7 @@ fn build_spec(
     options: SubmitOptions,
     deny_setting: &str,
     environment: impl FnOnce(&Path) -> Result<Env>,
-) -> Result<Spec> {
+) -> Result<Submission> {
     let (command, shell) = match options.shell {
         Some(line) => (vec![line], true),
         None => (options.command, false),
@@ -587,7 +590,7 @@ fn build_spec(
             }
         }
     }
-    Ok(Spec {
+    let spec = Spec {
         command,
         shell,
         cwd: cwd.display().to_string(),
@@ -601,10 +604,8 @@ fn build_spec(
         key,
         worktree: project.worktree.map(|p| p.display().to_string()),
         branch: project.branch,
-        env: Some(env.all),
         set_env: env.set,
         prepended: env.prepended,
-        env_names: Vec::new(),
         rtq_command: options.rtq_command,
         rtq_options: options.rtq_options,
         resubmit_of: None,
@@ -613,6 +614,11 @@ fn build_spec(
         repeat: options.repeat,
         env_file: env.file,
         refusal,
+    };
+    Ok(Submission {
+        spec,
+        env: Some(env.all),
+        env_names: Vec::new(),
     })
 }
 
@@ -666,12 +672,17 @@ pub fn submit(store: &Store, options: SubmitOptions) -> Result<u64> {
 
 /// Asks the task's estimator, if it has one. A task is added whether or not
 /// that works.
-pub(crate) fn ask_estimator(spec: &mut Spec) {
-    let (Some(line), Some(env)) = (&spec.estimator_shell, &spec.env) else {
+pub(crate) fn ask_estimator(submission: &mut Submission) {
+    if submission.spec.estimator_shell.is_none() || submission.env.is_none() {
+        return;
+    }
+    // Before it runs, so that what is kept is what was asked.
+    let script = script::of_estimator(submission);
+    let Submission { spec, env, .. } = submission;
+    let (Some(line), Some(env)) = (&spec.estimator_shell, env) else {
         return;
     };
-    // Before it runs, so that what is kept is what was asked.
-    spec.estimator_script = script::of_estimator(spec);
+    spec.estimator_script = script;
     // Not `eprintln!`, which panics when nobody reads it.
     let warn = |text: String| {
         let _ = writeln!(std::io::stderr(), "rtq: {text}");
@@ -696,22 +707,23 @@ pub(crate) fn ask_estimator(spec: &mut Spec) {
     }
 }
 
-fn add(store: &Store, mut spec: Spec) -> Result<u64> {
+fn add(store: &Store, submission: impl Into<Submission>) -> Result<u64> {
+    let mut submission = submission.into();
     // Here, so that a resubmitted task is asked about after the old one is
     // cancelled, and sees what that left behind.
-    ask_estimator(&mut spec);
+    ask_estimator(&mut submission);
     loop {
         let info = match reach(store)? {
             Reached::Running(info) => info,
             Reached::Stopped(lock) => {
                 if update::recent(store, now_ms()) {
-                    return add_stopped(store, spec);
+                    return add_stopped(store, submission);
                 }
                 drop(lock);
                 ensure_daemon(store)?
             }
         };
-        match send(&info, spec.clone()) {
+        match send(&info, submission.clone()) {
             // It ended for an update before it could take the task.
             Err(e)
                 if e.to_string() == ipc::ENDING
@@ -725,7 +737,7 @@ fn add(store: &Store, mut spec: Spec) -> Result<u64> {
 }
 
 /// Hands a task to the background process.
-fn send(info: &DaemonInfo, spec: Spec) -> Result<u64> {
+fn send(info: &DaemonInfo, submission: Submission) -> Result<u64> {
     // An older one drops a request it does not know without a word.
     let unknown = |e: anyhow::Error, cannot: &str| {
         if e.to_string() == ipc::CLOSED {
@@ -737,12 +749,15 @@ fn send(info: &DaemonInfo, spec: Spec) -> Result<u64> {
             e
         }
     };
-    let answer = match (spec.repeat, spec.after) {
-        (Some(_), _) => ipc::call(info, Request::SubmitRepeat(Box::new(spec)))
+    let spec = &submission.spec;
+    let (repeat, after) = (spec.repeat, spec.after);
+    let submission = Box::new(submission);
+    let answer = match (repeat, after) {
+        (Some(_), _) => ipc::call(info, Request::SubmitRepeat(submission))
             .map_err(|e| unknown(e, "run a task several times")),
-        (None, Some(_)) => ipc::call(info, Request::SubmitAfter(Box::new(spec)))
+        (None, Some(_)) => ipc::call(info, Request::SubmitAfter(submission))
             .map_err(|e| unknown(e, "make a task wait for another")),
-        (None, None) => ipc::call(info, Request::Submit(Box::new(spec))),
+        (None, None) => ipc::call(info, Request::Submit(submission)),
     };
     match answer? {
         Response::Submitted(id) => Ok(id),
@@ -752,18 +767,18 @@ fn send(info: &DaemonInfo, spec: Spec) -> Result<u64> {
 
 /// Adds a task to the files, for the next background process. Only with its
 /// lock held.
-fn add_stopped(store: &Store, mut spec: Spec) -> Result<u64> {
-    let kept = daemon::Kept::take(&mut spec);
-    let script = script::read(&spec, false);
+fn add_stopped(store: &Store, mut submission: Submission) -> Result<u64> {
+    let kept = daemon::Kept::take(&mut submission.spec);
+    let script = script::read(&submission, false);
     let mut tasks: BTreeMap<u64, Task> =
         store.load_tasks().into_iter().map(|t| (t.id, t)).collect();
-    if let Some(after) = spec.after
+    if let Some(after) = submission.spec.after
         && !tasks.contains_key(&after)
     {
         bail!("{} to wait for", store.no_task(after));
     }
     let id = store.last_id() + 1;
-    let task = daemon::new_task(id, spec, script, &store.history(), &store.parts());
+    let task = daemon::new_task(id, submission, script, &store.history(), &store.parts());
     store.save_task(&task)?;
     kept.save(store, id, |warning| {
         // Not `eprintln!`, which panics when nobody reads it.
@@ -856,9 +871,10 @@ pub struct Resubmitted {
 
 /// The options for the other tasks of a chain: none of those given for the
 /// named one, except what they cannot be added again without.
-fn for_the_rest(old: &Spec, given: &SubmitOptions) -> SubmitOptions {
+fn for_the_rest(task: &Task, given: &SubmitOptions) -> SubmitOptions {
     // Only a finished task has lost its hidden values.
-    let lost: Vec<&String> = match old.env {
+    let old = &task.spec;
+    let lost: Vec<&String> = match task.env() {
         Some(_) => Vec::new(),
         None => old
             .set_env
@@ -921,18 +937,18 @@ pub fn resubmit(store: &Store, old: &Task, given: SubmitOptions) -> Result<Resub
     // Everything is read and checked before the cancel: that removes the old
     // environment, and a mistake must leave the old tasks as they were.
     let deny_file = store.config()?.deny_file;
-    let prepare = |task: &Task, options: SubmitOptions| -> Result<Spec> {
+    let prepare = |task: &Task, options: SubmitOptions| -> Result<Submission> {
         let options = inherit(options, &task.spec);
-        let env = old_env(&task.spec, store.load_env_file(task.id), &options)?;
-        let mut spec = build_spec(options, &deny_file, |_| Ok(env))?;
-        spec.resubmit_of = Some(task.id);
+        let env = old_env(task, store.load_env_file(task.id), &options)?;
+        let mut new = build_spec(options, &deny_file, |_| Ok(env))?;
+        new.spec.resubmit_of = Some(task.id);
         // Now or never: cancelling the old task removes its values.
-        spec.changed_secrets = changed_secrets(&task.spec, &spec);
-        Ok(spec)
+        new.spec.changed_secrets = changed_secrets(task, &new);
+        Ok(new)
     };
     let mut specs = BTreeMap::new();
     for task in chain.iter().filter(|t| t.id != old.id) {
-        let spec = prepare(task, for_the_rest(&task.spec, &given))
+        let spec = prepare(task, for_the_rest(task, &given))
             .with_context(|| format!("cannot add task {} of the chain again", task.id))?;
         specs.insert(task.id, spec);
     }
@@ -942,7 +958,7 @@ pub fn resubmit(store: &Store, old: &Task, given: SubmitOptions) -> Result<Resub
     // the queue, which would start an old task. Those that wait go first, so
     // each is cancelled by name.
     let mut cancelled = Vec::new();
-    for task in chain.iter().rev().filter(|t| !t.state.is_finished()) {
+    for task in chain.iter().rev().filter(|t| !t.state().is_finished()) {
         cancelled.push(cancel(store, task.id)?);
     }
     let mut ids: BTreeMap<u64, u64> = BTreeMap::new();
@@ -951,7 +967,7 @@ pub fn resubmit(store: &Store, old: &Task, given: SubmitOptions) -> Result<Resub
             continue;
         };
         if let Some(after) = task.spec.after {
-            spec.after = ids.get(&after).copied();
+            spec.spec.after = ids.get(&after).copied();
         }
         let id = add(store, spec).with_context(|| {
             let mut done = cancelled.clone();
@@ -991,16 +1007,19 @@ pub fn snapshot(store: &Store, ids: &[u64], finished: usize) -> Result<Snapshot>
             answered => return answered,
         }
     }
-    let mut tasks = store.load_tasks();
+    let tasks = store.load_tasks();
     // Without a background process nothing can still be running.
-    for task in &mut tasks {
-        if task.state == State::Running {
-            task.state = State::Interrupted;
-        }
-    }
+    let now = now_ms();
+    let tasks: Vec<Task> = tasks
+        .into_iter()
+        .map(|task| match task.stage() {
+            Staged::Running(task) => task.end(now, Outcome::Interrupted, None).into(),
+            Staged::Queued(task) => task.into(),
+            Staged::Finished(task) => task.into(),
+        })
+        .collect();
     let history = store.history();
     let log_of = |id| store.log_path(id).display().to_string();
-    let now = now_ms();
     let config = store.config()?;
     Ok(sched::snapshot(
         &tasks, &history, &config, log_of, now, finished, ids,
@@ -1090,14 +1109,15 @@ pub fn cancel(store: &Store, id: u64) -> Result<String> {
 fn cancel_stopped(store: &Store, id: u64) -> Result<String> {
     let mut tasks: BTreeMap<u64, Task> =
         store.load_tasks().into_iter().map(|t| (t.id, t)).collect();
-    let task = tasks.get_mut(&id).with_context(|| store.no_task(id))?;
-    if task.state != State::Queued {
-        return Ok(format!("task {id} is not waiting or running"));
+    if !tasks.contains_key(&id) {
+        bail!(store.no_task(id));
     }
-    task.state = State::Cancelled;
-    task.set_finished(now_ms());
-    task.spec.forget_env();
-    store.save_task(task)?;
+    let Some(task) = Task::take_queued(&mut tasks, id) else {
+        return Ok(format!("task {id} is not waiting or running"));
+    };
+    let task: Task = task.cancel(now_ms(), None).into();
+    store.save_task(&task)?;
+    tasks.insert(id, task);
     let ended = daemon::end_blocked(&mut tasks);
     for id in &ended {
         store.save_task(&tasks[id])?;
@@ -1215,10 +1235,9 @@ fn clear_stopped(store: &Store) -> Result<()> {
     let lock = File::create(store.daemon_lock())?;
     lock.try_lock()
         .context("rtq started just now; run the command again")?;
-    for mut task in store.load_tasks() {
-        if task.state == State::Queued {
-            daemon::remove_by_clear(&mut task);
-            store.save_task(&task)?;
+    for task in store.load_tasks() {
+        if let Staged::Queued(task) = task.stage() {
+            store.save_task(&daemon::remove_by_clear(task).into())?;
         }
     }
     Ok(())
@@ -1260,6 +1279,7 @@ pub fn position(snapshot: &Snapshot, id: u64) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use crate::model::State;
     use std::collections::VecDeque;
     use std::io::Write;
     use std::net::{Ipv4Addr, TcpListener};
@@ -1340,13 +1360,14 @@ mod tests {
 
     #[test]
     fn a_finished_task_needs_its_hidden_values_again() {
-        let old = Spec {
+        let spec = Spec {
             set_env: BTreeMap::from([
                 ("RTQ_TEST_PLAIN".to_string(), "a".to_string()),
                 ("RTQ_TEST_HUSH".to_string(), HIDDEN.to_string()),
             ]),
             ..Spec::default()
         };
+        let old = testing::task(1, State::Succeeded, spec);
         let error = old_env(&old, None, &nothing_given())
             .unwrap_err()
             .to_string();
@@ -1363,10 +1384,8 @@ mod tests {
 
     #[test]
     fn a_new_secret_is_hidden_in_the_kept_env_file_too() {
-        let old = Spec {
-            env: Some(BTreeMap::new()),
-            ..Spec::default()
-        };
+        let queued = testing::with_env(Spec::default(), BTreeMap::new());
+        let old = testing::task(1, State::Queued, queued);
         let kept = FileCopy {
             path: "x.env".into(),
             text: "RTQ_TEST_A=shown\nRTQ_TEST_B=b\n".into(),
@@ -1379,7 +1398,7 @@ mod tests {
         let env = old_env(&old, Some(kept), &given).unwrap();
         let spec = build_spec(given, "", |_| Ok(env)).unwrap();
         assert_eq!(
-            spec.env_file.unwrap().text,
+            spec.spec.env_file.unwrap().text,
             "RTQ_TEST_A=****\nRTQ_TEST_B=b\n"
         );
     }
@@ -1645,7 +1664,7 @@ mod tests {
     }
 
     /// A fake that takes every task, and keeps what it was given.
-    fn accepting(store: &Store) -> Arc<Mutex<Vec<Spec>>> {
+    fn accepting(store: &Store) -> Arc<Mutex<Vec<Submission>>> {
         let added = Arc::new(Mutex::new(Vec::new()));
         let kept = added.clone();
         serve(store, CONFIG_VERSION, move |request| match request {
@@ -1776,11 +1795,10 @@ mod tests {
     fn task(id: u64, state: State, after: Option<u64>) -> Task {
         let spec = Spec {
             cwd: std::env::temp_dir().display().to_string(),
-            env: Some(BTreeMap::new()),
             after,
             ..testing::spec(&["echo"])
         };
-        testing::task(id, state, spec)
+        testing::task(id, state, testing::with_env(spec, BTreeMap::new()))
     }
 
     fn snapshot_of(tasks: &[Task], asked: &[u64]) -> Snapshot {
@@ -1896,21 +1914,22 @@ mod tests {
 
     #[test]
     fn only_hidden_values_that_differ_are_reported_as_changed() {
-        let spec = |variables: &[(&str, bool, &str)]| Spec {
-            env: Some(
-                variables
+        let spec = |variables: &[(&str, bool, &str)]| {
+            let spec = Spec {
+                set_env: variables
                     .iter()
-                    .map(|(name, _, value)| (name.to_string(), value.to_string()))
+                    .map(|&(name, hidden, value)| {
+                        let shown = if hidden { HIDDEN } else { value };
+                        (name.to_string(), shown.to_string())
+                    })
                     .collect(),
-            ),
-            set_env: variables
+                ..Spec::default()
+            };
+            let env = variables
                 .iter()
-                .map(|&(name, hidden, value)| {
-                    let shown = if hidden { HIDDEN } else { value };
-                    (name.to_string(), shown.to_string())
-                })
-                .collect(),
-            ..Spec::default()
+                .map(|(name, _, value)| (name.to_string(), value.to_string()))
+                .collect();
+            testing::with_env(spec, env)
         };
         let old = spec(&[
             ("CHANGED", true, "1"),
@@ -1925,7 +1944,7 @@ mod tests {
             ("NOW_SHOWN", false, "2"),
         ]);
         assert_eq!(changed_secrets(&old, &new).unwrap(), ["CHANGED"]);
-        assert_eq!(changed_secrets(&Spec::default(), &new), None);
+        assert_eq!(changed_secrets(&Submission::default(), &new), None);
     }
 
     #[test]
@@ -1944,7 +1963,7 @@ mod tests {
         };
         let refused = build(false).unwrap_err().to_string();
         assert!(refused.starts_with("refused"), "{refused}");
-        assert_eq!(build(true).unwrap().refusal.unwrap().matched, Some(1));
+        assert_eq!(build(true).unwrap().spec.refusal.unwrap().matched, Some(1));
     }
 
     #[test]
@@ -1960,7 +1979,7 @@ mod tests {
         assert_eq!(submit(&queue, options).unwrap(), 101);
         assert_eq!(submit(&queue, echo()).unwrap(), 102);
         let added = added.lock().unwrap();
-        assert_eq!(added[0].estimator_secs, Some(5));
+        assert_eq!(added[0].spec.estimator_secs, Some(5));
         assert_eq!(added[0].env, Some(current_env()));
     }
 
@@ -2055,7 +2074,7 @@ mod tests {
             env_file: Some("x.env".into()),
             ..nothing_given()
         };
-        let rest = for_the_rest(&old, &given);
+        let rest = for_the_rest(&testing::task(1, State::Succeeded, old), &given);
         assert!(rest.env.is_empty());
         assert_eq!(rest.secret_env, ["HUSH=y"]);
         assert_eq!(rest.env_file, Some("x.env".into()));
@@ -2083,7 +2102,7 @@ mod tests {
         assert_eq!(done.cancelled.len(), 1, "{:?}", done.cancelled);
         assert_eq!(done.chain, [(1, 101), (2, 102)]);
         assert_eq!(done.id, 102);
-        assert_eq!(added.lock().unwrap()[1].after, Some(101));
+        assert_eq!(added.lock().unwrap()[1].spec.after, Some(101));
     }
 
     #[test]
@@ -2188,7 +2207,7 @@ mod tests {
             cancel(store, 1).unwrap(),
             "task 1 is not waiting or running"
         );
-        assert_eq!(store.load_task(1).unwrap().state, State::Cancelled);
+        assert_eq!(store.load_task(1).unwrap().state(), State::Cancelled);
         assert_eq!(
             cancel(store, 1).unwrap(),
             "task 1 is not waiting or running"
@@ -2399,9 +2418,9 @@ mod tests {
                 stop(store, false, clear, |_| {}).unwrap(),
                 Stopped::NotRunning
             );
-            assert_eq!(store.load_task(1).unwrap().state, left);
+            assert_eq!(store.load_task(1).unwrap().state(), left);
         }
-        assert_eq!(store.load_task(2).unwrap().state, State::Succeeded);
+        assert_eq!(store.load_task(2).unwrap().state(), State::Succeeded);
 
         // Not while another is starting.
         let lock = File::create(store.daemon_lock()).unwrap();
@@ -2448,6 +2467,7 @@ mod tests {
 #[cfg(test)]
 mod updates {
     use super::*;
+    use crate::model::State;
     use crate::testing::{self, Folder};
 
     fn task(folder: &Folder, after: Option<u64>) -> Spec {
@@ -2471,7 +2491,7 @@ mod updates {
         assert_eq!(add(&store, task(&folder, None)).unwrap(), 1);
         assert_eq!(add(&store, task(&folder, Some(1))).unwrap(), 2);
         assert!(add(&store, task(&folder, Some(7))).is_err());
-        let state = |id| store.load_task(id).unwrap().state;
+        let state = |id| store.load_task(id).unwrap().state();
         assert_eq!([state(1), state(2)], [State::Queued; 2]);
         cancel(&store, 1).unwrap();
         assert_eq!([state(1), state(2)], [State::Cancelled; 2]);
@@ -2498,6 +2518,7 @@ mod updates {
 
 #[cfg(test)]
 mod properties {
+    use crate::testing;
     use proptest::prelude::*;
     use proptest::sample::select;
 
@@ -2526,7 +2547,7 @@ mod properties {
                 0..8,
             ),
         ) {
-            let mut old = Spec { env: Some(BTreeMap::new()), ..Spec::default() };
+            let mut old = testing::with_env(Spec::default(), BTreeMap::new());
             let mut new = old.clone();
             let mut expected = Vec::new();
             for (name, (hidden_before, hidden_after, before, after)) in variables {
@@ -2535,7 +2556,7 @@ mod properties {
                     (&mut new, hidden_after, &after),
                 ] {
                     let shown = if hidden { HIDDEN } else { value };
-                    spec.set_env.insert(name.clone(), shown.to_string());
+                    spec.spec.set_env.insert(name.clone(), shown.to_string());
                     spec.env.get_or_insert_default().insert(name.clone(), value.clone());
                 }
                 if hidden_before && hidden_after && before != after {

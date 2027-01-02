@@ -583,7 +583,7 @@ fn observe<'a>(
         let shell = (is_shell(&process.name) || is_wrapper(&process.name))
             && process.parent.is_none_or(|at| shells[at]);
         let above = process.parent.and_then(|at| inside[at]);
-        let span = (process.started_ms, process.ended_ms.or(task.finished_ms));
+        let span = (process.started_ms, process.ended_ms.or(task.finished_ms()));
         let words = arguments(&process.command);
         // The first process is the task itself.
         let mut script = process.parent.and_then(|_| {
@@ -728,7 +728,7 @@ pub(crate) fn build_chain(
     task: &Task,
     now: u64,
 ) -> Graph {
-    let ctx = script::context(&task.spec);
+    let ctx = script::context(task);
     let (mut files, mut nodes, mut edges) = (Vec::new(), Vec::new(), Vec::new());
     collect(script, &ctx, &mut files, &mut nodes, &mut edges);
     let Observed {
@@ -791,7 +791,7 @@ pub(crate) fn build_chain(
         }
     }
 
-    let running = task.state == State::Running;
+    let running = task.state() == State::Running;
     // Whether the record may be missing what would show a script.
     let gaps = tree.is_none_or(|t| t.unread > 0 || t.limit_reached);
     for i in 0..count {
@@ -819,7 +819,7 @@ pub(crate) fn build_chain(
             });
         }
 
-        node.state = if task.state == State::Queued {
+        node.state = if task.state() == State::Queued {
             Progress::NotStarted
         } else if !spans.is_empty() {
             let live = spans.iter().any(|s| s.1.is_none());
@@ -844,7 +844,7 @@ pub(crate) fn build_chain(
             } else {
                 Progress::Done
             }
-        } else if task.started_ms.is_none() {
+        } else if task.started_ms().is_none() {
             Progress::Skipped
         } else if !noticeable[i] || tree.is_none() {
             Progress::Unknown
@@ -880,16 +880,16 @@ pub(crate) fn build_chain(
 
     // The task's own script is what the task is.
     if let Some(root) = nodes.first_mut() {
-        root.state = match task.state {
+        root.state = match task.state() {
             State::Queued => Progress::NotStarted,
             State::Running => Progress::Running,
-            _ if task.started_ms.is_some() => Progress::Done,
+            _ if task.started_ms().is_some() => Progress::Done,
             _ => Progress::Skipped,
         };
-        root.runs = u32::from(task.started_ms.is_some());
+        root.runs = u32::from(task.started_ms().is_some());
         root.ran_ms = task
-            .started_ms
-            .map(|start| task.finished_ms.unwrap_or(now).saturating_sub(start));
+            .started_ms()
+            .map(|start| task.finished_ms().unwrap_or(now).saturating_sub(start));
         root.guessed = false;
     }
     let sources: Vec<Source> = files
@@ -906,9 +906,9 @@ pub(crate) fn build_chain(
         })
         .collect();
     let progressed = Progressed {
-        queued: task.state == State::Queued,
+        queued: task.state() == State::Queued,
         running,
-        started: task.started_ms.is_some(),
+        started: task.started_ms().is_some(),
         gaps,
         now,
     };
@@ -919,7 +919,7 @@ pub(crate) fn build_chain(
         &ctx,
         &mut ran,
         &progressed,
-        task.state == State::Succeeded,
+        task.state() == State::Succeeded,
     );
     commands.extend(programs::boxes(
         &sources,
@@ -973,10 +973,10 @@ mod tests {
         let mut task = testing::task(1, state, spec);
         // Also a cancelled one: it was cancelled while it ran.
         if state != State::Queued {
-            task.started_ms = Some(0);
+            task.force_started(Some(0));
         }
         if state.is_finished() {
-            task.finished_ms = Some(100);
+            task.force_finished(100);
         }
         task
     }
@@ -1049,7 +1049,7 @@ mod tests {
             (Some(0), "timeout 9 sh c.sh", 3, Some(4)),
             (Some(4), "sh c.sh", 3, Some(4)),
         ]);
-        let ctx = script::context(&task(State::Succeeded).spec);
+        let ctx = script::context(&task(State::Succeeded));
         assert_eq!(script_runs(&tree, &ctx), ["a.cmd", "c.sh", "c.sh"]);
     }
 
@@ -1101,7 +1101,7 @@ mod tests {
         let mut files: Vec<File> = calls.iter().map(|path| unresolved(path)).collect();
         let mut list = vec![(None, "cmd /c job.cmd", 0, None)];
         list.extend(processes.iter().map(|&p| (Some(0), p, 1, None)));
-        let ctx = script::context(&task(State::Running).spec);
+        let ctx = script::context(&task(State::Running));
         resolve(&tree(&list), &ctx, &mut files);
         files.into_iter().map(|f| f.found).collect()
     }
@@ -1131,7 +1131,7 @@ mod tests {
 
     #[test]
     fn a_wrapper_fills_in_a_call_and_only_an_unknown_one() {
-        let ctx = script::context(&task(State::Running).spec);
+        let ctx = script::context(&task(State::Running));
         let tree = tree(&[
             (None, "cmd /c job.cmd", 0, None),
             (Some(0), "timeout 5", 1, None),
@@ -1153,7 +1153,7 @@ mod tests {
             (None, "cargo test", 0, None),
             (Some(0), "cmd /c build", 1, None),
         ]);
-        let ctx = script::context(&task(State::Running).spec);
+        let ctx = script::context(&task(State::Running));
         let strays = |tree: &Tree| {
             let mut files = vec![File::default()];
             let observed = observe(
@@ -1213,7 +1213,7 @@ mod tests {
             (Some(0), "make", 1, None),
             (Some(1), "powershell -File a.ps1", 2, None),
         ]);
-        let ctx = script::context(&task(State::Running).spec);
+        let ctx = script::context(&task(State::Running));
         resolve(&tree, &ctx, &mut files);
         assert_eq!(files[0].found, None);
     }
@@ -1226,7 +1226,7 @@ mod tests {
             .map(String::from)
             .to_vec();
         task.spec.cwd = folder.path().display().to_string();
-        let script = script::read(&task.spec, false).unwrap();
+        let script = script::read(&task, false).unwrap();
         let root = (None, "powershell -File job.ps1", 0, None);
         let child = (Some(0), "powershell -File deep.ps1", 10, None);
 
@@ -1363,7 +1363,7 @@ mod tests {
         short.set_file_name("rtq-te~1");
         let mut task = task(State::Succeeded);
         task.spec.cwd = folder.path().display().to_string();
-        let script = script::read(&task.spec, false).unwrap();
+        let script = script::read(&task, false).unwrap();
         task.spec.cwd = short.display().to_string();
         // The scripts were named by the long form, the process by the short one.
         let tree = tree(&[
@@ -1562,10 +1562,13 @@ mod tests {
             (Some(0), "cmd /c tools/lint.cmd", 1, Some(2)),
             (Some(0), "cmd /c build/plan.cmd", 3, Some(4)),
         ]);
-        let mut task = task(State::Succeeded);
-        task.spec.env = Some([("PATH".to_string(), "w/tools".to_string())].into());
+        let mut task = task(State::Running);
+        task.force_env(Some([("PATH".to_string(), "w/tools".to_string())].into()));
         let graph = build(&root, Some(&tree), &task, 500);
-        assert_eq!(shown(&graph), ["job.cmd Done 1 100", "plan.cmd Done 1 1"]);
+        assert_eq!(
+            shown(&graph),
+            ["job.cmd Running 1 500", "plan.cmd Done 1 1"]
+        );
     }
 
     #[test]
@@ -1586,7 +1589,7 @@ mod tests {
         let mut task = task(State::Succeeded);
         task.spec.command = command.iter().map(|w| w.to_string()).collect();
         task.spec.cwd = folder.path().display().to_string();
-        let script = script::read(&task.spec, false).unwrap();
+        let script = script::read(&task, false).unwrap();
         let first = command.join(" ");
         let mut list = vec![(None, first.as_str(), 0, Some(100))];
         list.extend(processes.iter().map(|&p| (Some(0), p, 10, Some(20))));
@@ -1824,7 +1827,7 @@ mod tests {
         let mut task = task(State::Succeeded);
         task.spec.command = vec!["sh".into(), "job.sh".into()];
         task.spec.cwd = folder.path().display().to_string();
-        let script = script::read(&task.spec, false).unwrap();
+        let script = script::read(&task, false).unwrap();
         let tree = tree(&[(None, "zorkblat", 0, Some(100))]);
         let graph = build(&script, Some(&tree), &task, 500);
         assert_eq!(graph.programs[0].state, Progress::Done);
@@ -1838,7 +1841,7 @@ mod tests {
         let mut task = task(State::Succeeded);
         task.spec.command = vec!["powershell".into(), "-File".into(), "job.ps1".into()];
         task.spec.cwd = folder.path().display().to_string();
-        let script = script::read(&task.spec, false).unwrap();
+        let script = script::read(&task, false).unwrap();
         for other in [r#"cmd /c ""x y\other.cmd" ""#, "powershell -File other.ps1"] {
             let tree = tree(&[
                 (None, "powershell -File job.ps1", 0, Some(100)),
@@ -1924,7 +1927,7 @@ mod tests {
         let mut task = task(State::Succeeded);
         task.spec.command = vec!["sh".into(), "job.sh".into()];
         task.spec.cwd = folder.path().display().to_string();
-        let script = script::read(&task.spec, false).unwrap();
+        let script = script::read(&task, false).unwrap();
         let tree = tree(&[
             (None, "sh job.sh", 0, Some(100)),
             (Some(0), "timeout 60 cargo build", 10, Some(20)),
@@ -1963,7 +1966,7 @@ mod tests {
 
     /// The programs a script is read to run, and whether that is all it does.
     fn read(path: &str, text: &str) -> (Vec<String>, bool) {
-        let ctx = script::context(&task(State::Running).spec);
+        let ctx = script::context(&task(State::Running));
         let (commands, _, readable) = commands(&script(path, text, Vec::new()), &ctx);
         let mut programs: Vec<String> = commands.keys().map(|words| words.join("|")).collect();
         programs.sort();
@@ -2037,7 +2040,7 @@ mod tests {
             (Some(0), "python x.py", 50, Some(60)),
             (Some(0), "ninja", 60, None),
         ]);
-        let ctx = script::context(&task(State::Succeeded).spec);
+        let ctx = script::context(&task(State::Succeeded));
         let found: Vec<(String, u64)> = programs(&tree, &ctx)
             .into_iter()
             .map(|(words, ms)| (words.join(" "), ms))
@@ -2122,7 +2125,7 @@ mod tests {
     #[test]
     fn a_task_that_never_started_skipped_its_own_script() {
         let mut task = task(State::Cancelled);
-        task.started_ms = None;
+        task.force_started(None);
         let graph = build(&calling(&["ninja"]), None, &task, 500);
         assert_eq!(shown(&graph), ["job.cmd Skipped 0", "a.cmd Skipped 0"]);
     }
@@ -2192,7 +2195,7 @@ mod properties {
 
     use super::tests::{job, shown, task};
     use super::{arguments, build};
-    use crate::model::{Spec, State};
+    use crate::model::State;
     use crate::processes::Tracker;
 
     const PIECES: &[&str] = &["a", "C:", "\\", "\"", " ", "\t", "\n", "'"];
@@ -2225,7 +2228,7 @@ mod properties {
     /// The graph of `job`, when in each look after the first the processes marked
     /// in it can no longer be read.
     fn graph_after(looks: &[[bool; 4]]) -> Vec<String> {
-        let mut tracker = Tracker::new(&Spec::default());
+        let mut tracker = Tracker::new(&crate::model::Submission::default());
         let all_read = [[false; 4]];
         for (at, unread) in all_read.iter().chain(looks).enumerate() {
             let found = RUN
@@ -2260,7 +2263,7 @@ mod properties {
             others in 2000u32..5000,
             runs in 1u32..5,
         ) {
-            let mut tracker = Tracker::new(&Spec::default());
+            let mut tracker = Tracker::new(&crate::model::Submission::default());
             let process = |pid, parent, name: &str, ended_ms| Process {
                 pid,
                 parent,
@@ -2394,7 +2397,7 @@ mod live_properties {
             task.spec.command = ["powershell", "-File", "job.ps1"].map(String::from).to_vec();
             let folder = Folder::with(&[("job.ps1", &text)]);
             task.spec.cwd = folder.path().display().to_string();
-            let script = script::read(&task.spec, false).unwrap();
+            let script = script::read(&task, false).unwrap();
             drop(folder);
 
             let mut before: Vec<String> = Vec::new();

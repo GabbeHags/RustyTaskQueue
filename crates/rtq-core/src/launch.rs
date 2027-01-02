@@ -123,7 +123,7 @@ mod properties {
     }
 
     /// What the task printed, when it ran and succeeded.
-    fn as_task(spec: &Spec, log: &Path) -> Option<u64> {
+    fn as_task(spec: &crate::model::Submission, log: &Path) -> Option<u64> {
         let (mut child, _tree) = daemon::start(spec, log).ok()?;
         let status = child.wait().unwrap();
         let printed = std::fs::read_to_string(log).unwrap();
@@ -168,16 +168,16 @@ mod properties {
                 shell: true,
                 cwd: cwd.display().to_string(),
                 estimator_shell: Some(line),
-                env: Some(env),
                 ..Spec::default()
             };
+            let spec = crate::testing::with_env(spec, env);
             let mut asked = spec.clone();
             client::ask_estimator(&mut asked);
             let ran = as_task(&spec, &root.join("log"));
 
             let expected = (!matches!(way, Way::Missing)).then_some(mark);
             prop_assert_eq!(ran, expected, "as the task");
-            prop_assert_eq!(asked.estimator_secs, expected, "as the estimator");
+            prop_assert_eq!(asked.spec.estimator_secs, expected, "as the estimator");
         }
     }
 }

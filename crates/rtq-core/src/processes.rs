@@ -7,7 +7,7 @@ use rtq_sys::Process;
 use serde::{Deserialize, Serialize};
 
 use crate::graph::is_shell;
-use crate::model::{HIDDEN, Spec, is_secret_name};
+use crate::model::{Asked, HIDDEN, is_secret_name};
 
 /// A build starts thousands. Past this the record would take too long to read.
 const MAX_PROCESSES: usize = 100_000;
@@ -189,13 +189,14 @@ pub(crate) struct Tracker {
 }
 
 impl Tracker {
-    pub fn new(spec: &Spec) -> Tracker {
+    pub fn new(asked: &impl Asked) -> Tracker {
+        let spec = asked.spec();
         let secret = |name: &String| {
             is_secret_name(name) || spec.set_env.get(name).is_some_and(|v| v == HIDDEN)
         };
-        let secrets = spec
-            .env
-            .iter()
+        let secrets = asked
+            .env()
+            .into_iter()
             .flatten()
             .filter(|(name, value)| secret(name) && value.len() >= MIN_SECRET)
             .map(|(_, value)| value.clone())
@@ -368,6 +369,7 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Spec;
 
     fn process(pid: u32, parent: u32, started_ms: u64, name: &str) -> Process {
         Process {
@@ -393,7 +395,7 @@ mod tests {
 
     #[test]
     fn processes_keep_their_parent_and_get_an_end_when_gone() {
-        let mut tracker = Tracker::new(&Spec::default());
+        let mut tracker = Tracker::new(&crate::model::Submission::default());
         // The child is listed first, and the root has a parent outside the task.
         look(
             &mut tracker,
@@ -421,7 +423,7 @@ mod tests {
 
     #[test]
     fn a_reused_id_is_a_new_process_and_not_an_older_ones_parent() {
-        let mut tracker = Tracker::new(&Spec::default());
+        let mut tracker = Tracker::new(&crate::model::Submission::default());
         look(&mut tracker, 20, vec![process(1, 9, 10, "a")]);
         look(&mut tracker, 40, vec![process(1, 9, 30, "other")]);
         // Started before the new holder of id 1, so that is not its parent.
@@ -432,7 +434,7 @@ mod tests {
 
     #[test]
     fn a_reported_process_is_listed_once_and_one_already_gone_keeps_its_end() {
-        let mut tracker = Tracker::new(&Spec::default());
+        let mut tracker = Tracker::new(&crate::model::Submission::default());
         let run = |_| Some("run".to_string());
         tracker.add(process(1, 9, 10, "a"), run);
         let gone = Process {
@@ -452,7 +454,7 @@ mod tests {
 
     #[test]
     fn a_new_name_reads_the_command_line_again() {
-        let mut tracker = Tracker::new(&Spec::default());
+        let mut tracker = Tracker::new(&crate::model::Submission::default());
         tracker.update(1, vec![process(1, 9, 1, "sh")], |_| Some("sh -c x".into()));
         tracker.update(2, vec![process(1, 9, 1, "sleep")], |_| {
             Some("sleep 1".into())
@@ -463,7 +465,7 @@ mod tests {
 
     #[test]
     fn a_process_seen_again_under_the_same_name_is_not_read_again() {
-        let mut tracker = Tracker::new(&Spec::default());
+        let mut tracker = Tracker::new(&crate::model::Submission::default());
         look(&mut tracker, 1, vec![process(1, 9, 1, "a")]);
         tracker.update(2, vec![process(1, 9, 1, "a")], |_| Some("later".into()));
         assert_eq!(tracker.tree.processes[0].command, "run 1");
@@ -471,7 +473,7 @@ mod tests {
 
     #[test]
     fn only_processes_that_have_not_ended_are_asked_about_again() {
-        let mut tracker = Tracker::new(&Spec::default());
+        let mut tracker = Tracker::new(&crate::model::Submission::default());
         look(
             &mut tracker,
             50,
@@ -492,7 +494,7 @@ mod tests {
 
     #[test]
     fn each_process_that_could_not_be_read_is_counted() {
-        let mut tracker = Tracker::new(&Spec::default());
+        let mut tracker = Tracker::new(&crate::model::Submission::default());
         tracker.missed();
         tracker.missed();
         assert_eq!(tracker.tree.unread, 2);
@@ -500,7 +502,7 @@ mod tests {
 
     #[test]
     fn a_name_that_can_no_longer_be_read_is_kept() {
-        let mut tracker = Tracker::new(&Spec::default());
+        let mut tracker = Tracker::new(&crate::model::Submission::default());
         tracker.update(1, vec![process(1, 9, 1, "cmd.exe")], |_| {
             Some("cmd /c x".into())
         });
@@ -521,11 +523,10 @@ mod tests {
         ]
         .map(|(n, v)| (n.to_string(), v.to_string()));
         let spec = Spec {
-            env: Some(env.into()),
             set_env: [("HUSH".to_string(), HIDDEN.to_string())].into(),
             ..Spec::default()
         };
-        let tracker = Tracker::new(&spec);
+        let tracker = Tracker::new(&crate::testing::with_env(spec, env.into()));
         assert_eq!(
             tracker.hide(Some("x s3cr3t-value quiet-one /home/me".into())),
             "x **** **** /home/me"
@@ -540,13 +541,13 @@ mod tests {
         Tracker {
             most,
             most_with_shells: with_shells,
-            ..Tracker::new(&Spec::default())
+            ..Tracker::new(&crate::model::Submission::default())
         }
     }
 
     #[test]
     fn a_task_may_start_far_more_than_a_few_thousand_processes() {
-        let mut tracker = Tracker::new(&Spec::default());
+        let mut tracker = Tracker::new(&crate::model::Submission::default());
         let many = (0..MAX_PROCESSES as u32 + 1)
             .map(|n| process(n + 1, 0, u64::from(n), "a"))
             .collect();
@@ -600,7 +601,7 @@ mod tests {
     fn long_commands_are_cut_shorter_once_the_record_is_large() {
         let mut tracker = Tracker {
             most_text: 700,
-            ..Tracker::new(&Spec::default())
+            ..Tracker::new(&crate::model::Submission::default())
         };
         let long = |_| Some("x".repeat(500));
         tracker.add(process(1, 0, 1, "a"), long);
@@ -621,7 +622,7 @@ mod tests {
     fn a_command_that_just_fits_is_not_cut() {
         let mut tracker = Tracker {
             most_text: 600,
-            ..Tracker::new(&Spec::default())
+            ..Tracker::new(&crate::model::Submission::default())
         };
         tracker.add(process(1, 0, 1, "a"), |_| Some("x".repeat(100)));
         tracker.add(process(2, 0, 2, "b"), |_| Some("y".repeat(500)));
@@ -631,7 +632,7 @@ mod tests {
 
     #[test]
     fn a_task_has_room_for_thousands_of_long_commands() {
-        let mut tracker = Tracker::new(&Spec::default());
+        let mut tracker = Tracker::new(&crate::model::Submission::default());
         for pid in 1..=16_000 {
             let long = |_| Some("x".repeat(MAX_COMMAND));
             tracker.add(process(pid, 0, u64::from(pid), "a"), long);
@@ -643,7 +644,7 @@ mod tests {
     fn a_command_read_again_gives_back_the_room_of_the_old_one() {
         let mut tracker = Tracker {
             most_text: 700,
-            ..Tracker::new(&Spec::default())
+            ..Tracker::new(&crate::model::Submission::default())
         };
         tracker.update(1, vec![process(1, 0, 1, "a")], |_| Some("x".repeat(500)));
         tracker.update(2, vec![process(1, 0, 1, "b")], |_| Some("y".repeat(600)));
@@ -749,7 +750,7 @@ mod properties {
                 most,
                 most_with_shells: most + shells,
                 most_text: 1000,
-                ..Tracker::new(&Spec::default())
+                ..Tracker::new(&crate::model::Submission::default())
             };
             let mut live = Vec::new();
             for (at, &(back, name, ended)) in started.iter().enumerate() {

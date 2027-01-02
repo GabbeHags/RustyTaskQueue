@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::calls;
 use crate::lookup::FileCopy;
-use crate::model::{HIDDEN, Spec, is_secret_name};
+use crate::model::{Asked, HIDDEN, Spec, is_secret_name};
 use crate::platform::{SHELL_DIALECT, name_key};
 use crate::script::{Dialect, Script};
 
@@ -277,10 +277,11 @@ fn rtq_changes(spec: &Spec, env_file: Option<&FileCopy>) -> Vec<(String, Change)
 
 /// The variables that `rtq` or a script changes or uses, by name.
 pub fn variables(
-    spec: &Spec,
+    asked: &impl Asked,
     env_file: Option<&FileCopy>,
     script: Option<&Script>,
 ) -> Vec<Variable> {
+    let spec = asked.spec();
     let mut scripts = Scripts::default();
     if spec.shell {
         scripts.command(&spec.command_line(), script);
@@ -288,7 +289,7 @@ pub fn variables(
         scripts.read(script, false);
     }
     // The task's own spelling of a name wins over that of a script.
-    let environment = spec.environment();
+    let environment = asked.environment();
     let own: HashMap<String, &str> = environment
         .iter()
         .map(|(name, _)| (name_key(name), name.as_str()))
@@ -895,16 +896,15 @@ mod tests {
 
     #[test]
     fn lists_changes_in_the_order_they_are_made() {
+        let env = ["MODE", "INHERITED", "UNUSED", "API_TOKEN"]
+            .map(|n| (n.into(), "v".into()))
+            .into();
         let spec = Spec {
-            env: Some(
-                ["MODE", "INHERITED", "UNUSED", "API_TOKEN"]
-                    .map(|n| (n.into(), "v".into()))
-                    .into(),
-            ),
             set_env: [("MODE".into(), "cli".into())].into(),
             rtq_options: Some(vec![("env".into(), "MODE=cli".into())]),
             ..Spec::default()
         };
+        let spec = crate::testing::with_env(spec, env);
         let env_file = FileCopy {
             path: "p/.rtq.env".into(),
             text: "MODE=file\nprepend PATH=bin\n".into(),
@@ -958,10 +958,14 @@ mod tests {
             ..Spec::default()
         };
         let root = script(name, text, Vec::new());
-        let listed: Vec<String> = variables(&spec, None, Some(&root))
-            .iter()
-            .map(shown)
-            .collect();
+        let listed: Vec<String> = variables(
+            &crate::model::Submission::from(spec.clone()),
+            None,
+            Some(&root),
+        )
+        .iter()
+        .map(shown)
+        .collect();
         assert_eq!(
             listed,
             [format!(
@@ -973,10 +977,8 @@ mod tests {
 
     #[test]
     fn a_plain_assignment_of_sh_counts_for_the_environment_only() {
-        let spec = Spec {
-            env: Some([("HOME".into(), "v".into())].into()),
-            ..Spec::default()
-        };
+        let env = [("HOME".into(), "v".into())].into();
+        let spec = crate::testing::with_env(Spec::default(), env);
         let root = script(
             "a.sh",
             "LOCAL=1\necho $LOCAL\nHOME=/tmp\nLATER=2\nexport LATER",
@@ -1070,7 +1072,11 @@ mod tests {
             resubmit_of: Some(7),
             ..Spec::default()
         };
-        let listed: Vec<String> = variables(&spec, None, None).iter().map(shown).collect();
+        let listed: Vec<String> =
+            variables(&crate::model::Submission::from(spec.clone()), None, None)
+                .iter()
+                .map(shown)
+                .collect();
         assert_eq!(
             listed,
             ["LIB: Set new @ --env", "PATH: Prepend bin @ from task #7"]
@@ -1084,7 +1090,11 @@ mod tests {
             rtq_options: Some(vec![("env".into(), "KEPT=plain".into())]),
             ..Spec::default()
         };
-        let listed: Vec<String> = variables(&spec, None, None).iter().map(shown).collect();
+        let listed: Vec<String> =
+            variables(&crate::model::Submission::from(spec.clone()), None, None)
+                .iter()
+                .map(shown)
+                .collect();
         assert_eq!(listed, ["KEPT: Set **** @ --env"]);
     }
 
@@ -1136,7 +1146,14 @@ mod tests {
     #[test]
     fn unsetting_a_variable_of_the_shell_alone_is_not_listed() {
         let root = script("a.sh", "unset GONE", Vec::new());
-        assert!(variables(&Spec::default(), None, Some(&root)).is_empty());
+        assert!(
+            variables(
+                &crate::model::Submission::from(Spec::default()),
+                None,
+                Some(&root)
+            )
+            .is_empty()
+        );
     }
 
     #[test]

@@ -513,7 +513,23 @@ mod examples {
             lay_out(&mut old);
         }
         old.remove(KEY);
+        if format.file == TASK.file {
+            leave_out_what_has_no_place(&mut old);
+        }
         assert_kept(&Value::Object(old), &written, &path.display().to_string());
+    }
+
+    /// The example of a task holds more than one in its state can: a finished
+    /// task has neither the values of its environment nor a place in line.
+    fn leave_out_what_has_no_place(task: &mut Map<String, Value>) {
+        if !serde_json::from_value::<State>(task["state"].clone())
+            .unwrap()
+            .is_finished()
+        {
+            return;
+        }
+        task.remove("first");
+        task["spec"]["env"] = Value::Null;
     }
 
     fn check_file(folder: &Path, format: &Format) {
@@ -623,7 +639,7 @@ mod properties {
 
     use super::*;
     use crate::lookup::FileCopy;
-    use crate::model::{Spec, Task};
+    use crate::model::Spec;
     use crate::processes::{Entry, Tree};
     use crate::testing::Folder;
 
@@ -676,7 +692,7 @@ mod properties {
                 name: Some(name),
                 ..Spec::default()
             };
-            let task = Task::new(1, spec);
+            let task = crate::testing::queued(1, spec);
             store.save_task(&task).unwrap();
             let file = FileCopy { path, text: content.clone() };
             store.save_env_file(1, &file).unwrap();
