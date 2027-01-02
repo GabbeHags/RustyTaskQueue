@@ -440,42 +440,19 @@ fn called(words: &[String], dialect: Dialect, ctx: &Ctx) -> Option<Target> {
 mod tests {
     use super::*;
     use crate::model::Spec;
+    use crate::testing::{self, Folder};
 
-    /// A folder of its own for one test, removed afterwards.
-    struct Folder(PathBuf);
-
-    impl Folder {
-        fn new(name: &str, files: &[(&str, &str)]) -> Folder {
-            let folder =
-                std::env::temp_dir().join(format!("rtq-calls-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&folder);
-            for (file, text) in files {
-                let file = folder.join(file);
-                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-                std::fs::write(file, text).unwrap();
-            }
-            Folder(folder)
-        }
-
-        /// The tree of the script a command runs in this folder.
-        fn read(&self, command: &[&str]) -> Script {
-            self.read_as(command, false)
-        }
-
-        fn read_as(&self, command: &[&str], as_now: bool) -> Script {
-            let spec = Spec {
-                command: command.iter().map(|w| w.to_string()).collect(),
-                cwd: self.0.display().to_string(),
-                ..Spec::default()
-            };
-            script::read(&spec, as_now).unwrap()
-        }
+    /// The tree of the script a command runs in `folder`.
+    fn read(folder: &Folder, command: &[&str]) -> Script {
+        read_as(folder, command, false)
     }
 
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    fn read_as(folder: &Folder, command: &[&str], as_now: bool) -> Script {
+        let spec = Spec {
+            cwd: folder.path().display().to_string(),
+            ..testing::spec(command)
+        };
+        script::read(&spec, as_now).unwrap()
     }
 
     /// Each script below the first, indented by its depth, by file name, and
@@ -493,18 +470,15 @@ mod tests {
 
     #[test]
     fn keeps_every_line_that_calls_a_script() {
-        let folder = Folder::new(
-            "lines",
-            &[
-                (
-                    "job.sh",
-                    "sh a.sh; sh a.sh\nsh b.sh\nsh a.sh\nsh b.sh\nsh a.sh\n",
-                ),
-                ("a.sh", "make"),
-                ("b.sh", "make"),
-            ],
-        );
-        let job = folder.read(&["sh", "job.sh"]);
+        let folder = Folder::with(&[
+            (
+                "job.sh",
+                "sh a.sh; sh a.sh\nsh b.sh\nsh a.sh\nsh b.sh\nsh a.sh\n",
+            ),
+            ("a.sh", "make"),
+            ("b.sh", "make"),
+        ]);
+        let job = read(&folder, &["sh", "job.sh"]);
         let lines = |call: &Script| (call.line, call.again.clone());
         assert_eq!(lines(&job.calls[0]), (Some(1), vec![3, 5]));
         assert_eq!(lines(&job.calls[1]), (Some(2), vec![4]));
@@ -512,12 +486,10 @@ mod tests {
 
     #[test]
     fn follows_a_batch_file() {
-        let folder = Folder::new(
-            "cmd",
-            &[
-                (
-                    "jobs/job.cmd",
-                    "@echo off\n\
+        let folder = Folder::with(&[
+            (
+                "jobs/job.cmd",
+                "@echo off\n\
                      rem call no.cmd\n\
                      :: call no.cmd\n\
                      echo call no.cmd\n\
@@ -525,14 +497,13 @@ mod tests {
                      if exist x.txt call branch.cmd\n\
                      if \"%A%\"==\"1\" (\n  powershell -File tool.ps1\n) else call other.bat\n\
                      call %~DP0next.cmd\n",
-                ),
-                ("jobs/next.cmd", "call here.cmd ^\n  arg\npython run.py\n"),
-                ("branch.cmd", ""),
-                ("here.cmd", ""),
-                ("run.py", "import os\nos.system('call no.cmd')\n"),
-            ],
-        );
-        let tree = folder.read(&["cmd", "/c", "jobs/job.cmd"]);
+            ),
+            ("jobs/next.cmd", "call here.cmd ^\n  arg\npython run.py\n"),
+            ("branch.cmd", ""),
+            ("here.cmd", ""),
+            ("run.py", "import os\nos.system('call no.cmd')\n"),
+        ]);
+        let tree = read(&folder, &["cmd", "/c", "jobs/job.cmd"]);
         assert_eq!(
             names(&tree),
             [
@@ -552,51 +523,45 @@ mod tests {
 
     #[test]
     fn follows_powershell_and_sh() {
-        let folder = Folder::new(
-            "shells",
-            &[
-                (
-                    "s/a.ps1",
-                    "# don't call no.ps1\n\
+        let folder = Folder::with(&[
+            (
+                "s/a.ps1",
+                "# don't call no.ps1\n\
                      <#\n .\\no.ps1\n#>\n\
                      $text = @'\n.\\no.ps1\n'@\n\
                      . \"$PSScriptRoot/b.ps1\"\n\
                      if ($x) { & .\\c.ps1 -Verbose }\n\
                      . (Join-Path $PSScriptRoot 'd.ps1')\n\
                      $out = sh e.sh\n",
-                ),
-                ("s/b.ps1", ""),
-                ("c.ps1", ""),
-                ("s/d.ps1", ""),
-                (
-                    "e.sh",
-                    "cat <<EOF\n./no.sh\nEOF\n\
+            ),
+            ("s/b.ps1", ""),
+            ("c.ps1", ""),
+            ("s/d.ps1", ""),
+            (
+                "e.sh",
+                "cat <<EOF\n./no.sh\nEOF\n\
                      if true; then . \"$(dirname \"$0\")/f.sh\"; fi\n\
                      bash g.sh # ./no.sh\n",
-                ),
-                ("f.sh", ""),
-                ("g.sh", ""),
-            ],
-        );
+            ),
+            ("f.sh", ""),
+            ("g.sh", ""),
+        ]);
         assert_eq!(
-            names(&folder.read(&["pwsh", "-File", "s/a.ps1"])),
+            names(&read(&folder, &["pwsh", "-File", "s/a.ps1"])),
             ["b.ps1", "c.ps1", "d.ps1", "e.sh", " f.sh", " g.sh"]
         );
     }
 
     #[test]
     fn says_when_the_file_cannot_be_told() {
-        let folder = Folder::new(
-            "unknown",
-            &[
-                (
-                    "a.sh",
-                    "\"$TOOLS/x.sh\"\ncd sub\n./y.sh\n\"$(dirname \"$0\")/z.sh\"\n",
-                ),
-                ("z.sh", ""),
-            ],
-        );
-        let tree = folder.read(&["sh", "a.sh"]);
+        let folder = Folder::with(&[
+            (
+                "a.sh",
+                "\"$TOOLS/x.sh\"\ncd sub\n./y.sh\n\"$(dirname \"$0\")/z.sh\"\n",
+            ),
+            ("z.sh", ""),
+        ]);
+        let tree = read(&folder, &["sh", "a.sh"]);
         assert_eq!(names(&tree), ["x.sh?", "y.sh?", "z.sh"]);
         assert!(tree.calls[0].note.as_ref().unwrap().contains("a variable"));
         assert!(tree.calls[1].note.as_ref().unwrap().contains("of folder"));
@@ -604,30 +569,27 @@ mod tests {
 
     #[test]
     fn a_change_of_folder_carries_back_to_the_caller() {
-        let folder = Folder::new(
-            "carried",
-            &[
-                ("moves.cmd", "cd sub\n"),
-                ("deeper.cmd", "call moves.cmd\n"),
-                ("local.cmd", "setlocal\ncd sub\n"),
-                ("ended.cmd", "setlocal\ncd sub\nendlocal\n"),
-                ("back.cmd", "pushd sub\npopd\n"),
-                ("x.cmd", ""),
-                ("moves.sh", "cd sub\n"),
-                ("x.sh", ""),
-                ("moves.ps1", "Set-Location sub\n"),
-                ("x.ps1", ""),
-            ],
-        );
+        let folder = Folder::with(&[
+            ("moves.cmd", "cd sub\n"),
+            ("deeper.cmd", "call moves.cmd\n"),
+            ("local.cmd", "setlocal\ncd sub\n"),
+            ("ended.cmd", "setlocal\ncd sub\nendlocal\n"),
+            ("back.cmd", "pushd sub\npopd\n"),
+            ("x.cmd", ""),
+            ("moves.sh", "cd sub\n"),
+            ("x.sh", ""),
+            ("moves.ps1", "Set-Location sub\n"),
+            ("x.ps1", ""),
+        ]);
         // Whether the file of the last call can still be told.
         let told = |file: &str, text: &str| {
-            std::fs::write(folder.0.join(file), text).unwrap();
+            std::fs::write(folder.path().join(file), text).unwrap();
             let command: &[&str] = match dialect_of(Path::new(file)) {
                 Some(Dialect::Cmd) => &["cmd", "/c", file],
                 Some(Dialect::PowerShell) => &["pwsh", "-File", file],
                 _ => &["sh", file],
             };
-            let tree = folder.read(command);
+            let tree = read(&folder, command);
             tree.calls.last().unwrap().text.is_some()
         };
         for (called, carried) in [
@@ -682,9 +644,9 @@ mod tests {
             "k.cmd",
         ];
         files.extend(called.map(|name| (name, "")));
-        let folder = Folder::new("variables", &files);
+        let folder = Folder::with(&files);
         let own = |command: &[&str]| -> Vec<bool> {
-            let tree = folder.read(command);
+            let tree = read(&folder, command);
             tree.calls.iter().map(|call| call.own_process).collect()
         };
         assert_eq!(
@@ -697,12 +659,12 @@ mod tests {
 
     #[test]
     fn says_why_a_script_that_is_not_there_has_no_text() {
-        let folder = Folder::new("gone", &[("a.sh", "sh b.sh\nsh gone.sh\n"), ("b.sh", "")]);
+        let folder = Folder::with(&[("a.sh", "sh b.sh\nsh gone.sh\n"), ("b.sh", "")]);
         for (as_now, note) in [
             (false, "There was no such file when the task started."),
             (true, "There is no such file."),
         ] {
-            let tree = folder.read_as(&["sh", "a.sh"], as_now);
+            let tree = read_as(&folder, &["sh", "a.sh"], as_now);
             assert_eq!(tree.calls[0].note, None, "as now: {as_now}");
             assert_eq!(tree.calls[1].note.as_deref(), Some(note));
         }
@@ -714,18 +676,15 @@ mod tests {
         let full = "#".repeat(TOTAL / 4);
         // With the job itself this makes exactly the most that is shown.
         let rest = "#".repeat(TOTAL / 4 - job.len());
-        let folder = Folder::new(
-            "full",
-            &[
-                ("job.sh", job),
-                ("a.sh", &full),
-                ("b.sh", &full),
-                ("c.sh", &full),
-                ("d.sh", &rest),
-                ("e.sh", ""),
-            ],
-        );
-        let tree = folder.read(&["sh", "job.sh"]);
+        let folder = Folder::with(&[
+            ("job.sh", job),
+            ("a.sh", &full),
+            ("b.sh", &full),
+            ("c.sh", &full),
+            ("d.sh", &rest),
+            ("e.sh", ""),
+        ]);
+        let tree = read(&folder, &["sh", "job.sh"]);
         let shown: Vec<bool> = tree.calls.iter().map(|call| call.text.is_some()).collect();
         assert_eq!(shown, [true, true, true, true, false]);
     }
@@ -779,39 +738,33 @@ mod tests {
 
     #[test]
     fn says_when_start_process_hides_the_script() {
-        let folder = Folder::new(
-            "hidden",
-            &[(
-                "a.ps1",
-                "Start-Process powershell -ArgumentList $arguments\n",
-            )],
-        );
-        let tree = folder.read(&["pwsh", "-File", "a.ps1"]);
+        let folder = Folder::with(&[(
+            "a.ps1",
+            "Start-Process powershell -ArgumentList $arguments\n",
+        )]);
+        let tree = read(&folder, &["pwsh", "-File", "a.ps1"]);
         let note = tree.calls[0].note.as_ref().unwrap();
         assert!(note.contains("cannot read the arguments"), "{note}");
     }
 
     #[test]
     fn a_word_without_an_extension_is_a_script_only_when_one_is_there() {
-        let folder = Folder::new(
-            "unnamed",
-            &[
-                ("job.cmd", "echo x\ncargo build\nbuild\nboth\ncall :label\n"),
-                ("echo.cmd", ""),
-                ("both.exe", ""),
-                ("both.cmd", ""),
-                ("job.sh", "./tool\n./data\nbuild\nsh data\n"),
-                ("tool", "#!/bin/sh\n"),
-                ("data", ""),
-                ("build.cmd", ""),
-                ("build", "#!/bin/sh\n"),
-            ],
-        );
+        let folder = Folder::with(&[
+            ("job.cmd", "echo x\ncargo build\nbuild\nboth\ncall :label\n"),
+            ("echo.cmd", ""),
+            ("both.exe", ""),
+            ("both.cmd", ""),
+            ("job.sh", "./tool\n./data\nbuild\nsh data\n"),
+            ("tool", "#!/bin/sh\n"),
+            ("data", ""),
+            ("build.cmd", ""),
+            ("build", "#!/bin/sh\n"),
+        ]);
         assert_eq!(
-            names(&folder.read(&["cmd", "/c", "job.cmd"])),
+            names(&read(&folder, &["cmd", "/c", "job.cmd"])),
             ["build.cmd"]
         );
-        assert_eq!(names(&folder.read(&["sh", "job.sh"])), ["tool", "data"]);
+        assert_eq!(names(&read(&folder, &["sh", "job.sh"])), ["tool", "data"]);
     }
 
     #[test]
@@ -833,23 +786,23 @@ mod tests {
             ("big.sh", big.as_str()),
         ];
         files.extend(bigs.iter().map(|name| (name.as_str(), large.as_str())));
-        let folder = Folder::new("limits", &files);
+        let folder = Folder::with(&files);
 
-        let tree = folder.read(&["sh", "loop.sh"]);
+        let tree = read(&folder, &["sh", "loop.sh"]);
         assert_eq!(names(&tree), ["loop2.sh", " loop.sh?"]);
 
-        let tree = folder.read(&["sh", "1.sh"]);
+        let tree = read(&folder, &["sh", "1.sh"]);
         assert_eq!(
             names(&tree),
             ["2.sh", " 3.sh", "  4.sh", "   5.sh", "    6.sh?"]
         );
 
-        let tree = folder.read(&["sh", "many.sh"]);
+        let tree = read(&folder, &["sh", "many.sh"]);
         assert_eq!(tree.calls.len(), COUNT);
         let last = tree.calls.last().unwrap().note.as_ref().unwrap();
         assert!(last.contains("at most 32 scripts"), "{last}");
 
-        let tree = folder.read(&["sh", "big.sh"]);
+        let tree = read(&folder, &["sh", "big.sh"]);
         let shown = tree.calls.iter().filter(|c| c.text.is_some()).count();
         assert_eq!(shown, 4);
         let last = tree.calls.last().unwrap().note.as_ref().unwrap();

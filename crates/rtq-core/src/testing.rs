@@ -11,6 +11,61 @@ use proptest::prelude::*;
 use proptest::sample::select;
 use tempfile::TempDir;
 
+use crate::model::{Spec, State, Task};
+use crate::store::Store;
+
+/// The spec of a task that runs `command`, a program and its arguments. A test
+/// that needs more fills it in: `Spec { after, ..spec(&["make"]) }`.
+pub(crate) fn spec(command: &[&str]) -> Spec {
+    Spec {
+        command: command.iter().map(|word| word.to_string()).collect(),
+        ..Spec::default()
+    }
+}
+
+/// The spec of a task that runs `line` in a shell.
+pub(crate) fn shell_spec(line: &str) -> Spec {
+    Spec {
+        shell: true,
+        ..spec(&[line])
+    }
+}
+
+/// A task in `state`, with what rtq would have filled in by then.
+pub(crate) fn task(id: u64, state: State, spec: Spec) -> Task {
+    let mut task = Task::new(id, spec);
+    set_state(&mut task, state);
+    task
+}
+
+/// Puts a task in `state`, adds what that state needs and takes away what it
+/// cannot have. A time or exit code that the task has and may keep is kept.
+pub(crate) fn set_state(task: &mut Task, state: State) {
+    task.state = state;
+    match state {
+        State::Queued => task.set_started(None),
+        // One that was cancelled while it waited never started.
+        State::Cancelled => {}
+        _ if task.started_ms.is_none() => task.set_started(Some(task.submitted_ms)),
+        _ => {}
+    }
+    if !state.is_finished() {
+        task.finished_ms = None;
+        task.finished_at = None;
+    } else {
+        if task.finished_ms.is_none() {
+            task.set_finished(task.started_ms.unwrap_or(task.submitted_ms));
+        }
+        task.spec.forget_env();
+    }
+    task.exit_code = match state {
+        State::Succeeded => Some(0),
+        State::Failed => task.exit_code.filter(|&code| code != 0).or(Some(1)),
+        State::Cancelled => task.exit_code,
+        State::Queued | State::Running | State::Interrupted => None,
+    };
+}
+
 /// A folder of its own for one test, removed afterwards.
 pub(crate) struct Folder(TempDir);
 
@@ -19,8 +74,24 @@ impl Folder {
         Folder(TempDir::with_prefix("rtq-test-").unwrap())
     }
 
+    /// A folder that holds these files, each a name and its text.
+    pub fn with(files: &[(&str, &str)]) -> Folder {
+        let folder = Folder::new();
+        for (name, text) in files {
+            folder.write(name, text);
+        }
+        folder
+    }
+
     pub fn path(&self) -> &Path {
         self.0.path()
+    }
+
+    /// The queue whose files are in this folder.
+    pub fn store(&self) -> Store {
+        Store {
+            home: self.path().to_path_buf(),
+        }
     }
 
     /// Writes a file, with the folders it is in, and says where it is.

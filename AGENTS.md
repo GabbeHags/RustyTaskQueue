@@ -87,7 +87,7 @@ run the real program are in `tests/cli.rs`.
 | `estimate.rs` | What scripts are expected to take, and what a run teaches. No side effects |
 | `ipc.rs` | Messages to and from the background process |
 | `platform.rs` | What differs between systems, with a file for each under `platform/` |
-| `testing.rs` | Generated input for the property tests |
+| `testing.rs` | What tests of several modules share: a temporary folder and its queue, tasks, generated input |
 
 ## Rules the design depends on
 

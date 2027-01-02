@@ -1728,90 +1728,44 @@ fn start_daemon(
 #[cfg(test)]
 mod tests {
     use std::io::BufRead;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
     use crate::model::Priority;
+    use crate::testing::{self, Folder};
 
-    /// A queue in a folder of its own, removed afterwards.
-    struct Home(std::path::PathBuf);
+    /// The daemon of the queue in `folder`, as a scheduler can share it.
+    fn daemon(folder: &Folder) -> Arc<Daemon> {
+        Arc::new(daemon_in(folder.path()))
+    }
 
-    impl Home {
-        fn new() -> Home {
-            static NEXT: AtomicU32 = AtomicU32::new(0);
-            let number = NEXT.fetch_add(1, Ordering::SeqCst);
-            let name = format!("rtq-daemon-{}-{number}", std::process::id());
-            let path = std::env::temp_dir().join(name);
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Home(path)
-        }
-
-        fn store(&self) -> Store {
-            Store {
-                home: self.0.clone(),
-            }
-        }
-
-        fn daemon(&self) -> Arc<Daemon> {
-            Arc::new(Daemon {
-                journal: Journal::new(self.0.join("logs")),
-                store: self.store(),
-                in_use: Config::default().read_at_start(),
-                last_config: Mutex::default(),
-                core: Mutex::new(Core {
-                    tasks: BTreeMap::new(),
-                    history: History::default(),
-                    parts: History::default(),
-                    sizes: BTreeMap::new(),
-                    kept: BTreeMap::new(),
-                    next_id: 1,
-                    running: BTreeMap::new(),
-                    cancel_early: BTreeSet::new(),
-                    starting: None,
-                    stopping: None,
-                    unanswered: 0,
-                    ending: false,
-                    unconfirmed: false,
-                    unsaved: Vec::new(),
-                    seen: Seen::default(),
-                }),
-                changed: Condvar::new(),
-                events: Events::default(),
-            })
-        }
-
-        /// A task that runs `line` here.
-        fn spec(&self, line: &str) -> Spec {
-            Spec {
-                command: vec![line.into()],
-                shell: true,
-                cwd: self.0.display().to_string(),
-                key: line.into(),
-                ..Spec::default()
-            }
-        }
-
-        /// Writes a script, and returns the command line that runs it.
-        fn script(&self, body: &str) -> String {
-            let (name, line) = if cfg!(windows) {
-                ("job.cmd", r".\job.cmd")
-            } else {
-                ("job.sh", "sh job.sh")
-            };
-            std::fs::write(self.0.join(name), body).unwrap();
-            line.into()
-        }
-
-        fn config(&self, text: &str) {
-            std::fs::write(self.store().config_file(), text).unwrap();
+    /// A task that runs `line` in `folder`.
+    fn spec_in(folder: &Folder, line: &str) -> Spec {
+        Spec {
+            cwd: folder.path().display().to_string(),
+            key: line.into(),
+            ..testing::shell_spec(line)
         }
     }
 
-    impl Drop for Home {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    /// Writes a script, and returns the command line that runs it.
+    fn script_in(folder: &Folder, body: &str) -> String {
+        let (name, line) = if cfg!(windows) {
+            ("job.cmd", r".\job.cmd")
+        } else {
+            ("job.sh", "sh job.sh")
+        };
+        folder.write(name, body);
+        line.into()
+    }
+
+    /// Which of the fields that depend on its state a task has.
+    pub(super) fn filled(task: &Task) -> (bool, bool, Option<i32>, bool) {
+        (
+            task.started_ms.is_some(),
+            task.finished_ms.is_some(),
+            task.exit_code,
+            task.spec.env.is_some(),
+        )
     }
 
     fn sleep(secs: u32) -> String {
@@ -1824,8 +1778,7 @@ mod tests {
 
     /// Puts a task straight into the queue.
     fn add(daemon: &Daemon, id: u64, state: State, spec: Spec) {
-        let mut task = Task::new(id, spec);
-        task.state = state;
+        let task = testing::task(id, state, spec);
         daemon.save(&task);
         let mut core = daemon.core();
         core.next_id = core.next_id.max(id + 1);
@@ -1846,9 +1799,9 @@ mod tests {
     }
 
     /// Gives a task a process, as if the scheduler had started it.
-    fn occupy(home: &Home, daemon: &Daemon, id: u64) -> std::process::Child {
-        let log = home.0.join(format!("occupy-{id}.log"));
-        let (child, tree) = start(&home.spec(&sleep(30)), &log).unwrap();
+    fn occupy(home: &Folder, daemon: &Daemon, id: u64) -> std::process::Child {
+        let log = home.path().join(format!("occupy-{id}.log"));
+        let (child, tree) = start(&spec_in(home, &sleep(30)), &log).unwrap();
         let running = Running {
             tree: Arc::new(tree),
             cancelled: false,
@@ -1890,25 +1843,25 @@ mod tests {
 
     #[test]
     fn the_graph_of_a_chain_keeps_the_scripts_as_they_were() {
-        let home = Home::new();
-        std::fs::write(home.0.join("a.sh"), "make").unwrap();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        std::fs::write(home.path().join("a.sh"), "make").unwrap();
+        let daemon = daemon(&home);
         let chain = |line: &str| Spec {
             command: vec!["sh".into(), "-c".into(), line.into()],
-            cwd: home.0.display().to_string(),
+            cwd: home.path().display().to_string(),
             ..Spec::default()
         };
         let spec = chain("sh a.sh && make");
         add(&daemon, 1, State::Succeeded, spec.clone());
         daemon.keep_script(1, &spec);
-        std::fs::remove_file(home.0.join("a.sh")).unwrap();
+        std::fs::remove_file(home.path().join("a.sh")).unwrap();
         let graph = daemon.graph(1).unwrap();
         assert_eq!(graph.programs.last().unwrap().written, "make");
         assert!(graph.programs.iter().any(|p| p.script == 1));
         add(&daemon, 2, State::Queued, chain("a || b"));
         let refused = daemon.graph(2).unwrap();
         assert!(refused.note.is_some() && refused.nodes.is_empty());
-        add(&daemon, 3, State::Queued, home.spec("make"));
+        add(&daemon, 3, State::Queued, spec_in(&home, "make"));
         let one = daemon.graph(3).unwrap();
         assert!(one.chain && one.note.is_none());
         assert_eq!((one.nodes.len(), one.programs.len()), (1, 1));
@@ -1943,9 +1896,9 @@ mod tests {
     #[test]
     fn a_look_records_what_runs_and_so_does_watching() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let log = home.0.join("log");
-        let (mut child, tree) = start(&home.spec(&sleep(30)), &log).unwrap();
+        let home = Folder::new();
+        let log = home.path().join("log");
+        let (mut child, tree) = start(&spec_in(&home, &sleep(30)), &log).unwrap();
         let looked = Mutex::new(Tracker::new(&Spec::default()));
         look(&tree, &looked);
         assert!(!looked.lock().unwrap().tree.processes.is_empty());
@@ -1966,30 +1919,30 @@ mod tests {
 
     #[test]
     fn what_waits_is_listed_in_order_and_the_queue_is_empty_when_all_ended() {
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         assert!(daemon.core().is_empty());
         assert_eq!(daemon.core().waiting(&Config::default()), Vec::<u64>::new());
-        add(&daemon, 4, State::Succeeded, home.spec("a"));
-        add(&daemon, 5, State::Running, home.spec("b"));
+        add(&daemon, 4, State::Succeeded, spec_in(&home, "a"));
+        add(&daemon, 5, State::Running, spec_in(&home, "b"));
         assert!(!daemon.core().is_empty());
-        add(&daemon, 6, State::Queued, home.spec("c"));
-        add(&daemon, 7, State::Queued, home.spec("d"));
+        add(&daemon, 6, State::Queued, spec_in(&home, "c"));
+        add(&daemon, 7, State::Queued, spec_in(&home, "d"));
         assert_eq!(daemon.core().waiting(&Config::default()), [6, 7]);
     }
 
     #[test]
     fn settings_that_cannot_be_read_stay_as_they_were() {
-        let home = Home::new();
-        let daemon = home.daemon();
-        home.config("web_port = 1234");
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        home.write("config.toml", "web_port = 1234");
         let (config, error) = daemon.settings();
         assert_eq!((config.web_port, error), (1234, None));
         assert_eq!(daemon.restart_pending(&config), ["web_port"]);
         assert!(daemon.restart_pending(&Config::default()).is_empty());
         assert!(settings_text(&config).contains("web_port = 1234"));
 
-        home.config("web_port = nonsense");
+        home.write("config.toml", "web_port = nonsense");
         let (config, error) = daemon.settings();
         assert_eq!(config.web_port, 1234);
         assert!(error.unwrap().contains("nonsense"));
@@ -1997,21 +1950,21 @@ mod tests {
 
     #[test]
     fn a_task_is_saved_and_a_failure_to_is_logged() {
-        let home = Home::new();
-        let daemon = home.daemon();
-        daemon.save(&Task::new(3, home.spec("a")));
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        daemon.save(&Task::new(3, spec_in(&home, "a")));
         assert_eq!(daemon.store.load_task(3).unwrap().id, 3);
         assert!(!log_of(&daemon).contains("cannot save"));
         // A file where the folder of the task would be.
         std::fs::write(daemon.store.task_dir(4), "").unwrap();
-        daemon.save(&Task::new(4, home.spec("a")));
+        daemon.save(&Task::new(4, spec_in(&home, "a")));
         assert!(log_of(&daemon).contains("cannot save task 4"));
     }
 
     #[test]
     fn what_rtq_did_to_a_task_is_logged() {
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         for (kind, said) in [
             (Kind::Added, "task 1 added"),
             (Kind::Started, "task 1 started"),
@@ -2030,23 +1983,23 @@ mod tests {
 
     #[test]
     fn a_change_of_the_settings_is_told_and_logged_once() {
-        let home = Home::new();
-        let daemon = home.daemon();
-        home.config("keep_history = 5");
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        home.write("config.toml", "keep_history = 5");
         daemon.notice();
         let events = daemon.subscribe(None);
         daemon.notice();
         assert_eq!(heard(&events), []);
         assert!(!log_of(&daemon).contains("changed from"));
 
-        home.config("keep_history = 6");
+        home.write("config.toml", "keep_history = 6");
         daemon.notice();
         assert_eq!(heard(&events), [(Kind::SettingsChanged, None)]);
         let log = log_of(&daemon);
         assert!(log.contains("setting keep_history changed from '5' to '6'"));
         assert_eq!(log.matches("changed from").count(), 1);
 
-        home.config("keep_history = nonsense");
+        home.write("config.toml", "keep_history = nonsense");
         daemon.notice();
         daemon.notice();
         assert_eq!(heard(&events), [(Kind::SettingsChanged, None)]);
@@ -2056,7 +2009,7 @@ mod tests {
         );
         assert!(!log_of(&daemon).contains("can be read again"));
 
-        home.config("keep_history = 6");
+        home.write("config.toml", "keep_history = 6");
         daemon.notice();
         daemon.notice();
         assert_eq!(heard(&events), [(Kind::SettingsChanged, None)]);
@@ -2066,9 +2019,9 @@ mod tests {
     #[test]
     fn a_task_that_runs_past_its_estimate_is_told_late_once() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let daemon = home.daemon();
-        add(&daemon, 2, State::Running, home.spec("a"));
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        add(&daemon, 2, State::Running, spec_in(&home, "a"));
         let child = occupy(&home, &daemon, 2);
         daemon.notice();
         let events = daemon.subscribe(None);
@@ -2091,10 +2044,10 @@ mod tests {
 
     #[test]
     fn waiting_tasks_that_change_places_are_told() {
-        let home = Home::new();
-        let daemon = home.daemon();
-        add(&daemon, 1, State::Queued, home.spec("a"));
-        add(&daemon, 2, State::Queued, home.spec("b"));
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        add(&daemon, 1, State::Queued, spec_in(&home, "a"));
+        add(&daemon, 2, State::Queued, spec_in(&home, "b"));
         daemon.notice();
         let events = daemon.subscribe(None);
         daemon.notice();
@@ -2108,11 +2061,11 @@ mod tests {
 
     #[test]
     fn a_search_gives_the_closest_tasks_and_counts_them_all() {
-        let home = Home::new();
-        let daemon = home.daemon();
-        add(&daemon, 1, State::Succeeded, home.spec("lint"));
-        add(&daemon, 2, State::Queued, home.spec("lint"));
-        add(&daemon, 3, State::Queued, home.spec("docs"));
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        add(&daemon, 1, State::Succeeded, spec_in(&home, "lint"));
+        add(&daemon, 2, State::Queued, spec_in(&home, "lint"));
+        add(&daemon, 3, State::Queued, spec_in(&home, "docs"));
         let found = |typed, limit| {
             let (views, total) = daemon.search(&Query::new(typed, false).unwrap(), limit);
             (views.iter().map(|v| v.id).collect::<Vec<_>>(), total)
@@ -2125,10 +2078,10 @@ mod tests {
     /// A finished task with a log that is over a tiny limit.
     #[test]
     fn a_search_reads_what_is_kept_of_an_ended_task_once() {
-        let home = Home::new();
-        let daemon = home.daemon();
-        add(&daemon, 1, State::Succeeded, home.spec("a"));
-        add(&daemon, 2, State::Queued, home.spec("b"));
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        add(&daemon, 1, State::Succeeded, spec_in(&home, "a"));
+        add(&daemon, 2, State::Queued, spec_in(&home, "b"));
         let keep = |id, text: &str| {
             let file = FileCopy {
                 path: "x.env".into(),
@@ -2150,16 +2103,16 @@ mod tests {
         assert_eq!(found("narwhal"), [2]);
     }
 
-    fn finished(home: &Home, daemon: &Daemon, id: u64, finished_ms: u64) {
-        add(daemon, id, State::Succeeded, home.spec("a"));
+    fn finished(home: &Folder, daemon: &Daemon, id: u64, finished_ms: u64) {
+        add(daemon, id, State::Succeeded, spec_in(home, "a"));
         change(daemon, id, |task| task.finished_ms = Some(finished_ms));
         daemon.save(&daemon.core().tasks[&id].clone());
         std::fs::write(daemon.store.log_path(id), [b'x'; 5000]).unwrap();
     }
 
     pub(super) fn check_cached_search(word: &str, regex: bool, limit: usize) {
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         let query = Query::new(word, regex).unwrap();
         let check = || {
             let fresh = crate::client::search(&daemon.store, &query, limit)
@@ -2178,13 +2131,13 @@ mod tests {
         finished(&home, &daemon, 1, 1);
         keep(1, word);
         check();
-        add(&daemon, 2, State::Queued, home.spec("build"));
+        add(&daemon, 2, State::Queued, spec_in(&home, "build"));
         keep(2, word);
-        add(&daemon, 3, State::Queued, home.spec(word));
+        add(&daemon, 3, State::Queued, spec_in(&home, word));
         check();
         keep(2, "other");
         check();
-        home.config("keep_logs_gb = 0.000001");
+        home.write("config.toml", "keep_logs_gb = 0.000001");
         daemon.tidy();
         assert!(!daemon.store.task_dir(1).exists());
         check();
@@ -2192,22 +2145,22 @@ mod tests {
 
     #[test]
     fn only_old_finished_tasks_that_nothing_waits_for_are_deleted() {
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         finished(&home, &daemon, 2, 1);
         finished(&home, &daemon, 3, now_ms());
         finished(&home, &daemon, 4, 2);
-        add(&daemon, 5, State::Queued, after(home.spec("a"), 4));
+        add(&daemon, 5, State::Queued, after(spec_in(&home, "a"), 4));
         let events = daemon.subscribe(None);
 
         daemon.tidy();
         assert_eq!(heard(&events), [], "without a limit nothing goes");
 
-        home.config("keep_logs_gb = nonsense");
+        home.write("config.toml", "keep_logs_gb = nonsense");
         daemon.tidy();
         assert_eq!(heard(&events), []);
 
-        home.config("keep_logs_gb = 0.000001");
+        home.write("config.toml", "keep_logs_gb = 0.000001");
         daemon.tidy();
         assert_eq!(heard(&events), [(Kind::Deleted, Some(2))]);
         let kept: Vec<u64> = daemon.core().tasks.keys().copied().collect();
@@ -2219,8 +2172,8 @@ mod tests {
     #[test]
     fn run_times_are_trimmed_only_when_over_the_limit() {
         for parts in [false, true] {
-            let home = Home::new();
-            let daemon = home.daemon();
+            let home = Folder::new();
+            let daemon = daemon(&home);
             for (at, key) in ["a", "b", "c"].into_iter().enumerate() {
                 if parts {
                     let part = [(key.to_string(), 1)];
@@ -2236,12 +2189,12 @@ mod tests {
                 core.history.len() + core.parts.kinds()
             };
             for keep in [0, 3] {
-                home.config(&format!("keep_history = {keep}"));
+                home.write("config.toml", &format!("keep_history = {keep}"));
                 daemon.tidy();
                 assert_eq!(kinds(), 3);
                 assert!(!log_of(&daemon).contains("run times deleted"));
             }
-            home.config("keep_history = 2");
+            home.write("config.toml", "keep_history = 2");
             daemon.tidy();
             assert_eq!(kinds(), 2);
             assert!(log_of(&daemon).contains("run times deleted"));
@@ -2250,13 +2203,13 @@ mod tests {
 
     #[test]
     fn older_logs_of_rtq_over_the_number_to_keep_are_deleted() {
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         std::fs::create_dir_all(daemon.log_dir()).unwrap();
         for name in ["rtq.1.log", "rtq.2.log"] {
             std::fs::write(daemon.log_dir().join(name), "old\n").unwrap();
         }
-        home.config("rtq_log_keep = 1");
+        home.write("config.toml", "rtq_log_keep = 1");
         daemon.tidy();
         assert!(!daemon.log_dir().join("rtq.1.log").exists());
         assert!(daemon.log_dir().join("rtq.2.log").exists());
@@ -2264,10 +2217,10 @@ mod tests {
 
     #[test]
     fn a_submitted_task_is_queued_and_its_files_are_kept() {
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         let events = daemon.subscribe(None);
-        let mut spec = home.spec("a");
+        let mut spec = spec_in(&home, "a");
         spec.env = Some(BTreeMap::from([("NAME".into(), "value".into())]));
         spec.env_file = Some(FileCopy {
             path: "file.env".into(),
@@ -2280,8 +2233,8 @@ mod tests {
             matched: Some(3),
         });
         assert_eq!(daemon.submit(spec).unwrap(), 1);
-        assert_eq!(daemon.submit(after(home.spec("b"), 1)).unwrap(), 2);
-        assert!(daemon.submit(after(home.spec("c"), 9)).is_err());
+        assert_eq!(daemon.submit(after(spec_in(&home, "b"), 1)).unwrap(), 2);
+        assert!(daemon.submit(after(spec_in(&home, "c"), 9)).is_err());
         assert_eq!(
             heard(&events),
             [(Kind::Added, Some(1)), (Kind::Added, Some(2))]
@@ -2302,25 +2255,25 @@ mod tests {
         assert_eq!(snapshot.waiting.len(), 2);
 
         // One that waits for a failed task never starts.
-        change(&daemon, 1, |task| task.state = State::Failed);
-        let id = daemon.submit(after(home.spec("d"), 1)).unwrap();
+        change(&daemon, 1, |task| testing::set_state(task, State::Failed));
+        let id = daemon.submit(after(spec_in(&home, "d"), 1)).unwrap();
         assert_eq!(state(&daemon, id), State::Cancelled);
     }
 
     #[test]
     fn a_finished_task_shows_the_script_it_ran_after_a_change_of_folder() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         let (tool, run) = if cfg!(windows) {
             ("tool.cmd", "cmd /c tool.cmd")
         } else {
             ("tool.sh", "sh tool.sh")
         };
-        std::fs::create_dir(home.0.join("sub")).unwrap();
-        std::fs::write(home.0.join("sub").join(tool), sleep(1)).unwrap();
-        let line = home.script(&format!("cd sub\n{run}\n"));
-        daemon.submit(home.spec(&line)).unwrap();
+        std::fs::create_dir(home.path().join("sub")).unwrap();
+        std::fs::write(home.path().join("sub").join(tool), sleep(1)).unwrap();
+        let line = script_in(&home, &format!("cd sub\n{run}\n"));
+        daemon.submit(spec_in(&home, &line)).unwrap();
         let (id, spec) = daemon.take_next().unwrap();
         daemon.run(id, spec);
 
@@ -2360,9 +2313,11 @@ mod tests {
     #[test]
     fn a_repeated_task_goes_on_after_a_failed_run_and_counts_those_that_passed() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let daemon = home.daemon();
-        daemon.submit(repeated(home.spec(&passing(1)), 3)).unwrap();
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        daemon
+            .submit(repeated(spec_in(&home, &passing(1)), 3))
+            .unwrap();
 
         let task = run_next(&daemon);
         assert_eq!((task.state, task.exit_code), (State::Failed, Some(3)));
@@ -2388,10 +2343,10 @@ mod tests {
     #[test]
     fn the_history_and_estimates_of_a_repeated_task_are_of_each_of_its_runs() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let daemon = home.daemon();
-        let line = home.script(&sleep(1));
-        daemon.submit(repeated(home.spec(&line), 3)).unwrap();
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        let line = script_in(&home, &sleep(1));
+        daemon.submit(repeated(spec_in(&home, &line), 3)).unwrap();
         let task = run_next(&daemon);
         assert_eq!((task.state, task.exit_code), (State::Succeeded, Some(0)));
         assert_eq!(task.note.as_deref(), Some("3 of 3 runs passed"));
@@ -2399,12 +2354,12 @@ mod tests {
         let one = daemon.core().history.estimate(&line).unwrap();
         assert_eq!(one, whole.div_ceil(3));
         // The script ran thrice, so its own time is not learned from this.
-        daemon.submit(home.spec(&line)).unwrap();
+        daemon.submit(spec_in(&home, &line)).unwrap();
         let next = daemon.core().tasks[&2].clone();
         assert_eq!(next.script_estimates[0].path, task.script_estimates[0].path);
         assert_eq!(next.own_estimates.unwrap().history_secs, Some(one));
 
-        daemon.submit(repeated(home.spec(&line), 10)).unwrap();
+        daemon.submit(repeated(spec_in(&home, &line), 10)).unwrap();
         let tenfold = daemon.core().tasks[&3].clone();
         let own = tenfold.own_estimates.unwrap();
         assert_eq!(own.history_secs, Some(10 * one));
@@ -2412,7 +2367,7 @@ mod tests {
         let single = next.own_estimates.unwrap().scripts_secs.unwrap();
         assert_eq!(own.scripts_secs, Some(10 * single));
         // And so is the history that is looked up for a task that has no more.
-        let bare = Task::new(4, repeated(home.spec(&line), 10));
+        let bare = Task::new(4, repeated(spec_in(&home, &line), 10));
         let history = daemon.core().history.clone();
         assert_eq!(sched::expected(&bare, &history).0, Some(10 * one));
     }
@@ -2420,12 +2375,12 @@ mod tests {
     #[test]
     fn a_run_that_cannot_start_counts_as_failed() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let daemon = home.daemon();
-        std::fs::create_dir(home.0.join("sub")).unwrap();
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        std::fs::create_dir(home.path().join("sub")).unwrap();
         // The first run removes the folder that the next ones are to run in.
-        let mut spec = repeated(home.spec("cd .. && rmdir sub"), 3);
-        spec.cwd = home.0.join("sub").display().to_string();
+        let mut spec = repeated(spec_in(&home, "cd .. && rmdir sub"), 3);
+        spec.cwd = home.path().join("sub").display().to_string();
         daemon.submit(spec).unwrap();
         let task = run_next(&daemon);
         assert_eq!((task.state, task.exit_code), (State::Failed, Some(1)));
@@ -2436,9 +2391,9 @@ mod tests {
     #[test]
     fn a_repeated_task_whose_first_run_cannot_start_runs_no_other() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let daemon = home.daemon();
-        let mut spec = repeated(home.spec("rtq-no-such-program"), 3);
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        let mut spec = repeated(spec_in(&home, "rtq-no-such-program"), 3);
         spec.shell = false;
         daemon.submit(spec).unwrap();
         let task = run_next(&daemon);
@@ -2448,8 +2403,10 @@ mod tests {
 
     /// Runs a task of three long runs on a thread, and returns once the first
     /// has begun.
-    fn long_runs(home: &Home, daemon: &Arc<Daemon>) -> std::thread::JoinHandle<()> {
-        daemon.submit(repeated(home.spec(&sleep(30)), 3)).unwrap();
+    fn long_runs(home: &Folder, daemon: &Arc<Daemon>) -> std::thread::JoinHandle<()> {
+        daemon
+            .submit(repeated(spec_in(home, &sleep(30)), 3))
+            .unwrap();
         let (id, spec) = daemon.take_next().unwrap();
         let runner = daemon.clone();
         let running = std::thread::spawn(move || runner.run(id, spec));
@@ -2462,8 +2419,8 @@ mod tests {
     #[test]
     fn a_cancel_ends_a_repeated_task_with_the_runs_that_it_had() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         let running = long_runs(&home, &daemon);
         daemon.cancel(1).unwrap();
         running.join().unwrap();
@@ -2479,8 +2436,8 @@ mod tests {
     #[test]
     fn a_forced_stop_puts_a_repeated_task_back_without_a_count() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         let running = long_runs(&home, &daemon);
         drop(daemon.stop(Stopping::Stop, true, false));
         running.join().unwrap();
@@ -2496,8 +2453,8 @@ mod tests {
     #[test]
     fn what_each_run_of_a_task_leaves_behind_keeps_running() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         // A helper that outlives its run, and then takes a folder of its own.
         let line = if cfg!(windows) {
             format!(
@@ -2507,9 +2464,9 @@ mod tests {
         } else {
             "(sleep 3; mkdir left0 || mkdir left1) >/dev/null 2>&1 &".to_string()
         };
-        daemon.submit(repeated(home.spec(&line), 2)).unwrap();
+        daemon.submit(repeated(spec_in(&home, &line), 2)).unwrap();
         assert_eq!(run_next(&daemon).state, State::Succeeded);
-        while !home.0.join("left0").exists() || !home.0.join("left1").exists() {
+        while !home.path().join("left0").exists() || !home.path().join("left1").exists() {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
@@ -2517,9 +2474,9 @@ mod tests {
     #[test]
     fn a_forced_stop_leaves_a_task_whose_last_run_has_ended() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let daemon = home.daemon();
-        daemon.submit(home.spec(&sleep(1))).unwrap();
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        daemon.submit(spec_in(&home, &sleep(1))).unwrap();
         let (id, spec) = daemon.take_next().unwrap();
         let runner = daemon.clone();
         let running = std::thread::spawn(move || runner.run(id, spec));
@@ -2546,10 +2503,10 @@ mod tests {
     #[test]
     fn what_a_task_did_teaches_how_long_its_script_takes() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let daemon = home.daemon();
-        let line = home.script(&sleep(1));
-        let first = daemon.submit(home.spec(&line)).unwrap();
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        let line = script_in(&home, &sleep(1));
+        let first = daemon.submit(spec_in(&home, &line)).unwrap();
         let estimates = daemon.core().tasks[&first].own_estimates.unwrap();
         assert_eq!(estimates.scripts_secs, None);
         let (id, spec) = daemon.take_next().unwrap();
@@ -2563,7 +2520,7 @@ mod tests {
         assert_eq!(daemon.graph(id).unwrap().nodes.len(), 1);
         assert!(daemon.core().history.estimate(&line).is_some());
 
-        let second = daemon.submit(home.spec(&line)).unwrap();
+        let second = daemon.submit(spec_in(&home, &line)).unwrap();
         let estimates = daemon.core().tasks[&second].own_estimates.unwrap();
         assert!(estimates.scripts_secs.is_some_and(|secs| secs > 0));
         assert_eq!(estimates.scripts_at_least_secs, None);
@@ -2571,10 +2528,10 @@ mod tests {
 
     #[test]
     fn a_script_with_nothing_in_it_gives_no_estimate() {
-        let home = Home::new();
-        let daemon = home.daemon();
-        let line = home.script("");
-        let id = daemon.submit(home.spec(&line)).unwrap();
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        let line = script_in(&home, "");
+        let id = daemon.submit(spec_in(&home, &line)).unwrap();
         let task = daemon.core().tasks[&id].clone();
         assert_eq!(task.script_estimates[0].ms, 0);
         let estimates = task.own_estimates.unwrap();
@@ -2584,9 +2541,9 @@ mod tests {
 
     #[test]
     fn a_task_without_a_record_has_nothing_to_show() {
-        let home = Home::new();
-        let daemon = home.daemon();
-        add(&daemon, 1, State::Queued, home.spec("a"));
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        add(&daemon, 1, State::Queued, spec_in(&home, "a"));
         assert!(daemon.processes(1).is_none());
         assert!(daemon.process_view(1, &[]).is_none());
         assert!(daemon.usage(1).is_none());
@@ -2600,9 +2557,9 @@ mod tests {
 
     #[test]
     fn the_parts_of_a_finished_tasks_tree_are_read_from_disk() {
-        let home = Home::new();
-        let daemon = home.daemon();
-        add(&daemon, 1, State::Succeeded, home.spec("a"));
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        add(&daemon, 1, State::Succeeded, spec_in(&home, "a"));
         let tree = Tree {
             unread: 3,
             ..Tree::default()
@@ -2614,9 +2571,9 @@ mod tests {
     #[test]
     fn what_is_known_of_a_running_task_is_shown_and_kept() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let daemon = home.daemon();
-        add(&daemon, 1, State::Running, home.spec("a"));
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        add(&daemon, 1, State::Running, spec_in(&home, "a"));
         let child = occupy(&home, &daemon, 1);
         let (tracker, usage) = {
             let core = daemon.core();
@@ -2637,9 +2594,9 @@ mod tests {
 
     #[test]
     fn variables_of_a_task_are_listed() {
-        let home = Home::new();
-        let daemon = home.daemon();
-        let mut spec = home.spec("a");
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        let mut spec = spec_in(&home, "a");
         spec.set_env = BTreeMap::from([("NAME".into(), "value".into())]);
         spec.env_names = vec!["NAME".into()];
         add(&daemon, 1, State::Succeeded, spec);
@@ -2649,13 +2606,13 @@ mod tests {
 
     #[test]
     fn resubmitted_tasks_are_tied_and_compared() {
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         let again = |of, line: &str| Spec {
             resubmit_of: Some(of),
-            ..home.spec(line)
+            ..spec_in(&home, line)
         };
-        add(&daemon, 1, State::Succeeded, home.spec("a"));
+        add(&daemon, 1, State::Succeeded, spec_in(&home, "a"));
         add(&daemon, 2, State::Queued, again(1, "b"));
         add(&daemon, 3, State::Queued, again(1, "c"));
         add(&daemon, 4, State::Queued, again(9, "d"));
@@ -2696,11 +2653,11 @@ mod tests {
 
     #[test]
     fn cancelling_takes_along_what_waited() {
-        let home = Home::new();
-        let daemon = home.daemon();
-        add(&daemon, 3, State::Queued, home.spec("a"));
-        add(&daemon, 4, State::Queued, after(home.spec("b"), 3));
-        add(&daemon, 5, State::Queued, home.spec("c"));
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        add(&daemon, 3, State::Queued, spec_in(&home, "a"));
+        add(&daemon, 4, State::Queued, after(spec_in(&home, "b"), 3));
+        add(&daemon, 5, State::Queued, spec_in(&home, "c"));
         let events = daemon.subscribe(None);
 
         assert!(daemon.cancel(9).is_err());
@@ -2722,9 +2679,9 @@ mod tests {
 
     #[test]
     fn cancelling_a_running_task_stops_its_processes() {
-        let home = Home::new();
-        let daemon = home.daemon();
-        add(&daemon, 1, State::Running, home.spec("a"));
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        add(&daemon, 1, State::Running, spec_in(&home, "a"));
         let mut child = occupy(&home, &daemon, 1);
         assert_eq!(daemon.cancel(1).unwrap(), "task 1 is being stopped");
         assert!(daemon.core().running[&1].cancelled);
@@ -2748,21 +2705,21 @@ mod tests {
 
     #[test]
     fn what_can_never_start_is_ended_and_returned() {
-        let home = Home::new();
-        let daemon = home.daemon();
-        add(&daemon, 2, State::Failed, home.spec("a"));
-        add(&daemon, 3, State::Queued, after(home.spec("b"), 2));
-        add(&daemon, 4, State::Queued, after(home.spec("c"), 3));
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        add(&daemon, 2, State::Failed, spec_in(&home, "a"));
+        add(&daemon, 3, State::Queued, after(spec_in(&home, "b"), 2));
+        add(&daemon, 4, State::Queued, after(spec_in(&home, "c"), 3));
         assert_eq!(end_blocked(&mut daemon.core().tasks), [3, 4]);
         assert!(daemon.core().tasks[&3].note.is_some());
     }
 
     #[test]
     fn the_next_task_is_marked_running_unless_rtq_is_stopping() {
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         assert!(daemon.take_next().is_none());
-        add(&daemon, 3, State::Queued, home.spec("a"));
+        add(&daemon, 3, State::Queued, spec_in(&home, "a"));
         daemon.core().stopping = Some(Stopping::Stop);
         assert!(daemon.take_next().is_none());
         daemon.core().stopping = None;
@@ -2773,10 +2730,10 @@ mod tests {
 
     #[test]
     fn how_a_task_ended_is_kept_and_told() {
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         for id in 1..=3 {
-            add(&daemon, id, State::Running, home.spec("key"));
+            add(&daemon, id, State::Running, spec_in(&home, "key"));
             change(&daemon, id, |task| task.started_ms = Some(now_ms()));
         }
         daemon.core().seen.late.insert(1);
@@ -2811,11 +2768,11 @@ mod tests {
 
     #[test]
     fn a_task_that_cannot_start_fails_and_says_why_in_its_log() {
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         let spec = Spec {
             shell: false,
-            ..home.spec("no-such-program-for-rtq")
+            ..spec_in(&home, "no-such-program-for-rtq")
         };
         let id = daemon.submit(spec).unwrap();
         let (_, spec) = daemon.take_next().unwrap();
@@ -2826,18 +2783,18 @@ mod tests {
     }
 
     /// A running task, one that waits for it and one of its own.
-    fn busy(home: &Home, daemon: &Daemon) -> std::process::Child {
-        add(daemon, 1, State::Running, home.spec("a"));
-        add(daemon, 2, State::Queued, after(home.spec("b"), 1));
-        add(daemon, 3, State::Queued, home.spec("c"));
+    fn busy(home: &Folder, daemon: &Daemon) -> std::process::Child {
+        add(daemon, 1, State::Running, spec_in(home, "a"));
+        add(daemon, 2, State::Queued, after(spec_in(home, "b"), 1));
+        add(daemon, 3, State::Queued, spec_in(home, "c"));
         occupy(home, daemon, 1)
     }
 
     #[test]
     fn a_cancel_is_saved_only_once_the_update_confirms_the_new_rtq() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         update::record(&daemon.store, now_ms()).unwrap();
         add(&daemon, 1, State::Queued, Spec::default());
         daemon.core().unconfirmed = true;
@@ -2855,8 +2812,8 @@ mod tests {
     #[test]
     fn a_cancel_fails_when_the_new_rtq_is_not_confirmed() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         update::record(&daemon.store, now_ms()).unwrap();
         add(&daemon, 1, State::Queued, Spec::default());
         daemon.core().unconfirmed = true;
@@ -2871,8 +2828,8 @@ mod tests {
     #[test]
     fn what_was_changed_while_unconfirmed_is_saved_once_confirmed() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         add(&daemon, 1, State::Queued, Spec::default());
         finish(
             daemon.core().tasks.get_mut(&1).unwrap(),
@@ -2890,8 +2847,8 @@ mod tests {
     #[test]
     fn nothing_runs_until_the_update_confirms_the_new_rtq() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         update::record(&daemon.store, now_ms()).unwrap();
         add(&daemon, 1, State::Queued, Spec::default());
         daemon.core().unconfirmed = true;
@@ -2909,8 +2866,8 @@ mod tests {
 
     #[test]
     fn a_stop_or_a_missing_confirmation_holds_the_tasks() {
-        let daemon_home = Home::new();
-        let daemon = daemon_home.daemon();
+        let daemon_home = Folder::new();
+        let daemon = daemon(&daemon_home);
         for (stopping, unconfirmed) in [(false, false), (true, false), (false, true), (true, true)]
         {
             let mut core = daemon.core();
@@ -2923,8 +2880,8 @@ mod tests {
     #[test]
     fn a_new_rtq_that_is_not_confirmed_stops_without_running_anything() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         update::record(&daemon.store, now_ms()).unwrap();
         add(&daemon, 1, State::Queued, Spec::default());
         daemon.core().unconfirmed = true;
@@ -2937,8 +2894,8 @@ mod tests {
     #[test]
     fn a_stop_waits_for_the_running_task_and_can_be_taken_back() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         let mut child = busy(&home, &daemon);
         let events = daemon.subscribe(None);
 
@@ -2960,8 +2917,8 @@ mod tests {
 
     #[test]
     fn rtq_ends_once_nothing_runs_and_the_answer_is_out() {
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         assert_eq!(daemon.core().ends_now(), None);
         let answering = daemon.stop(Stopping::Restart, false, false);
         assert_eq!(daemon.core().ends_now(), None);
@@ -2976,8 +2933,8 @@ mod tests {
     #[test]
     fn a_forced_stop_puts_the_running_task_back_first() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         let mut child = busy(&home, &daemon);
         change(&daemon, 1, |task| {
             task.spec.env = Some(BTreeMap::from([("NAME".into(), "value".into())]));
@@ -3009,9 +2966,9 @@ mod tests {
     fn a_forced_stop_leaves_a_task_that_is_ending_anyway() {
         let _limit = crate::testing::time_limit();
         for ended in [false, true] {
-            let home = Home::new();
-            let daemon = home.daemon();
-            add(&daemon, 1, State::Running, home.spec("a"));
+            let home = Folder::new();
+            let daemon = daemon(&home);
+            add(&daemon, 1, State::Running, spec_in(&home, "a"));
             let child = occupy(&home, &daemon, 1);
             {
                 let mut core = daemon.core();
@@ -3027,14 +2984,14 @@ mod tests {
 
     #[test]
     fn a_forced_stop_puts_back_a_task_that_is_starting() {
-        let home = Home::new();
-        let daemon = home.daemon();
-        add(&daemon, 1, State::Queued, home.spec("a"));
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        add(&daemon, 1, State::Queued, spec_in(&home, "a"));
         daemon.take_next().unwrap();
         drop(daemon.stop(Stopping::Stop, true, false));
         assert_eq!(state(&daemon, 1), State::Queued);
 
-        add(&daemon, 2, State::Running, home.spec("b"));
+        add(&daemon, 2, State::Running, spec_in(&home, "b"));
         daemon.core().starting = Some(2);
         daemon.core().cancel_early.insert(2);
         drop(daemon.stop(Stopping::Stop, true, false));
@@ -3057,10 +3014,10 @@ mod tests {
         let _limit = crate::testing::time_limit();
         // Whether it is killed, and whether it is removed with that.
         for (force, clear) in [(false, false), (true, false), (true, true)] {
-            let home = Home::new();
-            let daemon = home.daemon();
+            let home = Folder::new();
+            let daemon = daemon(&home);
             daemon
-                .submit(home.spec(&sleep(if force { 30 } else { 1 })))
+                .submit(spec_in(&home, &sleep(if force { 30 } else { 1 })))
                 .unwrap();
             let id = run_while(&daemon, |daemon| {
                 if force {
@@ -3080,9 +3037,9 @@ mod tests {
     #[test]
     fn a_task_that_a_forced_stop_meets_while_it_starts_is_killed() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let daemon = home.daemon();
-        daemon.submit(home.spec(&sleep(30))).unwrap();
+        let home = Folder::new();
+        let daemon = daemon(&home);
+        daemon.submit(spec_in(&home, &sleep(30))).unwrap();
         let (id, spec) = daemon.take_next().unwrap();
         drop(daemon.stop(Stopping::Stop, true, false));
         let started = Instant::now();
@@ -3094,8 +3051,8 @@ mod tests {
     #[test]
     fn a_clearing_stop_removes_what_waits_and_no_more() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         let mut child = busy(&home, &daemon);
         let events = daemon.subscribe(None);
 
@@ -3130,24 +3087,24 @@ mod tests {
 
     #[test]
     fn the_scheduler_runs_what_is_added_and_rests_when_there_is_nothing() {
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         let scheduler = daemon.clone();
         std::thread::spawn(move || scheduler.schedule());
         std::thread::sleep(Duration::from_millis(200));
         // Looking for work reads the settings, so at rest they are not read.
-        home.config("web_port = 1234");
+        home.write("config.toml", "web_port = 1234");
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(daemon.last_config.lock().unwrap().web_port, 7878);
 
-        let id = daemon.submit(home.spec("exit 0")).unwrap();
+        let id = daemon.submit(spec_in(&home, "exit 0")).unwrap();
         assert!(until(|| state(&daemon, id) == State::Succeeded));
     }
 
     #[test]
     fn requests_are_answered_and_events_passed_on() {
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let info = DaemonInfo {
             pid: std::process::id(),
@@ -3164,7 +3121,7 @@ mod tests {
 
         // These tasks are only in memory. The files cannot answer either search.
         for (id, line) in [(1, "lint"), (2, "build"), (3, "lint")] {
-            let task = Task::new(id, home.spec(line));
+            let task = Task::new(id, spec_in(&home, line));
             daemon.core().tasks.insert(id, task);
         }
         for (typed, regex, limit, expected) in
@@ -3194,8 +3151,8 @@ mod tests {
 
     #[test]
     fn a_listener_that_cannot_be_answered_is_let_go_at_once() {
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let _caller = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().unwrap();
@@ -3210,11 +3167,11 @@ mod tests {
 
     #[test]
     fn a_panic_is_written_to_the_log() {
-        let home = Home::new();
+        let home = Folder::new();
         log_panics(&home.store());
         let panicked = std::thread::spawn(|| panic!("on purpose")).join();
         assert!(panicked.is_err());
-        let log = log_of(&home.daemon());
+        let log = log_of(&daemon(&home));
         assert!(log.contains("rtq panicked at "), "{log}");
         assert!(!log.contains("on purpose"), "{log}");
     }
@@ -3232,10 +3189,10 @@ mod tests {
 
     #[test]
     fn only_what_went_wrong_is_printed() {
-        let home = Home::new();
+        let home = Folder::new();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "daemon::tests::printing_helper", "--nocapture"])
-            .env("RTQ_TEST_LOG", &home.0)
+            .env("RTQ_TEST_LOG", home.path())
             .output()
             .unwrap();
         let printed = String::from_utf8_lossy(&output.stderr);
@@ -3271,18 +3228,22 @@ mod tests {
 
     #[test]
     fn starting_takes_up_what_was_left() {
-        let home = Home::new();
+        let home = Folder::new();
         let store = home.store();
-        let mut cut_off = Task::new(1, home.spec("a"));
-        cut_off.state = State::Running;
+        let cut_off = testing::task(1, State::Running, spec_in(&home, "a"));
         store.save_task(&cut_off).unwrap();
         store
-            .save_task(&Task::new(2, after(home.spec("b"), 1)))
+            .save_task(&Task::new(2, after(spec_in(&home, "b"), 1)))
             .unwrap();
 
         let (daemon, _, _) = start_daemon(store, false, no_web).unwrap();
         assert_eq!(state(&daemon, 1), State::Interrupted);
         assert_eq!(state(&daemon, 2), State::Cancelled);
+        // The helper of the tests fills a task as rtq does.
+        for task in daemon.core().tasks.values() {
+            let made = testing::task(task.id, task.state, task.spec.clone());
+            assert_eq!(filled(task), filled(&made), "{:?}", task.state);
+        }
         assert_eq!(daemon.core().next_id, 3);
         let kinds: Vec<Kind> = heard(&daemon.subscribe(Some(0)))
             .into_iter()
@@ -3297,10 +3258,9 @@ mod tests {
     #[test]
     fn a_new_rtq_changes_no_task_file_until_it_is_confirmed() {
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
+        let home = Folder::new();
         let store = home.store();
-        let mut cut_off = Task::new(1, home.spec("a"));
-        cut_off.state = State::Running;
+        let cut_off = testing::task(1, State::Running, spec_in(&home, "a"));
         store.save_task(&cut_off).unwrap();
         update::record(&store, now_ms()).unwrap();
 
@@ -3314,22 +3274,21 @@ mod tests {
 
     #[test]
     fn why_a_task_is_not_there_is_passed_on() {
-        let daemon = Home::new();
-        let daemon = daemon.daemon();
+        let daemon = Folder::new();
+        let daemon = self::daemon(&daemon);
         assert_eq!(daemon.no_task(7), "there is no task 7");
     }
 
     #[test]
     fn starting_says_the_queue_is_empty_only_after_cutting_tasks_off() {
         for waiting in [false, true] {
-            let home = Home::new();
+            let home = Folder::new();
             let store = home.store();
             if waiting {
-                let mut cut_off = Task::new(1, home.spec("a"));
-                cut_off.state = State::Running;
+                let cut_off = testing::task(1, State::Running, spec_in(&home, "a"));
                 store.save_task(&cut_off).unwrap();
                 store
-                    .save_task(&Task::new(2, home.spec(&sleep(1))))
+                    .save_task(&Task::new(2, spec_in(&home, &sleep(1))))
                     .unwrap();
             }
             let (daemon, _, _) = start_daemon(store, false, no_web).unwrap();
@@ -3352,7 +3311,7 @@ mod tests {
 
     #[test]
     fn only_one_rtq_runs_a_queue() {
-        let home = Home::new();
+        let home = Folder::new();
         let lock = File::create(home.store().daemon_lock()).unwrap();
         lock.try_lock().unwrap();
         // On a thread of its own, so that one that waits for ever fails the test.
@@ -3368,7 +3327,7 @@ mod tests {
     fn rtq_does_not_start_during_an_update() {
         // One that starts all the same serves for ever.
         let _limit = crate::testing::time_limit();
-        let home = Home::new();
+        let home = Folder::new();
         update::record(&home.store(), now_ms()).unwrap();
         let error = run(home.store(), false, false, no_web, |_, _| {}).unwrap_err();
         assert_eq!(error.to_string(), update::NOT_STARTED);
@@ -3377,8 +3336,8 @@ mod tests {
 
     #[test]
     fn a_restart_during_an_update_only_stops() {
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         update::record(&home.store(), now_ms()).unwrap();
         let answering = daemon.stop(Stopping::Restart, false, false);
         assert_eq!(daemon.core().stopping, Some(Stopping::Stop));
@@ -3387,8 +3346,8 @@ mod tests {
 
     #[test]
     fn rtq_is_kept_from_ending_while_an_answer_is_held() {
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         let (first, second) = (daemon.hold(), daemon.hold());
         assert_eq!(daemon.core().unanswered, 2);
         drop((first, second));
@@ -3397,8 +3356,8 @@ mod tests {
 
     #[test]
     fn an_ending_rtq_takes_no_task() {
-        let home = Home::new();
-        let daemon = home.daemon();
+        let home = Folder::new();
+        let daemon = daemon(&home);
         daemon.core().ending = true;
         let error = daemon.submit(Spec::default()).unwrap_err();
         assert_eq!(error.to_string(), ipc::ENDING);
@@ -3407,7 +3366,7 @@ mod tests {
 
     #[test]
     fn rtq_takes_over_once_the_other_is_gone() {
-        let home = Home::new();
+        let home = Folder::new();
         let lock = File::create(home.store().daemon_lock()).unwrap();
         lock.try_lock().unwrap();
         let (serving, served) = std::sync::mpsc::channel();
@@ -3444,7 +3403,7 @@ mod tests {
             store: Store {
                 home: home.to_path_buf(),
             },
-            in_use: BTreeMap::new(),
+            in_use: Config::default().read_at_start(),
             last_config: Mutex::default(),
             core: Mutex::new(Core {
                 tasks: BTreeMap::new(),
@@ -3471,8 +3430,8 @@ mod tests {
     #[test]
     fn the_script_of_an_estimator_is_copied_before_it_runs() {
         let _limit = crate::testing::time_limit();
-        let home = std::env::temp_dir().join(format!("rtq-estimator-copy-{}", std::process::id()));
-        std::fs::create_dir_all(&home).unwrap();
+        let folder = Folder::new();
+        let home = folder.path();
         // It removes what it calls, so only an earlier copy can have it. The
         // folder is named, as a shell may be set not to look there.
         let (name, inner, text, line) = if cfg!(windows) {
@@ -3493,7 +3452,7 @@ mod tests {
         std::fs::write(home.join(name), text).unwrap();
         // Prints nothing, so that the answer stays a number.
         std::fs::write(home.join(inner), "\n").unwrap();
-        let daemon = daemon_in(&home);
+        let daemon = daemon_in(home);
         let mut spec = Spec {
             command: vec!["true".into()],
             cwd: home.display().to_string(),
@@ -3510,7 +3469,6 @@ mod tests {
         let kept = daemon.estimator_script(id).unwrap();
         let in_task = daemon.core().tasks[&id].spec.estimator_script.is_some();
         let of_command = daemon.script(id);
-        let _ = std::fs::remove_dir_all(&home);
 
         assert_eq!(kept.text.as_deref(), Some(text));
         assert!(!kept.as_now);
@@ -3524,9 +3482,9 @@ mod tests {
     #[test]
     fn a_cancel_while_the_task_starts_is_not_lost() {
         let _limit = crate::testing::time_limit();
-        let home = std::env::temp_dir().join(format!("rtq-early-cancel-{}", std::process::id()));
-        std::fs::create_dir_all(&home).unwrap();
-        let daemon = daemon_in(&home);
+        let folder = Folder::new();
+        let home = folder.path();
+        let daemon = daemon_in(home);
         let sleep = if cfg!(windows) {
             "ping -n 31 127.0.0.1 >nul"
         } else {
@@ -3549,7 +3507,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(15));
 
         let state = daemon.core().tasks[&id].state;
-        let _ = std::fs::remove_dir_all(&home);
         assert_eq!(state, State::Cancelled);
     }
 }
@@ -3563,7 +3520,8 @@ mod properties {
 
     use super::*;
     use crate::model::Priority;
-    use crate::testing::Folder;
+    use crate::testing::{self, Folder};
+    use tests::filled;
 
     /// What the queue should hold after any row of steps, worked out apart
     /// from the daemon.
@@ -3732,11 +3690,10 @@ mod properties {
                     // waits for.
                     let after = model.0.values().next_back().unwrap().after;
                     let spec = Spec {
-                        command: vec!["true".into()],
                         cwd: home.path().display().to_string(),
                         priority,
                         after,
-                        ..Spec::default()
+                        ..testing::spec(&["true"])
                     };
                     daemon.submit(spec).unwrap();
                 }
@@ -3761,6 +3718,10 @@ mod properties {
         }
 
         fn check_invariants((daemon, _): &(Daemon, Folder), model: &Model) {
+            for task in daemon.core().tasks.values() {
+                let made = testing::task(task.id, task.state, task.spec.clone());
+                assert_eq!(filled(task), filled(&made), "{:?}", task.state);
+            }
             let states: Vec<(u64, State)> = {
                 let core = daemon.core();
                 core.tasks.values().map(|t| (t.id, t.state)).collect()
@@ -3814,10 +3775,8 @@ mod properties {
             secs in 0..100_000u64,
             there in any::<bool>(),
         ) {
-            let home = std::env::temp_dir()
-                .join(format!("rtq-test-estimator-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&home);
-            std::fs::create_dir_all(&home).unwrap();
+            let temporary = Folder::new();
+            let home = temporary.path();
             let extension = if cfg!(windows) { "cmd" } else { "sh" };
             let name = format!("{stem}.{extension}");
             let text = if cfg!(windows) {
@@ -3829,10 +3788,10 @@ mod properties {
                 std::fs::write(home.join(&name), &text).unwrap();
             }
             // Quoted, as the name may hold a space.
-            let folder = if cfg!(windows) { ".\\" } else { "./" };
-            let line = format!("{before}\"{folder}{name}\"{after}");
+            let here = if cfg!(windows) { ".\\" } else { "./" };
+            let line = format!("{before}\"{here}{name}\"{after}");
 
-            let daemon = tests::daemon_in(&home);
+            let daemon = tests::daemon_in(home);
             let mut spec = Spec {
                 command: vec!["true".into()],
                 cwd: home.display().to_string(),
@@ -3845,7 +3804,6 @@ mod properties {
             let id = daemon.submit(spec).unwrap();
             let _ = std::fs::remove_file(home.join(&name));
             let kept = daemon.estimator_script(id);
-            let _ = std::fs::remove_dir_all(&home);
 
             let kept = kept.expect("the line names a script");
             prop_assert!(kept.path.ends_with(&name), "{}", kept.path);
@@ -3867,15 +3825,13 @@ mod properties {
             (times, passes) in (1..=5u32).prop_flat_map(|times| (Just(times), 0..=times)),
         ) {
             let _limit = crate::testing::time_limit();
-            let home = std::env::temp_dir()
-                .join(format!("rtq-test-repeat-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&home);
-            std::fs::create_dir_all(&home).unwrap();
+            let folder = Folder::new();
+            let home = folder.path();
             // Each run that passes takes the next folder that is not there yet.
             let mut line: String = (0..passes).map(|n| format!("mkdir run{n} || ")).collect();
             line.push_str("exit 3");
 
-            let daemon = tests::daemon_in(&home);
+            let daemon = tests::daemon_in(home);
             let spec = Spec {
                 command: vec![line],
                 shell: true,
@@ -3888,7 +3844,6 @@ mod properties {
             daemon.run(id, spec);
             let task = daemon.core().tasks[&id].clone();
             let log = std::fs::read_to_string(daemon.store.log_path(id)).unwrap();
-            let _ = std::fs::remove_dir_all(&home);
 
             let all = passes == times;
             prop_assert_eq!(task.state, if all { State::Succeeded } else { State::Failed });
@@ -3923,12 +3878,10 @@ mod properties {
             clear in any::<bool>(),
         ) {
             let _limit = crate::testing::time_limit();
-            let home = std::env::temp_dir()
-                .join(format!("rtq-test-stop-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&home);
-            std::fs::create_dir_all(&home).unwrap();
+            let folder = Folder::new();
+            let home = folder.path();
             std::fs::write(home.join("config.toml"), "order = \"fifo\"\nweb_port = 0\n").unwrap();
-            let daemon = tests::daemon_in(&home);
+            let daemon = tests::daemon_in(home);
             let line = if cfg!(windows) { "ping -n 31 127.0.0.1 >nul" } else { "sleep 30" };
             let spec = |after, low| Spec {
                 command: vec![line.into()],
@@ -3975,7 +3928,6 @@ mod properties {
             daemon.core().running.clear();
             // As the next rtq reads it.
             let next = tests::restarted(daemon);
-            let _ = std::fs::remove_dir_all(&home);
 
             prop_assert!(started.is_none());
             prop_assert_eq!(killed, force);
@@ -4016,9 +3968,8 @@ mod properties {
             there in any::<bool>(),
             state in select(&[State::Queued, State::Succeeded][..]),
         ) {
-            let folder = std::env::temp_dir()
-                .join(format!("rtq-test-boxes-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&folder);
+            let temporary = Folder::new();
+            let folder = temporary.path();
             let home = folder.join("home");
             std::fs::create_dir_all(&home).unwrap();
             let (name, line, call) = if cfg!(windows) {
@@ -4045,14 +3996,12 @@ mod properties {
             };
             let daemon = tests::daemon_in(&home);
             for (id, line) in [(1, line), (2, "echo no script")] {
-                let mut task = Task::new(id, spec(line));
-                task.state = state;
+                let task = testing::task(id, state, spec(line));
                 daemon.core().tasks.insert(id, task);
             }
             let graph = daemon.graph(1);
             let script = daemon.script_run(1);
             let none = daemon.graph(2);
-            let _ = std::fs::remove_dir_all(&folder);
 
             // With no script, the command is the one box.
             prop_assert!(none.is_some_and(|g| g.chain && g.programs.len() == 1));

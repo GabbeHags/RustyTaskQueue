@@ -90,16 +90,10 @@ mod tests {
     use super::*;
     use crate::testing::Folder;
 
-    fn store(folder: &Folder) -> Store {
-        Store {
-            home: folder.path().to_path_buf(),
-        }
-    }
-
     #[test]
     fn a_forgotten_update_runs_out() {
         let folder = Folder::new();
-        let store = store(&folder);
+        let store = folder.store();
         let now = 10 * 3_600_000;
         assert!(!recorded(&store) && !recent(&store, now));
         record(&store, now).unwrap();
@@ -117,7 +111,7 @@ mod tests {
     #[test]
     fn a_record_that_cannot_be_removed_is_an_error() {
         let folder = Folder::new();
-        let store = store(&folder);
+        let store = folder.store();
         std::fs::create_dir(store.update_file()).unwrap();
         assert!(remove(&store).is_err());
     }
@@ -125,7 +119,7 @@ mod tests {
     #[test]
     fn a_command_that_ends_in_time_is_waited_for() {
         let folder = Folder::new();
-        let store = store(&folder);
+        let store = folder.store();
         let held = in_use(&store).unwrap();
         let ends = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
@@ -138,7 +132,7 @@ mod tests {
     #[test]
     fn commands_are_waited_for() {
         let folder = Folder::new();
-        let store = store(&folder);
+        let store = folder.store();
         assert!(wait_unused(&store, Duration::ZERO).unwrap());
         let held = (in_use(&store).unwrap(), in_use(&store).unwrap());
         assert!(!wait_unused(&store, Duration::from_millis(100)).unwrap());

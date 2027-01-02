@@ -201,12 +201,6 @@ pub(crate) mod tests {
     use crate::model::Spec;
     use crate::testing::Folder;
 
-    pub(crate) fn store(folder: &Folder) -> Store {
-        Store {
-            home: folder.path().to_path_buf(),
-        }
-    }
-
     /// Every file of one task, the settings and both histories, as rtq writes
     /// them, with `text` wherever the user's own words go.
     pub(crate) fn fill(store: &Store, id: u64, text: &str) {
@@ -279,7 +273,7 @@ pub(crate) mod tests {
     #[test]
     fn a_folder_that_is_not_there_or_is_empty_passes() {
         let folder = Folder::new();
-        assert_eq!(found(&store(&folder)), [""; 0]);
+        assert_eq!(found(&folder.store()), [""; 0]);
         let none = Store {
             home: folder.path().join("none"),
         };
@@ -290,7 +284,7 @@ pub(crate) mod tests {
     #[test]
     fn each_thing_that_cannot_be_read_is_named_with_why() {
         let folder = Folder::new();
-        let store = store(&folder);
+        let store = folder.store();
         folder.write("config.toml", "version = 1\nweb_port = \"hunter2\"\n");
         folder.write("tasks/10/task.json", "{");
         folder.write("tasks/2/script.json", r#"{"format_version":9}"#);
@@ -323,7 +317,7 @@ pub(crate) mod tests {
     #[test]
     fn settings_of_a_newer_rtq_and_ones_that_are_not_text_are_named() {
         let folder = Folder::new();
-        let store = store(&folder);
+        let store = folder.store();
         folder.write("config.toml", "version = 9\n");
         let wanted = format!(
             "config.toml: config version 9 is not supported: rtq {} supports version 1",
@@ -341,7 +335,7 @@ pub(crate) mod tests {
     fn a_task_list_that_cannot_be_read_is_named() {
         let folder = Folder::new();
         folder.write("tasks", "not a folder");
-        let said = found(&store(&folder)).remove(0);
+        let said = found(&folder.store()).remove(0);
         assert!(said.starts_with("tasks: it cannot be listed: "), "{said}");
     }
 
@@ -358,7 +352,7 @@ mod properties {
     use proptest::prelude::*;
     use proptest::sample::select;
 
-    use super::tests::{files, fill, store};
+    use super::tests::{files, fill};
     use super::*;
     use crate::testing::{Folder, text};
 
@@ -388,7 +382,7 @@ mod properties {
             ids in proptest::collection::btree_set(1..50u64, 1..4),
         ) {
             let folder = Folder::new();
-            let store = store(&folder);
+            let store = folder.store();
             for id in ids {
                 fill(&store, id, &said);
             }
@@ -402,7 +396,7 @@ mod properties {
         #[test]
         fn a_damaged_file_is_the_one_named(file in select(files()), cut in 1..20usize) {
             let folder = Folder::new();
-            let store = store(&folder);
+            let store = folder.store();
             fill(&store, 1, "hunter2");
             let path = folder.path().join(&file);
             // Too little of it to be read, whatever its kind.

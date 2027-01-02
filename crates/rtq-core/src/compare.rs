@@ -308,6 +308,7 @@ pub fn compare(old: &Compared, new: &Compared, same_after: bool) -> Comparison {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::spec;
 
     fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
@@ -401,13 +402,6 @@ mod tests {
         assert!(!diff.comparable);
         assert!(diff.lines.is_empty());
         assert_eq!(diff.old.unwrap().note, "no copy");
-    }
-
-    fn spec(command: &[&str]) -> Spec {
-        Spec {
-            command: command.iter().map(|a| a.to_string()).collect(),
-            ..Spec::default()
-        }
     }
 
     fn compared<'a>(task: &'a Task, run_secs: Option<u64>) -> Compared<'a> {
@@ -518,6 +512,7 @@ mod properties {
 
     use super::*;
     use crate::model::{Priority, Resource, State};
+    use crate::testing;
 
     const PIECES: &[&str] = &["a", "echo ", " ", "\t", "\n", "\r", "\r\n"];
 
@@ -602,9 +597,11 @@ mod properties {
         ]);
         (any::<u64>(), spec(), state, any::<Option<i32>>()).prop_map(
             |(id, spec, state, exit_code)| {
-                let mut task = Task::new(id, spec);
-                task.state = state;
-                task.exit_code = exit_code;
+                let mut task = testing::task(id, state, spec);
+                // Only a task that failed can have ended with any code.
+                if state == State::Failed {
+                    task.exit_code = exit_code;
+                }
                 task
             },
         )

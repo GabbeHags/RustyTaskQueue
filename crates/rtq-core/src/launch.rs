@@ -76,6 +76,7 @@ mod properties {
     use proptest::sample::select;
 
     use crate::model::Spec;
+    use crate::testing::Folder;
     use crate::{client, daemon, platform};
 
     /// How the user can say what to run.
@@ -140,10 +141,9 @@ mod properties {
             folder in "[a-z]{1,8}( [a-z]{1,8})?",
             mark in 0..1_000_000u64,
         ) {
-            let root = std::env::temp_dir()
-                .join(format!("rtq-test-launch-{}", std::process::id()));
+            let temporary = Folder::new();
+            let root = temporary.path();
             let cwd = root.join(&folder);
-            let _ = std::fs::remove_dir_all(&root);
             let path = script(&cwd.join("bin"), extension);
             let name = path.file_name().unwrap().to_str().unwrap().to_string();
             let relative = format!("bin{MAIN_SEPARATOR}{name}");
@@ -174,7 +174,6 @@ mod properties {
             let mut asked = spec.clone();
             client::ask_estimator(&mut asked);
             let ran = as_task(&spec, &root.join("log"));
-            let _ = std::fs::remove_dir_all(&root);
 
             let expected = (!matches!(way, Way::Missing)).then_some(mark);
             prop_assert_eq!(ran, expected, "as the task");

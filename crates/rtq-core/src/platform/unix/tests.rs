@@ -3,16 +3,10 @@ use std::process::Stdio;
 use proptest::prelude::*;
 
 use super::*;
+use crate::testing::Folder;
 
 fn mode(folder: &Path) -> u32 {
     fs::metadata(folder).unwrap().permissions().mode() & 0o7777
-}
-
-fn folder(name: &str) -> std::path::PathBuf {
-    let folder = std::env::temp_dir().join(format!("rtq-unix-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&folder);
-    fs::create_dir_all(&folder).unwrap();
-    folder
 }
 
 fn printed(line: &str) -> String {
@@ -38,11 +32,11 @@ fn names_and_paths_are_told_apart_by_their_case() {
 
 #[test]
 fn a_folder_is_left_to_its_owner_alone() {
-    let folder = folder("owner");
-    fs::set_permissions(&folder, fs::Permissions::from_mode(0o777)).unwrap();
-    keep_private(&folder).unwrap();
-    assert_eq!(mode(&folder), 0o700);
-    fs::remove_dir(&folder).unwrap();
+    let folder = Folder::new();
+    let folder = folder.path();
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o777)).unwrap();
+    keep_private(folder).unwrap();
+    assert_eq!(mode(folder), 0o700);
 }
 
 #[test]
@@ -55,9 +49,8 @@ fn the_separators_of_a_windows_script_line_are_changed() {
 
 #[test]
 fn a_missing_folder_cannot_be_kept_private() {
-    let gone = folder("gone");
-    fs::remove_dir(&gone).unwrap();
-    assert!(keep_private(&gone).is_err());
+    let folder = Folder::new();
+    assert!(keep_private(&folder.path().join("gone")).is_err());
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -72,11 +65,11 @@ mod properties {
     proptest! {
         #[test]
         fn a_folder_ends_up_open_to_its_owner_alone(before in 0..0o1000u32) {
-            let folder = folder("private");
-            fs::set_permissions(&folder, fs::Permissions::from_mode(before)).unwrap();
-            keep_private(&folder).unwrap();
-            let after = mode(&folder);
-            fs::remove_dir(&folder).unwrap();
+            let folder = Folder::new();
+            let folder = folder.path();
+            fs::set_permissions(folder, fs::Permissions::from_mode(before)).unwrap();
+            keep_private(folder).unwrap();
+            let after = mode(folder);
             prop_assert_eq!(after, 0o700);
         }
 
@@ -96,10 +89,8 @@ mod properties {
 
 #[test]
 fn a_downloaded_file_can_be_run_by_all_and_changed_by_its_owner_alone() {
-    let folder = folder("executable");
-    let file = folder.join("rtq");
-    fs::write(&file, "").unwrap();
+    let folder = Folder::new();
+    let file = folder.write("rtq", "");
     make_executable(&file).unwrap();
     assert_eq!(mode(&file), 0o755);
-    let _ = fs::remove_dir_all(&folder);
 }

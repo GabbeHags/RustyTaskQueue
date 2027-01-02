@@ -696,9 +696,7 @@ mod tests {
     /// A queue, and an installed program that holds `old`.
     pub(super) fn installed() -> (Folder, Store, PathBuf) {
         let folder = Folder::new();
-        let store = Store {
-            home: folder.path().to_path_buf(),
-        };
+        let store = folder.store();
         let program = folder.write("bin/rtq.exe", "old");
         (folder, store, program)
     }
