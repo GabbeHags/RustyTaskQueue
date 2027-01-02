@@ -46,7 +46,6 @@ getrandom = "0.4.4"
 libc = "0.2.192"
 proptest = { version = "1.12.0", default-features = false }
 regex = "1"
-regex-lite = "0.1.9"
 # TLS with ring: the default of rustls needs more tools to build.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }

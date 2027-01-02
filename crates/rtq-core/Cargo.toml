@@ -12,7 +12,6 @@ publish = false
 anyhow.workspace = true
 getrandom.workspace = true
 regex.workspace = true
-regex-lite.workspace = true
 rtq-sys.workspace = true
 rustls.workspace = true
 serde.workspace = true

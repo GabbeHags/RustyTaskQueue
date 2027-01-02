@@ -434,8 +434,9 @@ A task takes one file, the first of these. Files are never merged.
   quotes you typed, or the line given to `--shell`.
 - Matching is case-sensitive. Start a pattern with `(?i)` to ignore case.
 - The syntax is that of the Rust crate
-  [`regex-lite`](https://docs.rs/regex-lite/latest/regex_lite/#syntax). Write
-  `\.` for a real dot.
+  [`regex`](https://docs.rs/regex/latest/regex/#syntax). Write `\.` for a real
+  dot. `\w`, `\b`, `(?i)` and the like know all letters, such as `ö`, and not
+  only English ones.
 - If the chosen file cannot be read, or has a bad pattern, the task is not added,
   also with `--force`.
 
