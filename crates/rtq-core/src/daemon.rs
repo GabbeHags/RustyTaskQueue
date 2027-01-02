@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
-use std::process::ExitStatus;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -27,15 +26,17 @@ use crate::lookup::FileCopy;
 use crate::model::{AnyTask, Asked, Outcome, Spec, State, Stopping, Submission, Task, now_ms};
 use crate::processes::{Ask, Tracker, Tree, View};
 use crate::queue::{Effect, Input, Queue, Refused};
-use crate::repeat;
 use crate::sched::{self, Snapshot};
 use crate::script::{self, Script};
 use crate::search::{self, Query};
 use crate::store::{self, Config, DaemonInfo, History, Store, write_replace};
 use crate::update;
-use crate::usage::{self, Usage};
+use crate::usage::Usage;
 use crate::variables::{self, Variable};
 use rtq_sys::{Change, ProcessTree};
+use run::{After, Starting, Unstarted};
+
+mod run;
 
 /// A finished task is not deleted sooner than this after it ended.
 const KEEP_AT_LEAST_MS: u64 = 10_000;
@@ -935,121 +936,21 @@ impl Daemon {
     }
 
     fn run(&self, id: u64, submission: Submission) {
-        self.keep_script(id, &submission);
-        let spec = &submission.spec;
-        let times = spec.runs();
-        let mut tally = repeat::Tally::new(times);
-        let processes = Arc::new(Mutex::new(Tracker::new(&submission)));
-        let usage = Arc::new(Mutex::new(Usage::new()));
-        let began = Instant::now();
-        // How the last run that started ended.
-        let mut status = None;
-        for run in 1..=times {
-            let out = open_log(&self.store.log_path(id), spec.repeat, run);
-            let (mut child, tree) = match out.and_then(|out| start_into(&submission, out)) {
-                Ok((child, tree)) => (child, Arc::new(tree)),
-                Err(e) => {
-                    // Without the reason, which may name the command. The task
-                    // or its log has it.
-                    self.warn(&format!("task {id} could not start"));
-                    let message = format!("could not start: {e:#}");
-                    self.add_to_log(id, &message);
-                    if run == 1 {
-                        self.complete(Outcome::Failed(None), Some(message));
-                        return;
-                    }
-                    tally.add(run, false, None);
-                    continue;
+        let mut starting = Starting::new(self, id, submission);
+        let ended = loop {
+            let after = match starting.spawn(self) {
+                Ok(running) => running.wait(self),
+                Err(Unstarted::Missed(after)) => *after,
+                Err(Unstarted::Never(why)) => {
+                    return self.complete(Outcome::Failed(None), Some(why));
                 }
             };
-            let running = Running {
-                tree: tree.clone(),
-                processes: processes.clone(),
-                usage: usage.clone(),
-            };
-            let _ = self.apply(&mut self.core(), Input::Spawned(running));
-            // On a thread of its own, so that the end of the task is seen at
-            // once.
-            let watcher = {
-                let (tree, processes) = (tree.clone(), processes.clone());
-                std::thread::spawn(move || watch(&tree, &processes))
-            };
-            let (task_ended, ended) = std::sync::mpsc::channel();
-            let sampler = {
-                let (tree, usage) = (tree.clone(), usage.clone());
-                let since = Instant::now();
-                std::thread::spawn(move || usage::measure(&tree, &usage, &ended, began, since))
-            };
-            let ended_as = child.wait();
-            // Between two runs the task has not ended, so a forced stop puts it
-            // back in the queue.
-            if run == times {
-                let _ = self.apply(&mut self.core(), Input::LastRunEnded);
+            match after {
+                After::Next(next) => starting = next,
+                After::Over(ended) => break ended,
             }
-            drop(task_ended);
-            tree.wake();
-            let _ = watcher.join();
-            let _ = sampler.join();
-            // Once more, for what the task leaves behind.
-            look(&tree, &processes);
-            let over = self.core().queue.run_is_over();
-            // A run that rtq ended says nothing about the command.
-            if spec.repeat.is_some() && !over {
-                let passed = ended_as.as_ref().is_ok_and(ExitStatus::success);
-                let code = ended_as.as_ref().ok().and_then(ExitStatus::code);
-                tally.add(run, passed, code);
-                if !passed {
-                    let how = code.map_or(String::new(), |code| format!(" (exit {code})"));
-                    self.add_to_log(id, &format!("run {run} of {times} failed{how}"));
-                }
-            }
-            status = Some(ended_as);
-            if over {
-                break;
-            }
-        }
-        // What was recorded is saved before the task stops being running, so
-        // the page never finds neither.
-        let (cancelled, state) = {
-            let core = self.core();
-            (
-                core.queue.run_cancelled(),
-                core.queue.get(id).map(|task| task.state()),
-            )
         };
-        // A task that was put back in the queue has not run, as far as it is
-        // concerned.
-        let ran = state != Some(State::Queued);
-        if ran {
-            self.keep_processes(id, &processes, cancelled);
-            self.keep_usage(id, &usage);
-            self.keep_found(id, &submission, &processes);
-        }
-        let cancelled = self.core().queue.run_cancelled();
-        let note = spec.repeat.map(|_| tally.summary());
-        if ran && spec.repeat.is_some() {
-            self.add_to_log(id, &tally.log_line());
-        }
-        match status {
-            Some(Ok(status)) => {
-                let outcome = if cancelled {
-                    Outcome::Cancelled(status.code())
-                } else if spec.repeat.is_some() {
-                    match tally.all_passed() {
-                        true => Outcome::Succeeded,
-                        false => Outcome::Failed(Some(tally.code())),
-                    }
-                } else if status.success() {
-                    Outcome::Succeeded
-                } else {
-                    Outcome::Failed(status.code())
-                };
-                self.complete(outcome, note);
-            }
-            Some(Err(e)) => self.complete(Outcome::Failed(None), Some(e.to_string())),
-            // Every task runs at least once, or has returned above.
-            None => {}
-        }
+        ended.record(self).complete(self);
     }
 
     /// Puts a line of rtq's in the log of a task, among what the task prints.
@@ -1407,6 +1308,7 @@ mod tests {
 
     use super::*;
     use crate::model::Priority;
+    use crate::queue::Standing;
     use crate::queue::removed;
     use crate::testing::{self, Folder};
 
@@ -2370,7 +2272,7 @@ mod tests {
         add(&daemon, 1, State::Running, spec_in(&home, "a"));
         let mut child = occupy(&home, &daemon, 1);
         assert_eq!(daemon.cancel(1).unwrap(), "task 1 is being stopped");
-        assert!(daemon.core().queue.run_cancelled());
+        assert!(daemon.core().queue.standing() == Some(Standing::Cancelled));
         assert!(until(|| child.try_wait().unwrap().is_some()));
     }
 

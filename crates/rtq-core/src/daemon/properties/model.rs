@@ -17,6 +17,7 @@ use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state
 use super::super::*;
 use crate::client::SubmitOptions;
 use crate::model::Priority;
+use crate::queue::Standing;
 use crate::testing::{self, Folder, TimeLimit};
 
 /// A program that is not there, so that the run of its task cannot start.
@@ -708,7 +709,7 @@ impl<const PROCESSES: bool> StateMachineTest for Queue<PROCESSES> {
                         daemon.run(id, spec);
                     } else {
                         // What `run` would make of it, without the process.
-                        let cancelled = daemon.core().queue.run_cancelled();
+                        let cancelled = daemon.core().queue.standing() == Some(Standing::Cancelled);
                         let outcome = match (cancelled, passed) {
                             (true, _) => Outcome::Cancelled(None),
                             (false, true) => Outcome::Succeeded,
