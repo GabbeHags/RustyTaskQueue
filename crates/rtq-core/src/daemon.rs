@@ -213,23 +213,6 @@ fn setting_values(config: &Config) -> Vec<(&'static str, String)> {
     settings.map(|s| (s.key, s.value)).collect()
 }
 
-/// What an event says in the log; `None` for those that say nothing rtq did.
-fn described(event: &Event) -> Option<String> {
-    let id = event.id.unwrap_or_default();
-    Some(match event.event {
-        Kind::Added => format!("task {id} added"),
-        Kind::Started => format!("task {id} started"),
-        Kind::Finished => {
-            let how = event.state.map_or("", State::label);
-            format!("task {id} finished: {how}")
-        }
-        Kind::Cancelled => format!("task {id} cancelled"),
-        Kind::Interrupted => format!("task {id} interrupted: rtq ended while it ran"),
-        Kind::Late => format!("task {id} is late"),
-        _ => return None,
-    })
-}
-
 /// How a task is tied to others by `resubmit`.
 #[derive(Debug, Default, Serialize)]
 pub struct Resubmits {
@@ -295,7 +278,7 @@ impl Daemon {
 
     /// Sends an event, and notes in the log what it says rtq did.
     fn tell(&self, event: Event) {
-        if let Some(said) = described(&event) {
+        if let Some(said) = event.said() {
             self.info(&said);
         }
         self.events.send(event);
@@ -1316,10 +1299,20 @@ fn log_panics(store: &Store) {
 
 /// The queue as its files have it, with what is to be said of taking it up.
 /// Tasks that were cut off are ended, and saved unless `unconfirmed`.
-fn take_up(store: &Store, config: &Config, unconfirmed: bool) -> Result<(Core, Vec<Event>)> {
+/// The queue that the files hold, with what is to be done about taking it up.
+/// Nothing is written.
+pub(crate) fn read_queue<H>(
+    store: &Store,
+    config: &Config,
+    unconfirmed: bool,
+) -> (Queue<H>, Vec<Effect<H>>) {
     let empty = Queue::new(store.history(), store.parts(), store.last_id() + 1);
     let tasks = store.load_tasks();
-    let (queue, effects) = Queue::take_up(now_ms(), tasks, empty, config, unconfirmed);
+    Queue::take_up(now_ms(), tasks, empty, config, unconfirmed)
+}
+
+fn take_up(store: &Store, config: &Config, unconfirmed: bool) -> Result<(Core, Vec<Event>)> {
+    let (queue, effects) = read_queue(store, config, unconfirmed);
     let mut startup = Vec::new();
     for effect in effects {
         match effect {
@@ -1414,7 +1407,7 @@ mod tests {
 
     use super::*;
     use crate::model::Priority;
-    use crate::queue::{self, removed};
+    use crate::queue::removed;
     use crate::testing::{self, Folder};
 
     /// The daemon of the queue in `folder`, as a scheduler can share it.
@@ -2396,20 +2389,6 @@ mod tests {
     }
 
     #[test]
-    fn what_can_never_start_is_ended_and_returned() {
-        let home = Folder::new();
-        let daemon = daemon(&home);
-        add(&daemon, 2, State::Failed, spec_in(&home, "a"));
-        add(&daemon, 3, State::Queued, after(spec_in(&home, "b"), 2));
-        add(&daemon, 4, State::Queued, after(spec_in(&home, "c"), 3));
-        let mut tasks: BTreeMap<u64, Task> = (daemon.core().queue.all().into_iter())
-            .map(|(id, task)| (id, task.to_task()))
-            .collect();
-        assert_eq!(queue::end_blocked(now_ms(), &mut tasks), [3, 4]);
-        assert!(tasks[&3].note().is_some());
-    }
-
-    #[test]
     fn the_next_task_is_marked_running_unless_rtq_is_stopping() {
         let home = Folder::new();
         let daemon = daemon(&home);
@@ -3214,6 +3193,8 @@ mod properties {
 
     /// The queue follows a model of it, whatever is done.
     mod model;
+    /// It is the same queue with and without a background process.
+    mod stopped;
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(32))]

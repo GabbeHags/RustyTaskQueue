@@ -56,7 +56,7 @@ run the real program are in `tests/cli.rs`.
 | File in `rtq-core/src` | What is in it |
 | --- | --- |
 | `check.rs` | What of the queue folder cannot be read, for `rtq check` and an update. No changes |
-| `client.rs` | What a front end can ask for: submit, resubmit, cancel, stop, the queue |
+| `client.rs` | What a front end can ask for: submit, resubmit, cancel, stop, the queue. While rtq is not running, the queue of the files gets the same inputs |
 | `daemon.rs` | The background process: turns requests into inputs of the queue and carries out their effects |
 | `queue.rs` | The tasks by state and the one run. `apply` is the only way it changes. No side effects |
 | `events.rs` | What happens to the queue, sent to whoever listens |

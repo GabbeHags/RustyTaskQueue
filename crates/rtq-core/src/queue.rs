@@ -16,7 +16,7 @@ use crate::store::{Config, History};
 
 /// The task that is added under `id`, with what rtq expects of it. `script` is
 /// what it runs, as read now.
-pub(crate) fn new_task(
+fn new_task(
     now: u64,
     id: u64,
     submission: Submission,
@@ -51,22 +51,8 @@ pub(crate) fn new_task(
 }
 
 /// Ends a waiting task for `rtq stop --clear`.
-pub(crate) fn remove_by_clear(now: u64, task: Task<Queued>) -> Task<Finished> {
+fn remove_by_clear(now: u64, task: Task<Queued>) -> Task<Finished> {
     task.cancel(now, Some("removed by `rtq stop --clear`".into()))
-}
-
-/// Marks the queued tasks that can never start as cancelled, with the reason,
-/// and returns them. The caller saves them. For the queue as its files have it,
-/// without rtq.
-pub(crate) fn end_blocked(now: u64, tasks: &mut BTreeMap<u64, Task>) -> Vec<u64> {
-    let mut ended = Vec::new();
-    for (id, why) in sched::never_start(tasks) {
-        if let Some(task) = Task::take_queued(tasks, id) {
-            tasks.insert(id, task.cancel(now, Some(why)).into());
-            ended.push(id);
-        }
-    }
-    ended
 }
 
 /// What a cancel of a waiting task says, with the tasks it took along.
