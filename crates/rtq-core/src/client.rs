@@ -1,5 +1,5 @@
-//! What a front end does with the queue: talk to the background process, or
-//! read the files when it is not running.
+//! What a front end does with the queue: talk to the background process, or,
+//! when it is not running, give the same inputs to the queue of the files.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -14,21 +14,21 @@ use crate::daemon;
 use crate::deny::{self, Refusal};
 use crate::envfile::{self, Change};
 use crate::estimator;
+use crate::events::Kind;
 use crate::formats;
 use crate::ipc::{self, Request, Response};
 use crate::journal::{Journal, Level};
 use crate::lookup::{self, FileCopy};
 use crate::model::{
-    Asked, HIDDEN, Outcome, Priority, Resource, Spec, Staged, Stopping, Submission, Task,
-    is_secret_name, now_ms,
+    Asked, HIDDEN, Priority, Resource, Spec, Stopping, Submission, Task, is_secret_name, now_ms,
 };
 use crate::platform::{PATH_LIST_SEPARATOR, same_name, url_opener};
 use crate::project;
-use crate::queue;
+use crate::queue::{Effect, Input, Queue, Refused};
 use crate::sched::{self, Snapshot};
 use crate::script;
 use crate::search::{self, Query};
-use crate::store::{CONFIG_VERSION, DaemonInfo, Store};
+use crate::store::{CONFIG_VERSION, Config, DaemonInfo, Store};
 use crate::update;
 
 fn running_daemon(store: &Store) -> Option<DaemonInfo> {
@@ -705,7 +705,7 @@ pub(crate) fn ask_estimator(submission: &mut Submission) {
     }
 }
 
-fn add(store: &Store, submission: impl Into<Submission>) -> Result<u64> {
+pub(crate) fn add(store: &Store, submission: impl Into<Submission>) -> Result<u64> {
     let mut submission = submission.into();
     // Here, so that a resubmitted task is asked about after the old one is
     // cancelled, and sees what that left behind.
@@ -763,43 +763,72 @@ fn send(info: &DaemonInfo, submission: Submission) -> Result<u64> {
     }
 }
 
+/// The queue of the files as it is to be shown. What taking it up changes is
+/// written by what changes the queue next, not by a look at it.
+fn shown_queue(store: &Store, config: &Config) -> Queue<()> {
+    daemon::read_queue(store, config, false).0
+}
+
+/// The queue of the files, taken up as a background process would take it up
+/// before it changes anything. Only with its lock held.
+fn take_up_files(store: &Store) -> Result<Queue<()>> {
+    // The settings only give the waiting order, which nobody is told of here.
+    let config = store.config().unwrap_or_default();
+    let (queue, effects) = daemon::read_queue(store, &config, false);
+    carry_out(store, effects)?;
+    Ok(queue)
+}
+
+/// Does what the queue of the files says to, and returns its answer.
+fn carry_out(store: &Store, effects: Vec<Effect<()>>) -> Result<Option<String>> {
+    let mut answer = None;
+    for effect in effects {
+        match effect {
+            Effect::Save(task) => store.save_task(&task)?,
+            Effect::Tell(event) => {
+                if let Some(mut said) = event.said() {
+                    // Only then does a command add a task itself.
+                    if event.event == Kind::Added {
+                        said += " during an update";
+                    }
+                    note(store, Level::Info, &said);
+                }
+            }
+            Effect::Log(message) => note(store, Level::Info, &message),
+            Effect::Answer(said) => answer = Some(said),
+            // For a run or an end of rtq, and the files have neither.
+            Effect::Start(..)
+            | Effect::Kill
+            | Effect::Release(())
+            | Effect::RecordRun { .. }
+            | Effect::Learn(_)
+            | Effect::Exit(_) => {}
+        }
+    }
+    Ok(answer)
+}
+
 /// Adds a task to the files, for the next background process. Only with its
 /// lock held.
 fn add_stopped(store: &Store, mut submission: Submission) -> Result<u64> {
     let kept = daemon::Kept::take(&mut submission.spec);
     let script = script::read(&submission, false);
-    let mut tasks: BTreeMap<u64, Task> =
-        store.load_tasks().into_iter().map(|t| (t.id, t)).collect();
-    if let Some(after) = submission.spec.after
-        && !tasks.contains_key(&after)
-    {
-        bail!("{} to wait for", store.no_task(after));
-    }
-    let id = store.last_id() + 1;
-    let task: Task = queue::new_task(
-        now_ms(),
-        id,
-        submission,
-        script,
-        &store.history(),
-        &store.parts(),
-    )
-    .into();
+    let mut queue = take_up_files(store)?;
+    let refused = |refused| match refused {
+        Refused::NoTask(after) => anyhow!("{} to wait for", store.no_task(after)),
+        _ => anyhow!("the task cannot be added"),
+    };
+    let task = queue.draft(now_ms(), submission, script).map_err(refused)?;
+    let id = task.id;
     store.save_task(&task)?;
     kept.save(store, id, |warning| {
         // Not `eprintln!`, which panics when nobody reads it.
         let _ = writeln!(std::io::stderr(), "rtq: {warning}");
     });
-    note(
-        store,
-        Level::Info,
-        &format!("task {id} added during an update"),
-    );
-    // What it waits for may have failed before it was added.
-    tasks.insert(id, task);
-    for ended in queue::end_blocked(now_ms(), &mut tasks) {
-        store.save_task(&tasks[&ended])?;
-    }
+    let effects = queue
+        .apply(now_ms(), Input::Add(Box::new(task)))
+        .map_err(refused)?;
+    carry_out(store, effects)?;
     Ok(id)
 }
 
@@ -1013,22 +1042,17 @@ pub fn snapshot(store: &Store, ids: &[u64], finished: usize) -> Result<Snapshot>
             answered => return answered,
         }
     }
-    let tasks = store.load_tasks();
-    // Without a background process nothing can still be running.
-    let now = now_ms();
-    let tasks: Vec<Task> = tasks
-        .into_iter()
-        .map(|task| match task.stage() {
-            Staged::Running(task) => task.end(now, Outcome::Interrupted, None).into(),
-            Staged::Queued(task) => task.into(),
-            Staged::Finished(task) => task.into(),
-        })
-        .collect();
-    let history = store.history();
-    let log_of = |id| store.log_path(id).display().to_string();
     let config = store.config()?;
+    let queue = shown_queue(store, &config);
+    let log_of = |id| store.log_path(id).display().to_string();
     Ok(sched::snapshot(
-        &tasks, &history, &config, log_of, now, finished, ids,
+        queue.all().into_values(),
+        queue.history(),
+        &config,
+        log_of,
+        now_ms(),
+        finished,
+        ids,
     ))
 }
 
@@ -1075,7 +1099,8 @@ fn matching_ids(store: &Store, query: &Query, limit: usize) -> Vec<u64> {
         }
     }
     // No background process, one that ended, or one too old to know Search.
-    let tasks = store.load_tasks();
+    let queue = shown_queue(store, &store.config().unwrap_or_default());
+    let tasks: Vec<Task> = queue.all().into_values().map(|t| t.to_task()).collect();
     let kept: BTreeMap<u64, search::Kept> = tasks
         .iter()
         .map(|t| (t.id, search::Kept::new(store.kept_texts(t.id))))
@@ -1113,22 +1138,11 @@ pub fn cancel(store: &Store, id: u64) -> Result<String> {
 /// Cancels a task in the files. Only with the lock of the background process
 /// held.
 fn cancel_stopped(store: &Store, id: u64) -> Result<String> {
-    let mut tasks: BTreeMap<u64, Task> =
-        store.load_tasks().into_iter().map(|t| (t.id, t)).collect();
-    if !tasks.contains_key(&id) {
-        bail!(store.no_task(id));
-    }
-    let Some(task) = Task::take_queued(&mut tasks, id) else {
-        return Ok(format!("task {id} is not waiting or running"));
-    };
-    let task: Task = task.cancel(now_ms(), None).into();
-    store.save_task(&task)?;
-    tasks.insert(id, task);
-    let ended = queue::end_blocked(now_ms(), &mut tasks);
-    for id in &ended {
-        store.save_task(&tasks[id])?;
-    }
-    Ok(queue::removed(id, &ended))
+    let mut queue = take_up_files(store)?;
+    let effects = queue
+        .apply(now_ms(), Input::Cancel(id))
+        .map_err(|_| anyhow!(store.no_task(id)))?;
+    carry_out(store, effects)?.context("the cancel was not answered")
 }
 
 /// What clearing the queue would remove, to ask before doing it. `None` when
@@ -1241,11 +1255,16 @@ fn clear_stopped(store: &Store) -> Result<()> {
     let lock = File::create(store.daemon_lock())?;
     lock.try_lock()
         .context("rtq started just now; run the command again")?;
-    for task in store.load_tasks() {
-        if let Staged::Queued(task) = task.stage() {
-            store.save_task(&queue::remove_by_clear(now_ms(), task))?;
-        }
-    }
+    let mut queue = take_up_files(store)?;
+    let clear = Input::Stop {
+        then: Stopping::Stop,
+        force: false,
+        clear: true,
+    };
+    let effects = queue
+        .apply(now_ms(), clear)
+        .map_err(|refused| anyhow!("cannot clear the queue: {refused:?}"))?;
+    carry_out(store, effects)?;
     Ok(())
 }
 
@@ -2209,15 +2228,9 @@ mod tests {
         let queue = folder.store();
         let store = &queue;
         store.save_task(&task(1, State::Queued, None)).unwrap();
-        assert_ne!(
-            cancel(store, 1).unwrap(),
-            "task 1 is not waiting or running"
-        );
+        assert_eq!(cancel(store, 1).unwrap(), "task 1 removed from the queue");
         assert_eq!(store.load_task(1).unwrap().state(), State::Cancelled);
-        assert_eq!(
-            cancel(store, 1).unwrap(),
-            "task 1 is not waiting or running"
-        );
+        assert_eq!(cancel(store, 1).unwrap(), "task 1 had already cancelled");
     }
 
     #[test]

@@ -584,17 +584,6 @@ impl Task {
             Stage::Finished(state) => Staged::Finished(task.swap(state).0),
         }
     }
-
-    /// Takes the task `id` out of `tasks` if it waits. One in another state
-    /// stays.
-    pub(crate) fn take_queued(tasks: &mut BTreeMap<u64, Task>, id: u64) -> Option<Task<Queued>> {
-        match tasks.remove(&id)?.stage() {
-            Staged::Queued(task) => return Some(task),
-            Staged::Running(task) => tasks.insert(id, task.into()),
-            Staged::Finished(task) => tasks.insert(id, task.into()),
-        };
-        None
-    }
 }
 
 impl<S: AnyState + ?Sized> Task<S> {

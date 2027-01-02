@@ -72,6 +72,23 @@ impl Event {
             ..Event::new(event)
         }
     }
+
+    /// What it says in rtq's log; `None` for those that say nothing rtq did.
+    pub(crate) fn said(&self) -> Option<String> {
+        let id = self.id.unwrap_or_default();
+        Some(match self.event {
+            Kind::Added => format!("task {id} added"),
+            Kind::Started => format!("task {id} started"),
+            Kind::Finished => {
+                let how = self.state.map_or("", State::label);
+                format!("task {id} finished: {how}")
+            }
+            Kind::Cancelled => format!("task {id} cancelled"),
+            Kind::Interrupted => format!("task {id} interrupted: rtq ended while it ran"),
+            Kind::Late => format!("task {id} is late"),
+            _ => return None,
+        })
+    }
 }
 
 struct Listener {
