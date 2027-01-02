@@ -673,9 +673,6 @@ pub fn submit(store: &Store, options: SubmitOptions) -> Result<u64> {
 /// Asks the task's estimator, if it has one. A task is added whether or not
 /// that works.
 pub(crate) fn ask_estimator(submission: &mut Submission) {
-    if submission.spec.estimator_shell.is_none() || submission.env.is_none() {
-        return;
-    }
     // Before it runs, so that what is kept is what was asked.
     let script = script::of_estimator(submission);
     let Submission { spec, env, .. } = submission;
