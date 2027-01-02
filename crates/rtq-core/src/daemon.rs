@@ -1611,17 +1611,9 @@ fn log_panics(store: &Store) {
     }));
 }
 
-/// Takes up the queue and starts serving it.
-fn start_daemon(
-    store: Store,
-    unconfirmed: bool,
-    start_web: impl FnOnce(Arc<Daemon>, u16) -> Result<u16>,
-) -> Result<(Arc<Daemon>, u16, std::thread::JoinHandle<()>)> {
-    let config = store.config()?;
-    // Only here, so that a newer command cannot rewrite the file under an older
-    // rtq that is running.
-    store.migrate_config_unless(unconfirmed)?;
-
+/// The queue as its files have it, with what is to be said of taking it up.
+/// Tasks that were cut off are ended, and saved unless `unconfirmed`.
+fn take_up(store: &Store, config: &Config, unconfirmed: bool) -> Result<(Core, Vec<Event>)> {
     let mut tasks = BTreeMap::new();
     let mut changed = Vec::new();
     let mut startup = vec![Event::new(Kind::RtqStarted)];
@@ -1661,13 +1653,28 @@ fn start_daemon(
         unsaved: changed,
         seen: Seen::default(),
     };
-    core.seen.settings = settings_text(&config);
-    core.seen.values = setting_values(&config);
-    core.seen.waiting = core.waiting(&config);
+    core.seen.settings = settings_text(config);
+    core.seen.values = setting_values(config);
+    core.seen.waiting = core.waiting(config);
     // Some tasks were cut off and nothing is left to do.
     if startup.len() > 1 && core.is_empty() {
         startup.push(Event::new(Kind::QueueEmpty));
     }
+    Ok((core, startup))
+}
+
+/// Takes up the queue and starts serving it.
+fn start_daemon(
+    store: Store,
+    unconfirmed: bool,
+    start_web: impl FnOnce(Arc<Daemon>, u16) -> Result<u16>,
+) -> Result<(Arc<Daemon>, u16, std::thread::JoinHandle<()>)> {
+    let config = store.config()?;
+    // Only here, so that a newer command cannot rewrite the file under an older
+    // rtq that is running.
+    store.migrate_config_unless(unconfirmed)?;
+
+    let (core, startup) = take_up(&store, &config, unconfirmed)?;
     let daemon = Arc::new(Daemon {
         journal: Journal::new(store.log_dir()),
         store,
@@ -3514,235 +3521,14 @@ mod tests {
 #[cfg(test)]
 mod properties {
     use proptest::prelude::*;
-    use proptest::sample::{Index, select};
-    use proptest::strategy::Union;
-    use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
+    use proptest::sample::select;
 
     use super::*;
     use crate::model::Priority;
     use crate::testing::{self, Folder};
-    use tests::filled;
 
-    /// What the queue should hold after any row of steps, worked out apart
-    /// from the daemon.
-    #[derive(Clone, Debug)]
-    struct Model(BTreeMap<u64, Expected>);
-
-    #[derive(Clone, Debug)]
-    struct Expected {
-        state: State,
-        priority: Priority,
-        after: Option<u64>,
-    }
-
-    /// A step names a task by its place among those added, not by its id: the
-    /// ids move when shrinking takes an earlier step away.
-    #[derive(Clone, Debug)]
-    enum Step {
-        Add {
-            priority: Priority,
-            after: Option<Index>,
-        },
-        Cancel(Index),
-        Take,
-        End {
-            passed: bool,
-        },
-    }
-
-    impl Model {
-        /// The id of the task that a step means. There must be one.
-        fn id(&self, place: Index) -> u64 {
-            place.index(self.0.len()) as u64 + 1
-        }
-
-        fn running(&self) -> Option<u64> {
-            let mut tasks = self.0.iter();
-            tasks.find_map(|(&id, t)| (t.state == State::Running).then_some(id))
-        }
-
-        /// The queued task that is to start next. One that waits for a queued
-        /// task goes behind it.
-        fn next(&self) -> Option<u64> {
-            let queued = |id| self.0[&id].state == State::Queued;
-            let free = self
-                .0
-                .iter()
-                .filter(|(_, t)| t.state == State::Queued && !t.after.is_some_and(queued));
-            free.min_by_key(|&(&id, t)| (t.priority, id))
-                .map(|(&id, _)| id)
-        }
-
-        /// Cancels what waits for a task that ended without success.
-        fn end_blocked(&mut self) {
-            // A task only waits for an older one, so one pass in the order of
-            // the ids is enough.
-            let ids: Vec<u64> = self.0.keys().copied().collect();
-            for id in ids {
-                let lost = self.0[&id].after.is_some_and(|after| {
-                    matches!(self.0[&after].state, State::Failed | State::Cancelled)
-                });
-                if lost && self.0[&id].state == State::Queued {
-                    self.0.get_mut(&id).unwrap().state = State::Cancelled;
-                }
-            }
-        }
-    }
-
-    impl ReferenceStateMachine for Model {
-        type State = Model;
-        type Transition = Step;
-
-        fn init_state() -> BoxedStrategy<Model> {
-            Just(Model(BTreeMap::new())).boxed()
-        }
-
-        fn transitions(model: &Model) -> BoxedStrategy<Step> {
-            let priority = select(&[Priority::Normal, Priority::Low][..]);
-            let after = prop::option::of(any::<Index>());
-            let add = (priority, after).prop_map(|(priority, after)| Step::Add { priority, after });
-            let mut steps = vec![add.boxed(), Just(Step::Take).boxed()];
-            if !model.0.is_empty() {
-                steps.push(any::<Index>().prop_map(Step::Cancel).boxed());
-            }
-            if model.running().is_some() {
-                steps.push(
-                    any::<bool>()
-                        .prop_map(|passed| Step::End { passed })
-                        .boxed(),
-                );
-            }
-            Union::new(steps).boxed()
-        }
-
-        /// Also asked while shrinking, which takes steps away from under the
-        /// later ones.
-        fn preconditions(model: &Model, step: &Step) -> bool {
-            match *step {
-                Step::Add { .. } => true,
-                // Stopping a running task takes its process.
-                Step::Cancel(place) => {
-                    !model.0.is_empty() && model.running() != Some(model.id(place))
-                }
-                // The scheduler takes no task while one runs.
-                Step::Take => model.running().is_none(),
-                Step::End { .. } => model.running().is_some(),
-            }
-        }
-
-        fn apply(mut model: Model, step: &Step) -> Model {
-            match *step {
-                Step::Add { priority, after } => {
-                    let id = model.0.len() as u64 + 1;
-                    let task = Expected {
-                        state: State::Queued,
-                        priority,
-                        after: after
-                            .filter(|_| !model.0.is_empty())
-                            .map(|place| model.id(place)),
-                    };
-                    model.0.insert(id, task);
-                }
-                Step::Cancel(place) => {
-                    let id = model.id(place);
-                    let task = model.0.get_mut(&id).unwrap();
-                    if task.state == State::Queued {
-                        task.state = State::Cancelled;
-                    }
-                }
-                Step::Take => {
-                    if let Some(id) = model.next() {
-                        model.0.get_mut(&id).unwrap().state = State::Running;
-                    }
-                }
-                Step::End { passed } => {
-                    let id = model.running().unwrap();
-                    let state = if passed {
-                        State::Succeeded
-                    } else {
-                        State::Failed
-                    };
-                    model.0.get_mut(&id).unwrap().state = state;
-                }
-            }
-            model.end_blocked();
-            model
-        }
-    }
-
-    /// The daemon without its scheduler, so that no step starts a process.
-    struct Queue;
-
-    impl StateMachineTest for Queue {
-        type SystemUnderTest = (Daemon, Folder);
-        type Reference = Model;
-
-        fn init_test(_: &Model) -> (Daemon, Folder) {
-            let home = Folder::new();
-            home.write("config.toml", "order = \"fifo\"\n");
-            (tests::daemon_in(home.path()), home)
-        }
-
-        fn apply((daemon, home): (Daemon, Folder), model: &Model, step: Step) -> (Daemon, Folder) {
-            match step {
-                Step::Add { priority, .. } => {
-                    // The model has added it already, and knows what it
-                    // waits for.
-                    let after = model.0.values().next_back().unwrap().after;
-                    let spec = Spec {
-                        cwd: home.path().display().to_string(),
-                        priority,
-                        after,
-                        ..testing::spec(&["true"])
-                    };
-                    daemon.submit(spec).unwrap();
-                }
-                Step::Cancel(place) => {
-                    daemon.cancel(model.id(place)).unwrap();
-                }
-                Step::Take => {
-                    let taken = daemon.take_next().map(|(id, _)| id);
-                    assert_eq!(taken, model.running());
-                }
-                Step::End { passed } => {
-                    let id = daemon.core().starting.unwrap();
-                    let (state, code) = if passed {
-                        (State::Succeeded, 0)
-                    } else {
-                        (State::Failed, 1)
-                    };
-                    daemon.complete(id, state, Some(code), None);
-                }
-            }
-            (daemon, home)
-        }
-
-        fn check_invariants((daemon, _): &(Daemon, Folder), model: &Model) {
-            for task in daemon.core().tasks.values() {
-                let made = testing::task(task.id, task.state, task.spec.clone());
-                assert_eq!(filled(task), filled(&made), "{:?}", task.state);
-            }
-            let states: Vec<(u64, State)> = {
-                let core = daemon.core();
-                core.tasks.values().map(|t| (t.id, t.state)).collect()
-            };
-            let expected: Vec<(u64, State)> =
-                model.0.iter().map(|(&id, t)| (id, t.state)).collect();
-            assert_eq!(states, expected);
-            for (id, state) in expected {
-                assert_eq!(daemon.store.load_task(id).unwrap().state, state);
-            }
-        }
-    }
-
-    prop_state_machine! {
-        #![proptest_config(ProptestConfig::with_cases(64))]
-
-        /// Whatever is added, cancelled, started and ended, and in whatever
-        /// order, the queue and its files hold what the model does.
-        #[test]
-        fn the_queue_follows_the_model(sequential 1..30 => Queue);
-    }
+    /// The queue follows a model of it, whatever is done.
+    mod model;
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(32))]
