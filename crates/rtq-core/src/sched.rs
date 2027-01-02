@@ -454,6 +454,7 @@ pub fn snapshot<'a>(
 mod tests {
     use super::*;
     use crate::model::Spec;
+    use crate::testing;
 
     #[test]
     fn a_view_and_a_snapshot_carry_their_times_as_text() {
@@ -559,9 +560,9 @@ mod tests {
     #[test]
     fn whoever_waits_for_a_task_that_did_not_succeed_never_starts() {
         let mut failed = task(1, None, 0);
-        failed.state = State::Failed;
+        testing::set_state(&mut failed, State::Failed);
         let mut succeeded = task(2, None, 0);
-        succeeded.state = State::Succeeded;
+        testing::set_state(&mut succeeded, State::Succeeded);
         let tasks = map([
             failed,
             succeeded,
@@ -586,11 +587,11 @@ mod tests {
     #[test]
     fn what_an_unfinished_task_waits_for_is_followed_to_the_start() {
         let mut first = task(1, None, 0);
-        first.state = State::Succeeded;
+        testing::set_state(&mut first, State::Succeeded);
         let mut second = then(2, 1, 1);
-        second.state = State::Succeeded;
+        testing::set_state(&mut second, State::Succeeded);
         let mut aside = task(4, None, 0);
-        aside.state = State::Succeeded;
+        testing::set_state(&mut aside, State::Succeeded);
         let tasks = map([first, second, then(3, 1, 2), aside]);
         assert_eq!(waited_for(&tasks), BTreeSet::from([1, 2]));
     }
@@ -668,7 +669,7 @@ mod tests {
         let mut t = task(1, None, 10);
         assert_eq!(waited(&t, 70), 60);
         assert_eq!(waited(&t, 130), 120);
-        t.state = State::Running;
+        testing::set_state(&mut t, State::Running);
         t.started_ms = Some(100_000);
         assert_eq!(waited(&t, 130), 90);
     }
@@ -706,7 +707,7 @@ mod tests {
     #[test]
     fn a_view_says_how_the_task_it_waits_for_is_doing() {
         let mut failed = task(1, None, 0);
-        failed.state = State::Failed;
+        testing::set_state(&mut failed, State::Failed);
         // Task 9 has been deleted.
         let tasks = [failed, then(2, 1, 1), then(3, 1, 2), then(4, 1, 9)];
         let snap = snapshot(
@@ -729,7 +730,7 @@ mod tests {
     #[test]
     fn a_chain_is_named_by_its_first_task_even_when_tasks_are_left_out() {
         let finished = |mut t: Task, at: u64| {
-            t.state = State::Succeeded;
+            testing::set_state(&mut t, State::Succeeded);
             t.finished_ms = Some(at);
             t
         };
@@ -767,7 +768,7 @@ mod tests {
     #[test]
     fn expected_start_adds_up_and_marks_unknowns() {
         let mut running = task(1, Some(100), 0);
-        running.state = State::Running;
+        testing::set_state(&mut running, State::Running);
         running.started_ms = Some(0);
         let tasks = [
             running,
@@ -834,7 +835,7 @@ mod tests {
     fn the_oldest_finished_tasks_go_until_the_rest_fit() {
         let finished = |id, at| {
             let mut t = task(id, None, 0);
-            t.state = State::Succeeded;
+            testing::set_state(&mut t, State::Succeeded);
             t.finished_ms = Some(at);
             t
         };
@@ -857,7 +858,7 @@ mod tests {
         let mut t = task(1, Some(10), 0);
         t.started_ms = Some(0);
         t.finished_ms = Some(100_000);
-        t.state = State::Succeeded;
+        testing::set_state(&mut t, State::Succeeded);
         let view = view(&t, &History::default(), String::new(), 100_000);
         assert_eq!((view.late, view.overdue_secs), (false, 0));
     }
@@ -869,6 +870,7 @@ mod properties {
 
     use super::*;
     use crate::model::Spec;
+    use crate::testing;
 
     const STATES: [State; 6] = [
         State::Queued,
@@ -952,7 +954,7 @@ mod properties {
                         ..Spec::default()
                     };
                     let mut task = Task::new(id, spec);
-                    task.state = state;
+                    testing::set_state(&mut task, state);
                     (id, task)
                 })
                 .collect()
@@ -970,7 +972,7 @@ mod properties {
                     .into_iter()
                     .map(|(id, (state, finished_ms, bytes))| {
                         let mut task = Task::new(id, Spec::default());
-                        task.state = state;
+                        testing::set_state(&mut task, state);
                         task.finished_ms = finished_ms;
                         (task, bytes)
                     })
@@ -1139,7 +1141,7 @@ mod properties {
         ) {
             let mut tasks = tasks;
             for (task, state) in tasks.iter_mut().zip(states) {
-                task.state = state;
+                testing::set_state(task, state);
                 // They play no part here, and the largest do not add up.
                 task.spec.estimate_secs = None;
             }

@@ -950,6 +950,7 @@ mod tests {
     use super::*;
     use crate::model::{ProgramEstimate, ScriptEstimate, Spec};
     use crate::processes::Entry;
+    use crate::testing::{self, Folder};
 
     fn script(path: &str, text: &str, calls: Vec<Script>) -> Script {
         Script {
@@ -965,15 +966,12 @@ mod tests {
     }
 
     pub(super) fn task(state: State) -> Task {
-        let mut task = Task::new(
-            1,
-            Spec {
-                command: vec!["cmd".into(), "/c".into(), "job.cmd".into()],
-                cwd: "w".into(),
-                ..Spec::default()
-            },
-        );
-        task.state = state;
+        let spec = Spec {
+            cwd: "w".into(),
+            ..testing::spec(&["cmd", "/c", "job.cmd"])
+        };
+        let mut task = testing::task(1, state, spec);
+        // Also a cancelled one: it was cancelled while it ran.
         if state != State::Queued {
             task.started_ms = Some(0);
         }
@@ -1222,15 +1220,12 @@ mod tests {
 
     #[test]
     fn a_call_after_a_change_of_folder_is_filled_in_while_the_task_runs() {
-        let folder = Folder::new(
-            "moved",
-            &[("job.ps1", "Set-Location sub\npowershell -File deep.ps1\n")],
-        );
+        let folder = Folder::with(&[("job.ps1", "Set-Location sub\npowershell -File deep.ps1\n")]);
         let mut task = task(State::Running);
         task.spec.command = ["powershell", "-File", "job.ps1"]
             .map(String::from)
             .to_vec();
-        task.spec.cwd = folder.0.display().to_string();
+        task.spec.cwd = folder.path().display().to_string();
         let script = script::read(&task.spec, false).unwrap();
         let root = (None, "powershell -File job.ps1", 0, None);
         let child = (Some(0), "powershell -File deep.ps1", 10, None);
@@ -1362,12 +1357,12 @@ mod tests {
             "c:/users/other/a.cmd"
         ));
         assert!(!same_path("c:/x/a.cmd", "c:/y/a.cmd"));
-        let folder = Folder::new("short", &[("job.cmd", "cmd /c a.cmd"), ("a.cmd", "")]);
-        let long = folder.0.join("a.cmd").display().to_string();
-        let mut short = folder.0.clone();
-        short.set_file_name("rtq-gr~1");
+        let folder = Folder::with(&[("job.cmd", "cmd /c a.cmd"), ("a.cmd", "")]);
+        let long = folder.path().join("a.cmd").display().to_string();
+        let mut short = folder.path().to_path_buf();
+        short.set_file_name("rtq-te~1");
         let mut task = task(State::Succeeded);
-        task.spec.cwd = folder.0.display().to_string();
+        task.spec.cwd = folder.path().display().to_string();
         let script = script::read(&task.spec, false).unwrap();
         task.spec.cwd = short.display().to_string();
         // The scripts were named by the long form, the process by the short one.
@@ -1377,7 +1372,10 @@ mod tests {
                 Some(0),
                 &format!(
                     "cmd /c \"{}\"",
-                    long.replace(folder.0.file_name().unwrap().to_str().unwrap(), "rtq-gr~1")
+                    long.replace(
+                        folder.path().file_name().unwrap().to_str().unwrap(),
+                        "rtq-te~1"
+                    )
                 ),
                 10,
                 Some(20),
@@ -1582,40 +1580,17 @@ mod tests {
         );
     }
 
-    /// Scripts on disk, read as the task would read them.
-    struct Folder(std::path::PathBuf);
-
-    impl Folder {
-        fn new(name: &str, files: &[(&str, &str)]) -> Folder {
-            let folder =
-                std::env::temp_dir().join(format!("rtq-graph-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&folder);
-            for (file, text) in files {
-                let file = folder.join(file);
-                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-                std::fs::write(file, text).unwrap();
-            }
-            Folder(folder)
-        }
-
-        /// The graph of the script a command runs, after a task that started
-        /// these processes below its own.
-        fn graph(&self, command: &[&str], processes: &[&str]) -> Graph {
-            let mut task = task(State::Succeeded);
-            task.spec.command = command.iter().map(|w| w.to_string()).collect();
-            task.spec.cwd = self.0.display().to_string();
-            let script = script::read(&task.spec, false).unwrap();
-            let first = command.join(" ");
-            let mut list = vec![(None, first.as_str(), 0, Some(100))];
-            list.extend(processes.iter().map(|&p| (Some(0), p, 10, Some(20))));
-            build(&script, Some(&tree(&list)), &task, 500)
-        }
-    }
-
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    /// The graph of the script a command runs in `folder`, as the task would
+    /// read it, after a task that started these processes below its own.
+    fn graph_in(folder: &Folder, command: &[&str], processes: &[&str]) -> Graph {
+        let mut task = task(State::Succeeded);
+        task.spec.command = command.iter().map(|w| w.to_string()).collect();
+        task.spec.cwd = folder.path().display().to_string();
+        let script = script::read(&task.spec, false).unwrap();
+        let first = command.join(" ");
+        let mut list = vec![(None, first.as_str(), 0, Some(100))];
+        list.extend(processes.iter().map(|&p| (Some(0), p, 10, Some(20))));
+        build(&script, Some(&tree(&list)), &task, 500)
     }
 
     /// One way for a script to call another.
@@ -1645,14 +1620,11 @@ mod tests {
     /// Each way gets a script of its own: it must become a box with a line from
     /// the caller, be seen through its process if it has one, and be said to be
     /// skipped only if running it would have been noticed.
-    fn check(name: &str, caller: &str, command: &[&str], ways: &[Way]) {
-        for (i, way) in ways.iter().enumerate() {
+    fn check(caller: &str, command: &[&str], ways: &[Way]) {
+        for way in ways {
             let text = format!("{}\n", way.line);
-            let folder = Folder::new(
-                &format!("{name}{i}"),
-                &[(caller, text.as_str()), (way.file, "")],
-            );
-            let graph = folder.graph(command, &[]);
+            let folder = Folder::with(&[(caller, text.as_str()), (way.file, "")]);
+            let graph = graph_in(&folder, command, &[]);
             let line = way.line;
             assert_eq!(graph.edges, [(0, 1)], "{line}");
             assert!(
@@ -1666,7 +1638,7 @@ mod tests {
             };
             assert_eq!(graph.nodes[1].state, expected, "{line}");
             if let Some(process) = way.process {
-                let graph = folder.graph(command, &[process]);
+                let graph = graph_in(&folder, command, &[process]);
                 let node = &graph.nodes[1];
                 assert_eq!((node.state, node.runs), (Progress::Done, 1), "{line}");
                 assert!(!node.guessed, "{line}");
@@ -1677,7 +1649,6 @@ mod tests {
     #[test]
     fn every_way_a_batch_file_calls_a_script() {
         check(
-            "cmd",
             "job.cmd",
             &["cmd", "/c", "job.cmd"],
             &[
@@ -1723,7 +1694,6 @@ mod tests {
     #[test]
     fn every_way_a_powershell_script_calls_a_script() {
         check(
-            "ps",
             "job.ps1",
             &["powershell", "-File", "job.ps1"],
             &[
@@ -1761,7 +1731,6 @@ mod tests {
     #[test]
     fn every_way_a_shell_script_calls_a_script() {
         check(
-            "sh",
             "job.sh",
             &["sh", "job.sh"],
             &[
@@ -1796,14 +1765,11 @@ mod tests {
     /// Calls whose file cannot be read are boxes too.
     #[test]
     fn a_script_that_cannot_be_read_still_has_a_box() {
-        let folder = Folder::new(
-            "unread",
-            &[(
-                "job.sh",
-                "\"$TOOLS/variable.sh\"\nsh missing.sh\ncd sub\n./moved.sh\n",
-            )],
-        );
-        let graph = folder.graph(&["sh", "job.sh"], &["sh missing.sh"]);
+        let folder = Folder::with(&[(
+            "job.sh",
+            "\"$TOOLS/variable.sh\"\nsh missing.sh\ncd sub\n./moved.sh\n",
+        )]);
+        let graph = graph_in(&folder, &["sh", "job.sh"], &["sh missing.sh"]);
         assert_eq!(graph.edges, [(0, 1), (0, 2), (0, 3)]);
         let states: Vec<_> = graph.nodes.iter().skip(1).map(|n| n.state).collect();
         // One whose name holds a variable can never be recognised. A missing
@@ -1816,15 +1782,12 @@ mod tests {
 
     #[test]
     fn a_script_called_from_several_places_is_one_box() {
-        let folder = Folder::new(
-            "shared",
-            &[
-                ("job.sh", "sh a.sh\nsh b.sh\nsh a.sh\nsh job.sh\n"),
-                ("a.sh", "sh ./b.sh\n"),
-                ("b.sh", "sh a.sh\n"),
-            ],
-        );
-        let graph = folder.graph(&["sh", "job.sh"], &[]);
+        let folder = Folder::with(&[
+            ("job.sh", "sh a.sh\nsh b.sh\nsh a.sh\nsh job.sh\n"),
+            ("a.sh", "sh ./b.sh\n"),
+            ("b.sh", "sh a.sh\n"),
+        ]);
+        let graph = graph_in(&folder, &["sh", "job.sh"], &[]);
         assert_eq!(graph.nodes.len(), 3);
         let mut edges = graph.edges.clone();
         edges.sort();
@@ -1834,11 +1797,9 @@ mod tests {
 
     #[test]
     fn each_program_of_a_script_has_a_box() {
-        let folder = Folder::new(
-            "boxes",
-            &[("job.ps1", "cargo mutants @extra\nzorkblat go\n")],
-        );
-        let graph = folder.graph(
+        let folder = Folder::with(&[("job.ps1", "cargo mutants @extra\nzorkblat go\n")]);
+        let graph = graph_in(
+            &folder,
             &["powershell", "-File", "job.ps1"],
             &["cargo mutants -j 4", "cmd /c other.cmd"],
         );
@@ -1859,10 +1820,10 @@ mod tests {
     /// `sh` may put the last program of its script in its own place.
     #[test]
     fn the_task_itself_may_be_the_program() {
-        let folder = Folder::new("exec", &[("job.sh", "zorkblat\n")]);
+        let folder = Folder::with(&[("job.sh", "zorkblat\n")]);
         let mut task = task(State::Succeeded);
         task.spec.command = vec!["sh".into(), "job.sh".into()];
-        task.spec.cwd = folder.0.display().to_string();
+        task.spec.cwd = folder.path().display().to_string();
         let script = script::read(&task.spec, false).unwrap();
         let tree = tree(&[(None, "zorkblat", 0, Some(100))]);
         let graph = build(&script, Some(&tree), &task, 500);
@@ -1873,10 +1834,10 @@ mod tests {
     /// scripts that are known.
     #[test]
     fn programs_of_another_script_are_not_counted() {
-        let folder = Folder::new("foreign", &[("job.ps1", "zorkblat\n")]);
+        let folder = Folder::with(&[("job.ps1", "zorkblat\n")]);
         let mut task = task(State::Succeeded);
         task.spec.command = vec!["powershell".into(), "-File".into(), "job.ps1".into()];
-        task.spec.cwd = folder.0.display().to_string();
+        task.spec.cwd = folder.path().display().to_string();
         let script = script::read(&task.spec, false).unwrap();
         for other in [r#"cmd /c ""x y\other.cmd" ""#, "powershell -File other.ps1"] {
             let tree = tree(&[
@@ -1936,7 +1897,7 @@ mod tests {
             ("a.sh", "nice cargo build", "cargo build"),
             ("a.sh", "command cargo build", "cargo build"),
         ];
-        for (i, (file, line, process)) in cases.iter().enumerate() {
+        for (file, line, process) in &cases {
             let interpreter = match file.rsplit('.').next().unwrap() {
                 "cmd" => ["cmd", "/c"],
                 "ps1" => ["powershell", "-File"],
@@ -1949,11 +1910,8 @@ mod tests {
             };
             let job = file.replace("a.", "job.");
             let text = format!("{line}\n");
-            let folder = Folder::new(
-                &format!("program{i}"),
-                &[(job.as_str(), call), (file, text.as_str())],
-            );
-            let graph = folder.graph(&[interpreter[0], interpreter[1], &job], &[process]);
+            let folder = Folder::with(&[(job.as_str(), call), (file, text.as_str())]);
+            let graph = graph_in(&folder, &[interpreter[0], interpreter[1], &job], &[process]);
             let node = &graph.nodes[1];
             assert_eq!((node.state, node.guessed), (Progress::Done, true), "{line}");
         }
@@ -1962,13 +1920,10 @@ mod tests {
     /// On Windows a wrapper stays between the shell and the program.
     #[test]
     fn sees_a_program_below_a_wrapper() {
-        let folder = Folder::new(
-            "wrapper",
-            &[("job.sh", ". ./a.sh"), ("a.sh", "timeout 60 cargo build")],
-        );
+        let folder = Folder::with(&[("job.sh", ". ./a.sh"), ("a.sh", "timeout 60 cargo build")]);
         let mut task = task(State::Succeeded);
         task.spec.command = vec!["sh".into(), "job.sh".into()];
-        task.spec.cwd = folder.0.display().to_string();
+        task.spec.cwd = folder.path().display().to_string();
         let script = script::read(&task.spec, false).unwrap();
         let tree = tree(&[
             (None, "sh job.sh", 0, Some(100)),
@@ -1981,11 +1936,12 @@ mod tests {
 
     #[test]
     fn a_program_with_other_arguments_is_not_the_scripts() {
-        let folder = Folder::new(
-            "arguments",
-            &[("job.cmd", "call a.cmd"), ("a.cmd", "cargo build")],
+        let folder = Folder::with(&[("job.cmd", "call a.cmd"), ("a.cmd", "cargo build")]);
+        let graph = graph_in(
+            &folder,
+            &["cmd", "/c", "job.cmd"],
+            &["cargo build --release"],
         );
-        let graph = folder.graph(&["cmd", "/c", "job.cmd"], &["cargo build --release"]);
         assert_eq!(graph.nodes[1].state, Progress::Skipped);
     }
 
@@ -1998,12 +1954,9 @@ mod tests {
             ("cargo build %FLAGS%", "cargo build -r"),
             ("set X=1", "set X=1"),
         ];
-        for (i, (line, process)) in cases.iter().enumerate() {
-            let folder = Folder::new(
-                &format!("unknown{i}"),
-                &[("job.cmd", "call a.cmd"), ("a.cmd", line)],
-            );
-            let graph = folder.graph(&["cmd", "/c", "job.cmd"], &[process]);
+        for (line, process) in &cases {
+            let folder = Folder::with(&[("job.cmd", "call a.cmd"), ("a.cmd", line)]);
+            let graph = graph_in(&folder, &["cmd", "/c", "job.cmd"], &[process]);
             assert_eq!(graph.nodes[1].state, Progress::Unknown, "{line}");
         }
     }
@@ -2370,6 +2323,7 @@ mod live_properties {
     use crate::model::State;
     use crate::processes::{Entry, Tree};
     use crate::script;
+    use crate::testing::Folder;
 
     /// One line of a PowerShell script whose text does not tell what runs.
     #[derive(Clone, Copy, Debug)]
@@ -2438,12 +2392,10 @@ mod live_properties {
             }
             let mut task = task(State::Running);
             task.spec.command = ["powershell", "-File", "job.ps1"].map(String::from).to_vec();
-            let folder = std::env::temp_dir().join(format!("rtq-live-{}", std::process::id()));
-            std::fs::create_dir_all(&folder).unwrap();
-            std::fs::write(folder.join("job.ps1"), &text).unwrap();
-            task.spec.cwd = folder.display().to_string();
+            let folder = Folder::with(&[("job.ps1", &text)]);
+            task.spec.cwd = folder.path().display().to_string();
             let script = script::read(&task.spec, false).unwrap();
-            std::fs::remove_dir_all(&folder).unwrap();
+            drop(folder);
 
             let mut before: Vec<String> = Vec::new();
             let mut graph = Graph::default();

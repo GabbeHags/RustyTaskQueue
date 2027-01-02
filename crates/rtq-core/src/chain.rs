@@ -570,6 +570,7 @@ mod tests {
     use crate::graph::Graph;
     use crate::model::{State, Task};
     use crate::processes::{Entry, Tree};
+    use crate::testing::{self, Folder};
 
     fn steps(line: &str, dialect: Dialect) -> Vec<String> {
         match parse(line, dialect) {
@@ -744,7 +745,7 @@ mod tests {
             (State::Failed, Some(2), Done, Some(3)),
             (State::Cancelled, None, Skipped, None),
         ] {
-            task.state = state;
+            testing::set_state(&mut task, state);
             task.started_ms = started;
             task.finished_ms = state.is_finished().then_some(5);
             let graph = one_box(&task, None, 10);
@@ -791,11 +792,9 @@ mod tests {
 
     #[test]
     fn scripts_come_from_the_copy_and_else_from_disk_while_the_task_lasts() {
-        let folder = std::env::temp_dir().join(format!("rtq-chain-read-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("a.sh"), "make now").unwrap();
+        let folder = Folder::with(&[("a.sh", "make now")]);
         let spec = Spec {
-            cwd: folder.display().to_string(),
+            cwd: folder.path().display().to_string(),
             ..Spec::default()
         };
         let commands = ["sh a.sh".to_string(), "make".to_string()];
@@ -817,7 +816,6 @@ mod tests {
             // Read as the file then was, and a copy of it ever since.
             assert!(live.calls[0].as_now && !copy.calls[0].as_now);
         }
-        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
@@ -876,7 +874,7 @@ mod tests {
                 ..Spec::default()
             },
         );
-        task.state = state;
+        testing::set_state(&mut task, state);
         task.started_ms = (state != State::Queued).then_some(0);
         task.finished_ms = state.is_finished().then_some(1000);
         let entry = |parent, command: &str, started_ms, ended_ms| Entry {
@@ -1101,8 +1099,7 @@ mod properties {
                 ..Spec::default()
             };
             let (script, steps) = read(&spec, &commands, dialect, None, true);
-            let mut task = Task::new(1, spec);
-            task.state = State::Queued;
+            let task = Task::new(1, spec);
             let graph = crate::graph::build_chain(&script, &steps, None, &task, 1);
             let lines: Vec<&str> = script.text.as_deref().unwrap().split('\n').collect();
             for shown in graph.programs.iter().filter(|p| p.script == 0) {

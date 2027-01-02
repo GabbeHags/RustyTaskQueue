@@ -1125,10 +1125,12 @@ pub fn write_replace(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::model::{Spec, State};
+    use crate::testing::{self, Folder};
 
     #[test]
     fn all_that_is_kept_of_a_task_is_read_for_a_search() {
-        let store = scratch("kept-texts");
+        let folder = Folder::new();
+        let store = folder.store();
         assert!(store.kept_texts(1).is_empty());
         fs::create_dir_all(store.task_dir(1)).unwrap();
         let script = |name: &str, calls| Script {
@@ -1215,9 +1217,7 @@ mod tests {
     #[test]
     fn the_settings_of_a_held_program_are_not_touched() {
         let folder = crate::testing::Folder::new();
-        let store = Store {
-            home: folder.path().to_path_buf(),
-        };
+        let store = folder.store();
         // One that cannot be read shows whether it was looked at.
         folder.write("config.toml", "version = 999\n");
         assert!(store.migrate_config_unless(true).is_ok());
@@ -1275,9 +1275,7 @@ mod tests {
     #[test]
     fn every_file_of_a_task_is_written_with_its_version_and_read_back() {
         let folder = crate::testing::Folder::new();
-        let store = Store {
-            home: folder.path().to_path_buf(),
-        };
+        let store = folder.store();
         fs::create_dir_all(store.task_dir(1)).unwrap();
         assert!(save_all(&store).into_iter().all(|saved| saved.is_ok()));
         assert_eq!(read_all(&store), [true; 9]);
@@ -1298,9 +1296,7 @@ mod tests {
         let newer = r#"{"format_version":2,"something":"new"}"#;
         for (place, format) in formats::OF_A_TASK.iter().enumerate() {
             let folder = crate::testing::Folder::new();
-            let store = Store {
-                home: folder.path().to_path_buf(),
-            };
+            let store = folder.store();
             fs::create_dir_all(store.task_dir(1)).unwrap();
             assert!(save_all(&store).into_iter().all(|saved| saved.is_ok()));
             let file = store.task_dir(1).join(format.file);
@@ -1325,9 +1321,7 @@ mod tests {
     #[test]
     fn why_a_task_is_not_there_is_said() {
         let folder = crate::testing::Folder::new();
-        let store = Store {
-            home: folder.path().to_path_buf(),
-        };
+        let store = folder.store();
         assert_eq!(store.no_task(1), "there is no task 1");
         folder.write("tasks/1/task.json", r#"{"format_version":2}"#);
         let why = store.no_task(1);
@@ -1347,9 +1341,7 @@ mod tests {
     #[test]
     fn lines_of_a_newer_rtq_are_neither_used_nor_lost() {
         let folder = crate::testing::Folder::new();
-        let store = Store {
-            home: folder.path().to_path_buf(),
-        };
+        let store = folder.store();
         let newer = "{\"format_version\":2,\"key\":\"new\"}\n";
         for name in ["history.jsonl", "parts.jsonl"] {
             folder.write(name, newer);
@@ -1404,9 +1396,7 @@ mod tests {
             "state":"queued","submitted_ms":1,"started_ms":null,"finished_ms":null,
             "exit_code":null,"note":null}"#,
         );
-        let store = Store {
-            home: folder.path().to_path_buf(),
-        };
+        let store = folder.store();
         let task = store.load_tasks().pop().expect("the task is read");
         assert_eq!((task.id, task.state), (3, State::Queued));
         assert_eq!(task.spec.command, ["cargo", "test"]);
@@ -1419,9 +1409,8 @@ mod tests {
         let settings = config.settings();
         let fields = toml::to_string(&config).unwrap().lines().count();
         assert_eq!(settings.len(), fields);
-        let home = std::env::temp_dir().join(format!("rtq-settings-{}", std::process::id()));
-        fs::create_dir_all(&home).unwrap();
-        let store = Store { home: home.clone() };
+        let folder = Folder::new();
+        let store = folder.store();
         for setting in settings {
             assert!(!setting.description.is_empty(), "{}", setting.key);
             store.set_config(setting.key, &setting.default).unwrap();
@@ -1434,7 +1423,6 @@ mod tests {
         let written = fs::read_to_string(store.config_file()).unwrap();
         assert_eq!(written.lines().count(), fields + 1);
         assert!(store.set_config("version", "1").is_err());
-        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -1451,9 +1439,8 @@ mod tests {
 
     #[test]
     fn the_log_limit_of_the_page_takes_any_size_from_zero() {
-        let home = std::env::temp_dir().join(format!("rtq-log-limit-{}", std::process::id()));
-        fs::create_dir_all(&home).unwrap();
-        let store = Store { home: home.clone() };
+        let folder = Folder::new();
+        let store = folder.store();
         assert_eq!(store.config().unwrap().page_log_bytes(), Some(5 << 20));
         for (value, bytes) in [("25", Some(25 << 20)), ("0.5", Some(1 << 19)), ("0", None)] {
             store.set_config("web_log_mb", value).unwrap();
@@ -1462,14 +1449,12 @@ mod tests {
         for bad in ["-1", "inf", "NaN", "big"] {
             assert!(store.set_config("web_log_mb", bad).is_err(), "{bad}");
         }
-        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn a_refresh_time_is_off_or_at_least_two_seconds() {
-        let home = std::env::temp_dir().join(format!("rtq-refresh-{}", std::process::id()));
-        fs::create_dir_all(&home).unwrap();
-        let store = Store { home: home.clone() };
+        let folder = Folder::new();
+        let store = folder.store();
         assert_eq!(store.config().unwrap().page_refresh_secs(), 30);
         let refused = store.set_config("web_refresh_secs", "1").unwrap_err();
         assert!(refused.to_string().contains("2 or more"), "{refused}");
@@ -1479,9 +1464,8 @@ mod tests {
                 .unwrap();
             assert_eq!(store.config().unwrap().page_refresh_secs(), secs);
         }
-        fs::write(home.join("config.toml"), "web_refresh_secs = 1\n").unwrap();
+        folder.write("config.toml", "web_refresh_secs = 1\n");
         assert_eq!(store.config().unwrap().page_refresh_secs(), 2);
-        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -1502,13 +1486,6 @@ mod tests {
         assert_eq!(config.order, Order::Fifo);
         assert!(!toml::to_string(&config).unwrap().contains("external_lock"));
         assert!(toml::from_str::<Config>("no_such_setting = 1").is_err());
-    }
-
-    pub(super) fn scratch(name: &str) -> Store {
-        let home = std::env::temp_dir().join(format!("rtq-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&home);
-        fs::create_dir_all(home.join("tasks")).unwrap();
-        Store { home }
     }
 
     /// A step for the tests: there are no real ones yet.
@@ -1540,7 +1517,8 @@ mod tests {
 
     #[test]
     fn a_file_without_a_version_gets_one_when_written_with_no_backup() {
-        let store = scratch("unversioned");
+        let folder = Folder::new();
+        let store = folder.store();
         store.migrate_config().unwrap();
         assert!(!store.config_file().exists());
         fs::write(store.config_file(), "order = \"fifo\"\n").unwrap();
@@ -1550,12 +1528,12 @@ mod tests {
         assert!(read(&store, "config.toml").starts_with("version = 1\n"));
         assert_eq!(store.config().unwrap().order, Order::Fifo);
         assert!(!store.home.join("config.toml.v1.bak").exists());
-        fs::remove_dir_all(store.home).unwrap();
     }
 
     #[test]
     fn only_a_supported_version_is_read() {
-        let store = scratch("versions");
+        let folder = Folder::new();
+        let store = folder.store();
         let error = |text: &str| {
             fs::write(store.config_file(), text).unwrap();
             let error = format!("{:#}", store.config().unwrap_err());
@@ -1583,12 +1561,12 @@ mod tests {
         assert!(unknown.contains("from a newer rtq"), "{unknown}");
         let broken = error("order = \n");
         assert!(broken.contains("bad config"), "{broken}");
-        fs::remove_dir_all(store.home).unwrap();
     }
 
     #[test]
     fn an_older_file_is_migrated_step_by_step_and_backed_up() {
-        let store = scratch("migrate");
+        let folder = Folder::new();
+        let store = folder.store();
         let steps: &'static [Step] = &[double_aging, rename_order];
         let old = "# mine\naging = 3.0\nsorting = \"fifo\"\n";
         for backup in ["v1.bak", "v1.2.bak", "v1.3.bak"] {
@@ -1612,20 +1590,20 @@ mod tests {
         assert_eq!(read(&store, "config.toml.v2.bak").lines().count(), 2);
         let (parsed, _) = store.read_config(steps).unwrap().unwrap();
         assert_eq!(parsed.config.aging, 1.0);
-        fs::remove_dir_all(store.home).unwrap();
     }
 
     #[test]
     fn a_backup_that_cannot_be_written_is_an_error() {
-        let store = scratch("no-backup");
+        let folder = Folder::new();
+        let store = folder.store();
         let missing = store.home.join("missing").join("config.toml");
         assert!(within(move || crate::config_version::back_up(&missing, 1, b"x")).is_err());
-        fs::remove_dir_all(store.home).unwrap();
     }
 
     #[test]
     fn trimming_history_forgets_the_kinds_that_ran_longest_ago() {
-        let store = scratch("trim");
+        let folder = Folder::new();
+        let store = folder.store();
         for (key, at) in [("a", 1), ("b", 2), ("c", 3), ("a", 4)] {
             store.record_run(key, at, at).unwrap();
         }
@@ -1643,35 +1621,32 @@ mod tests {
         assert_eq!(history.len(), 2);
         assert_eq!(history.estimate("b"), None);
         assert_eq!(history.estimate("a"), Some(4));
-        fs::remove_dir_all(store.home).unwrap();
     }
 
     #[test]
     fn the_id_of_a_removed_task_is_not_used_again() {
-        let store = scratch("ids");
+        let folder = Folder::new();
+        let store = folder.store();
         fs::create_dir_all(store.task_dir(7)).unwrap();
         store.remove_task(7).unwrap();
         assert!(!store.task_dir(7).exists());
         assert_eq!(store.last_id(), 7);
-        fs::remove_dir_all(store.home).unwrap();
     }
 
     fn finished(id: u64, after: Option<u64>) -> Task {
-        let mut task = Task::new(
-            id,
-            Spec {
-                after,
-                ..Spec::default()
-            },
-        );
-        task.state = State::Succeeded;
+        let spec = Spec {
+            after,
+            ..Spec::default()
+        };
+        let mut task = testing::task(id, State::Succeeded, spec);
         task.finished_ms = Some(id);
         task
     }
 
     #[test]
     fn each_setting_shows_the_value_it_was_given() {
-        let store = scratch("shown-values");
+        let folder = Folder::new();
+        let store = folder.store();
         let file = store.home.join("some.env").display().to_string();
         for (key, value) in [
             ("order", "fifo"),
@@ -1696,12 +1671,12 @@ mod tests {
             let choices: &[(&str, &str)] = if setting.key == "order" { ORDERS } else { &[] };
             assert_eq!(setting.choices, choices, "{}", setting.key);
         }
-        fs::remove_dir_all(store.home).unwrap();
     }
 
     #[test]
     fn a_setting_takes_only_values_that_make_sense() {
-        let store = scratch("bad-values");
+        let folder = Folder::new();
+        let store = folder.store();
         for key in ["aging", "web_log_mb", "keep_logs_gb", "rtq_log_mb"] {
             for bad in ["-1", "inf", "NaN"] {
                 assert!(store.set_config(key, bad).is_err(), "{key} {bad}");
@@ -1712,16 +1687,15 @@ mod tests {
             assert!(store.set_config(key, "relative.txt").is_err(), "{key}");
             store.set_config(key, "").unwrap();
         }
-        fs::remove_dir_all(store.home).unwrap();
     }
 
     #[test]
     fn a_config_file_that_cannot_be_read_is_an_error() {
-        let store = scratch("unreadable-config");
+        let folder = Folder::new();
+        let store = folder.store();
         fs::create_dir(store.config_file()).unwrap();
         let error = format!("{:#}", store.config().unwrap_err());
         assert!(error.contains("cannot read"), "{error}");
-        fs::remove_dir_all(store.home).unwrap();
     }
 
     #[test]
@@ -1786,7 +1760,8 @@ mod tests {
 
     #[test]
     fn what_is_kept_of_a_task_is_read_back_from_its_folder() {
-        let store = scratch("kept");
+        let folder = Folder::new();
+        let store = folder.store();
         fs::create_dir_all(store.task_dir(1)).unwrap();
         assert_eq!(store.load_script(1), None);
         assert_eq!(store.load_env_file(1), None);
@@ -1840,7 +1815,6 @@ mod tests {
         ] {
             assert!(store.task_dir(1).join(name).is_file(), "{name}");
         }
-        fs::remove_dir_all(store.home).unwrap();
     }
 
     #[test]
@@ -1854,7 +1828,8 @@ mod tests {
 
     #[test]
     fn saved_tasks_are_read_in_the_order_of_their_ids() {
-        let store = scratch("tasks");
+        let folder = Folder::new();
+        let store = folder.store();
         assert!(store.load_tasks().is_empty());
         for id in [10, 2] {
             store.save_task(&finished(id, None)).unwrap();
@@ -1862,23 +1837,23 @@ mod tests {
         assert_eq!(store.load_task(2).map(|t| t.id), Some(2));
         let ids: Vec<u64> = store.load_tasks().iter().map(|t| t.id).collect();
         assert_eq!(ids, [2, 10]);
-        fs::remove_dir_all(store.home).unwrap();
     }
 
     #[test]
     fn a_task_takes_as_much_disk_as_its_files() {
-        let store = scratch("task-bytes");
+        let folder = Folder::new();
+        let store = folder.store();
         assert_eq!(store.task_bytes(1), 0);
         fs::create_dir_all(store.task_dir(1)).unwrap();
         fs::write(store.log_path(1), [0; 30]).unwrap();
         fs::write(store.task_dir(1).join("other"), [0; 12]).unwrap();
         assert_eq!(store.task_bytes(1), 42);
-        fs::remove_dir_all(store.home).unwrap();
     }
 
     #[test]
     fn removing_an_older_task_leaves_the_highest_removed_id_alone() {
-        let store = scratch("last-id");
+        let folder = Folder::new();
+        let store = folder.store();
         // Written by hand, so that writing it again would show.
         fs::write(store.home.join("last_id"), "7\n").unwrap();
         for id in [7, 3] {
@@ -1886,21 +1861,20 @@ mod tests {
             store.remove_task(id).unwrap();
             assert_eq!(read(&store, "last_id"), "7\n");
         }
-        fs::remove_dir_all(store.home).unwrap();
     }
 
     #[test]
     fn a_lower_limit_on_logs_warns_of_the_finished_tasks_it_deletes() {
-        let store = scratch("log-warning");
+        let folder = Folder::new();
+        let store = folder.store();
         // The first is kept for the task that waits for it, the other two go.
-        let mut waiting = Task::new(
+        let waiting = Task::new(
             3,
             Spec {
                 after: Some(1),
                 ..Spec::default()
             },
         );
-        waiting.state = State::Queued;
         for task in [finished(1, None), finished(2, None), waiting] {
             store.save_task(&task).unwrap();
             fs::write(store.log_path(task.id), [0; 4096]).unwrap();
@@ -1928,12 +1902,12 @@ mod tests {
         for value in [tiny, "1", "0"] {
             assert_eq!(store.deletion_warning("keep_logs_gb", value).unwrap(), None);
         }
-        fs::remove_dir_all(store.home).unwrap();
     }
 
     #[test]
     fn keeping_fewer_logs_of_rtq_warns_of_those_it_deletes() {
-        let store = scratch("rtq-log-warning");
+        let folder = Folder::new();
+        let store = folder.store();
         fs::create_dir_all(store.log_dir()).unwrap();
         for name in ["rtq.1.log", "rtq.2.log", "rtq.3.log", "rtq.log"] {
             fs::write(store.log_dir().join(name), "line\n").unwrap();
@@ -1949,12 +1923,12 @@ mod tests {
         );
         assert_eq!(warned("3"), None);
         assert_eq!(warned("0"), None);
-        fs::remove_dir_all(store.home).unwrap();
     }
 
     #[test]
     fn run_times_of_scripts_are_kept_apart_and_counted_once_each() {
-        let store = scratch("parts");
+        let folder = Folder::new();
+        let store = folder.store();
         assert!(store.history().is_empty());
         assert_eq!(store.parts().kinds(), 0);
         let parts = [("a", 3), ("a\truns", 2), ("b", 9)].map(|(k, v)| (k.to_string(), v));
@@ -1968,19 +1942,17 @@ mod tests {
         assert!(store.history().is_empty());
         assert_eq!(kind_of("a\truns"), "a");
         assert_eq!(kind_of("b"), "b");
-        fs::remove_dir_all(store.home).unwrap();
     }
 }
 
 #[cfg(test)]
 mod properties {
-    use std::fs;
-
     use proptest::prelude::*;
     use proptest::sample::select;
 
-    use super::{History, kind_of, tests::scratch};
+    use super::{History, kind_of};
     use crate::model::{Spec, Task};
+    use crate::testing::Folder;
 
     /// What the lines of a file should be after trimming: all those of the
     /// `keep` kinds found first from the end, in the order they were written.
@@ -2017,7 +1989,8 @@ mod properties {
             ),
             keep in 0..8usize,
         ) {
-            let store = scratch("trim-properties");
+            let folder = Folder::new();
+            let store = folder.store();
             // The value is the line's number, so that no two lines look alike.
             let lines = |input: &[(&str, u64)]| {
                 let mut at_ms = 0;
@@ -2048,7 +2021,6 @@ mod properties {
                 .map(|e| (e.key, e.value, e.at_ms))
                 .collect();
             prop_assert_eq!(left, last_run(&parts, keep));
-            fs::remove_dir_all(store.home).unwrap();
         }
     }
 
@@ -2079,7 +2051,8 @@ mod properties {
             ids in proptest::collection::btree_set(1..40u64, 1..10),
             removed in proptest::collection::vec(any::<proptest::sample::Index>(), 0..10),
         ) {
-            let store = scratch("task-properties");
+            let folder = Folder::new();
+            let store = folder.store();
             let mut left: Vec<u64> = ids.iter().copied().collect();
             for &id in &left {
                 store.save_task(&Task::new(id, Spec::default())).unwrap();
@@ -2096,7 +2069,6 @@ mod properties {
             let listed: Vec<u64> = store.load_tasks().iter().map(|t| t.id).collect();
             prop_assert_eq!(listed, left);
             prop_assert_eq!(store.last_id(), highest);
-            fs::remove_dir_all(store.home).unwrap();
         }
 
         #[test]
@@ -2116,7 +2088,8 @@ mod properties {
                 1..8,
             ),
         ) {
-            let store = scratch("setting-properties");
+            let folder = Folder::new();
+            let store = folder.store();
             let values = || -> Vec<(&str, String)> {
                 let settings = store.config().unwrap().settings();
                 settings.into_iter().map(|s| (s.key, s.value)).collect()
@@ -2127,7 +2100,6 @@ mod properties {
                 expected.iter_mut().find(|(k, _)| *k == key).unwrap().1 = value;
                 prop_assert_eq!(values(), expected.clone());
             }
-            fs::remove_dir_all(store.home).unwrap();
         }
     }
 }

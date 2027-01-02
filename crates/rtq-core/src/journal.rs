@@ -347,11 +347,14 @@ fn line(level: Level, message: &str, now_ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Folder;
 
-    fn scratch(name: &str) -> Journal {
-        let dir = std::env::temp_dir().join(format!("rtq-journal-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        Journal::new(dir)
+    /// A log in a folder that is not there yet, in one that is removed with
+    /// what this returns.
+    pub(super) fn scratch() -> (Folder, Journal) {
+        let folder = Folder::new();
+        let journal = Journal::new(folder.path().join("logs"));
+        (folder, journal)
     }
 
     #[test]
@@ -365,7 +368,7 @@ mod tests {
 
     #[test]
     fn a_full_log_is_rotated_and_only_so_many_are_kept() {
-        let journal = scratch("rotate");
+        let (_folder, journal) = scratch();
         // Room for one line of this length.
         let limits = Limits {
             bytes: Some(40),
@@ -386,7 +389,6 @@ mod tests {
         assert_eq!(journal.would_delete(lower, limits), 0);
         journal.prune(1);
         assert_eq!(journal.numbers(), [4]);
-        fs::remove_dir_all(journal.dir).unwrap();
     }
 
     #[test]
@@ -429,7 +431,7 @@ mod properties {
             limits in limits(),
             most in 1u64..400,
         ) {
-            let journal = tests_dir();
+            let (_folder, journal) = tests::scratch();
             let mut written = String::new();
             let mut followed = String::new();
             let mut at = None;
@@ -487,7 +489,6 @@ mod properties {
             if limits.keep == 0 && steps.iter().any(|s| matches!(s, Step::Read)) {
                 prop_assert!(written.contains(&followed));
             }
-            let _ = fs::remove_dir_all(&journal.dir);
         }
 
         /// Opens the log and asks for older lines until there are none.
@@ -497,7 +498,7 @@ mod properties {
             limits in limits(),
             most in 1u64..400,
         ) {
-            let journal = tests_dir();
+            let (_folder, journal) = tests::scratch();
             for message in &messages {
                 journal.write(Level::Info, message, limits, 0).unwrap();
             }
@@ -521,17 +522,6 @@ mod properties {
                 .map(|(_, path)| fs::read_to_string(path).unwrap_or_default())
                 .collect();
             prop_assert_eq!(seen, kept);
-            let _ = fs::remove_dir_all(&journal.dir);
         }
-    }
-
-    fn tests_dir() -> Journal {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let case = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("rtq-journal-case-{case}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        Journal::new(dir)
     }
 }

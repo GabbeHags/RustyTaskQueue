@@ -469,7 +469,7 @@ mod examples {
     use crate::ipc::{Envelope, Response};
     use crate::lookup::FileCopy;
     use crate::model::{Priority, Resource, State, Task};
-    use crate::store::{DaemonInfo, FoundFile, HistoryEntry, PartEntry, Store};
+    use crate::store::{DaemonInfo, FoundFile, HistoryEntry, PartEntry};
     use crate::testing::Folder;
 
     fn releases() -> Vec<PathBuf> {
@@ -558,9 +558,7 @@ mod examples {
                 folder.path().join("config.toml"),
             )
             .unwrap();
-            let store = Store {
-                home: folder.path().to_path_buf(),
-            };
+            let store = folder.store();
             let config = store.config().unwrap();
             let written = toml::to_string(&config).unwrap();
             let written: toml::Table = toml::from_str(&written).unwrap();
@@ -627,7 +625,6 @@ mod properties {
     use crate::lookup::FileCopy;
     use crate::model::{Spec, Task};
     use crate::processes::{Entry, Tree};
-    use crate::store::Store;
     use crate::testing::Folder;
 
     const PIECES: &[&str] = &[
@@ -673,9 +670,7 @@ mod properties {
             (key, secs) in (text(), any::<u64>()),
         ) {
             let folder = Folder::new();
-            let store = Store {
-                home: folder.path().to_path_buf(),
-            };
+            let store = folder.store();
             let spec = Spec {
                 command,
                 name: Some(name),

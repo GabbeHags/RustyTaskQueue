@@ -615,17 +615,16 @@ fn edits(word: &[char], text: &[char], anywhere: bool) -> usize {
 mod tests {
     use super::*;
     use crate::model::{HIDDEN, OwnEstimates, Resource, ScriptEstimate, Spec, State};
+    use crate::testing;
 
     fn task(id: u64, name: &str, command: &str) -> Task {
-        Task::new(
-            id,
-            Spec {
-                name: (!name.is_empty()).then(|| name.into()),
-                command: command.split(' ').map(String::from).collect(),
-                cwd: "/home/me/app".into(),
-                ..Spec::default()
-            },
-        )
+        let words: Vec<&str> = command.split(' ').collect();
+        let spec = Spec {
+            name: (!name.is_empty()).then(|| name.into()),
+            cwd: "/home/me/app".into(),
+            ..testing::spec(&words)
+        };
+        Task::new(id, spec)
     }
 
     fn chars(text: &str) -> Vec<char> {
@@ -887,7 +886,7 @@ mod tests {
         task.spec.prepended = vec![("LIB".into(), "/opt/zephyr".into())];
         task.spec.changed_secrets = Some(vec!["WHISPER".into()]);
         task.spec.env_names = vec!["CARGO_HOME".into()];
-        task.state = State::Failed;
+        testing::set_state(&mut task, State::Failed);
         task.exit_code = Some(93);
         task.note = Some("ran out of walnuts".into());
         task.added_at = Some("2001-02-03 04:05:06".into());
@@ -964,12 +963,13 @@ mod tests {
     #[test]
     fn how_long_is_searched_only_once_a_task_has_ended() {
         let mut task = full();
-        task.state = State::Running;
+        testing::set_state(&mut task, State::Running);
         for typed in ["7m 02s", "12m 17s"] {
             assert_eq!(find(typed, std::slice::from_ref(&task)), [0u64; 0]);
         }
         // One that never started waited until it ended.
-        task.state = State::Cancelled;
+        let mut task = full();
+        testing::set_state(&mut task, State::Cancelled);
         task.started_ms = None;
         assert_eq!(find("19m 19s", &[task]), [7]);
     }
@@ -1306,20 +1306,18 @@ mod properties {
 
     use super::*;
     use crate::model::{Spec, date_text};
+    use crate::testing;
 
     fn find(query: &str, tasks: &[Task]) -> Vec<u64> {
         super::find(query, tasks, |_| None)
     }
 
     fn task(id: u64, name: &str) -> Task {
-        Task::new(
-            id,
-            Spec {
-                name: Some(name.into()),
-                command: vec!["make".into()],
-                ..Spec::default()
-            },
-        )
+        let spec = Spec {
+            name: Some(name.into()),
+            ..testing::spec(&["make"])
+        };
+        Task::new(id, spec)
     }
 
     /// A name of one to four words, long enough that one typo leaves enough of it.

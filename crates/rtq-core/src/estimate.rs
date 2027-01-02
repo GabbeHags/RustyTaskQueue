@@ -224,6 +224,7 @@ mod tests {
     use super::*;
     use crate::model::State;
     use crate::processes::Entry;
+    use crate::testing;
 
     fn script(path: &str, text: &str, calls: Vec<Script>) -> Script {
         Script {
@@ -240,9 +241,8 @@ mod tests {
 
     fn spec() -> Spec {
         Spec {
-            command: vec!["cmd".into(), "/c".into(), "job.cmd".into()],
             cwd: "w".into(),
-            ..Spec::default()
+            ..testing::spec(&["cmd", "/c", "job.cmd"])
         }
     }
 
@@ -447,8 +447,7 @@ mod tests {
             (Some(0), "powershell -File tool.ps1", 60, 90),
             (Some(3), "cargo doc", 70, 80),
         ]);
-        let mut task = Task::new(1, spec());
-        task.state = State::Succeeded;
+        let mut task = testing::task(1, State::Succeeded, spec());
         task.started_ms = Some(0);
         task.finished_ms = Some(100);
 

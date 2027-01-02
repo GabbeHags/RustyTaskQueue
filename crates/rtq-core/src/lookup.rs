@@ -85,14 +85,15 @@ fn search(folder: &Path, name: &str) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Folder;
 
     /// A name that no folder above the temporary one can happen to have.
     const NAME: &str = ".rtq-lookup-test";
 
     #[test]
     fn a_given_file_comes_before_a_found_one_and_that_before_the_setting() {
-        let root = std::env::temp_dir().join(format!("rtq-lookup-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let folder = Folder::new();
+        let root = folder.path();
         let deep = root.join("a/b");
         fs::create_dir_all(&deep).unwrap();
         for file in ["given", "set"] {
@@ -124,20 +125,16 @@ mod tests {
         fs::remove_file(root.join(NAME)).unwrap();
         assert!(text(None, "relative").is_err());
         assert!(text(None, &root.join("missing").display().to_string()).is_err());
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn a_folder_without_parent_steps_is_searched_as_it_was_given() {
-        let root = std::env::temp_dir().join(format!("rtq-lookup-gone-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join(NAME), "above").unwrap();
+        let folder = Folder::with(&[(NAME, "above")]);
+        let root = folder.path();
 
         // It is not resolved, so it need not exist.
         let found = find(None, &root.join("gone"), NAME, "").unwrap().unwrap();
         assert_eq!(found.path, root.join(NAME));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

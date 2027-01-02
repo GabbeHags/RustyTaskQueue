@@ -67,10 +67,12 @@ pub fn history_key(project: &Project, cwd: &Path, command: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Folder;
 
     #[test]
     fn worktrees_of_one_repository_share_keys() {
-        let root = std::env::temp_dir().join(format!("rtq-project-{}", std::process::id()));
+        let folder = Folder::new();
+        let root = folder.path();
         let main = root.join("main");
         let linked = root.join("linked");
         let linked_git = main.join(".git/worktrees/linked");
@@ -94,6 +96,5 @@ mod tests {
             history_key(&a, &main, &command(&main)),
             history_key(&b, &linked, &command(&linked))
         );
-        fs::remove_dir_all(root).unwrap();
     }
 }

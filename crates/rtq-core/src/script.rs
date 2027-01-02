@@ -740,6 +740,7 @@ fn after_sh(args: &[String], ctx: &Ctx) -> Option<Target> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{self, Folder};
 
     #[test]
     fn only_a_name_that_cannot_be_told_is_left_to_the_processes() {
@@ -782,10 +783,9 @@ mod tests {
 
     fn spec(command: &[&str], shell: bool) -> Spec {
         Spec {
-            command: command.iter().map(|w| w.to_string()).collect(),
             shell,
             cwd: "task-folder".into(),
-            ..Spec::default()
+            ..testing::spec(command)
         }
     }
 
@@ -876,8 +876,8 @@ mod tests {
 
     #[test]
     fn keeps_the_copy_or_says_why_there_is_none() {
-        let mut task = Task::new(1, spec(&["x.sh"], false));
-        task.state = State::Failed;
+        // Cancelled while it waited, so that it ended without starting.
+        let mut task = testing::task(1, State::Cancelled, spec(&["x.sh"], false));
         let kept = Script::read(Path::new("kept.sh"));
         assert_eq!(shown(&task, Some(kept.clone())), Some(kept));
         let note = |task: &Task| shown(task, None).and_then(|script| script.note);
@@ -890,7 +890,7 @@ mod tests {
             note(&task).as_deref(),
             Some("No copy of the script was kept for this task.")
         );
-        task.state = State::Running;
+        testing::set_state(&mut task, State::Running);
         assert_eq!(note(&task).as_deref(), Some("There is no such file."));
     }
 
@@ -960,14 +960,6 @@ mod tests {
         assert!(!builtin("tools-get", PowerShell));
     }
 
-    /// An empty folder of this test's own.
-    fn folder(name: &str) -> PathBuf {
-        let folder = std::env::temp_dir().join(format!("rtq-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        folder
-    }
-
     fn in_folder(folder: &Path) -> Ctx {
         Ctx {
             cwd: folder.to_path_buf(),
@@ -979,7 +971,8 @@ mod tests {
 
     #[test]
     fn finds_a_script_named_without_its_extension() {
-        let folder = folder("unnamed");
+        let temporary = Folder::new();
+        let folder = temporary.path().to_path_buf();
         for name in ["build.cmd", "build.ps1"] {
             std::fs::write(folder.join(name), "").unwrap();
         }
@@ -1006,12 +999,12 @@ mod tests {
             name("./marked", Dialect::Sh, false).as_deref(),
             Some("./marked")
         );
-        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
     fn takes_a_bare_name_from_path_as_each_shell_does() {
-        let folder = folder("path");
+        let temporary = Folder::new();
+        let folder = temporary.path().to_path_buf();
         let bin = folder.join("bin");
         std::fs::create_dir(&bin).unwrap();
         // A copy of a program, as only those are looked up in `PATH` everywhere.
@@ -1028,7 +1021,6 @@ mod tests {
         assert_eq!(file("there.cmd", Dialect::Cmd), bin.join("there.cmd"));
         // A name with a folder is not looked up.
         assert_eq!(file("./there.cmd", Dialect::Sh), folder.join("there.cmd"));
-        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     fn program_file(word: &str, dialect: Dialect, ctx: &Ctx) -> PathBuf {
@@ -1096,7 +1088,8 @@ mod tests {
         assert_eq!(decode(b"caf\xe9"), Some("caf\u{fffd}".into()));
         assert_eq!(decode(b"MZ\0\0"), None);
 
-        let file = std::env::temp_dir().join(format!("rtq-script-{}", std::process::id()));
+        let temporary = Folder::new();
+        let file = temporary.path().join("script");
         let note = || Script::read(&file).note.unwrap_or_default();
         std::fs::write(&file, vec![b'a'; LIMIT + 1]).unwrap();
         assert!(note().contains("larger than 256 KB"), "{}", note());
