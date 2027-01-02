@@ -397,10 +397,54 @@ pub enum Stage {
     Finished(Finished),
 }
 
+/// What is in the state of a task, whichever type it has.
+pub enum StageRef<'a> {
+    Queued(&'a Queued),
+    Running(&'a Running),
+    Finished(&'a Finished),
+}
+
+/// A state that a task can be in. Through it tasks of different states are read
+/// as one kind, `&AnyTask`.
+pub trait AnyState {
+    fn stage_ref(&self) -> StageRef<'_>;
+}
+
+impl AnyState for Queued {
+    fn stage_ref(&self) -> StageRef<'_> {
+        StageRef::Queued(self)
+    }
+}
+
+impl AnyState for Running {
+    fn stage_ref(&self) -> StageRef<'_> {
+        StageRef::Running(self)
+    }
+}
+
+impl AnyState for Finished {
+    fn stage_ref(&self) -> StageRef<'_> {
+        StageRef::Finished(self)
+    }
+}
+
+impl AnyState for Stage {
+    fn stage_ref(&self) -> StageRef<'_> {
+        match self {
+            Stage::Queued(state) => StageRef::Queued(state),
+            Stage::Running(state) => StageRef::Running(state),
+            Stage::Finished(state) => StageRef::Finished(state),
+        }
+    }
+}
+
+/// A task in whatever state, to read. Every `&Task<S>` is one.
+pub type AnyTask = Task<dyn AnyState>;
+
 /// A task in the state `S`. It changes state only through a method that takes
 /// it by value, and `stage` tells which of those it has.
 #[derive(Clone, Debug)]
-pub struct Task<S = Stage> {
+pub struct Task<S: ?Sized = Stage> {
     pub id: u64,
     pub spec: Spec,
     pub submitted_ms: u64,
@@ -412,6 +456,7 @@ pub struct Task<S = Stage> {
     pub script_estimates: Vec<ScriptEstimate>,
     /// Of each line of those scripts that runs a program.
     pub program_estimates: Vec<ProgramEstimate>,
+    /// The last field, so that `&Task<S>` can be read as `&AnyTask`.
     state: S,
 }
 
@@ -442,17 +487,16 @@ impl<S> Task<S> {
         let (task, state) = self.swap(());
         task.swap(change(state)).0
     }
-
-    /// When it was added, as saved, or else made the same way.
-    pub fn added_text(&self) -> String {
-        (self.added_at.clone()).unwrap_or_else(|| date_text(self.submitted_ms))
-    }
 }
 
 impl Task<Queued> {
     pub fn new(id: u64, submission: impl Into<Submission>) -> Task<Queued> {
+        Task::new_at(now_ms(), id, submission)
+    }
+
+    /// The same, added at a time that the caller gives.
+    pub fn new_at(now: u64, id: u64, submission: impl Into<Submission>) -> Task<Queued> {
         let Submission { spec, env, .. } = submission.into();
-        let now = now_ms();
         Task {
             id,
             spec,
@@ -551,55 +595,70 @@ impl Task {
         };
         None
     }
+}
 
-    /// The same for one that runs.
-    pub(crate) fn take_running(tasks: &mut BTreeMap<u64, Task>, id: u64) -> Option<Task<Running>> {
-        match tasks.remove(&id)?.stage() {
-            Staged::Running(task) => return Some(task),
-            Staged::Queued(task) => tasks.insert(id, task.into()),
-            Staged::Finished(task) => tasks.insert(id, task.into()),
-        };
-        None
+impl<S: AnyState + ?Sized> Task<S> {
+    /// A copy that says by itself which state it is in.
+    pub fn to_task(&self) -> Task {
+        Task {
+            id: self.id,
+            spec: self.spec.clone(),
+            submitted_ms: self.submitted_ms,
+            added_at: self.added_at.clone(),
+            own_estimates: self.own_estimates,
+            script_estimates: self.script_estimates.clone(),
+            program_estimates: self.program_estimates.clone(),
+            state: match self.state.stage_ref() {
+                StageRef::Queued(state) => Stage::Queued(state.clone()),
+                StageRef::Running(state) => Stage::Running(state.clone()),
+                StageRef::Finished(state) => Stage::Finished(state.clone()),
+            },
+        }
+    }
+
+    /// When it was added, as saved, or else made the same way.
+    pub fn added_text(&self) -> String {
+        (self.added_at.clone()).unwrap_or_else(|| date_text(self.submitted_ms))
     }
 
     pub fn state(&self) -> State {
-        match &self.state {
-            Stage::Queued(_) => State::Queued,
-            Stage::Running(_) => State::Running,
-            Stage::Finished(finished) => finished.outcome.state(),
+        match self.state.stage_ref() {
+            StageRef::Queued(_) => State::Queued,
+            StageRef::Running(_) => State::Running,
+            StageRef::Finished(finished) => finished.outcome.state(),
         }
     }
 
     pub fn first(&self) -> bool {
-        matches!(&self.state, Stage::Queued(queued) if queued.first)
+        matches!(self.state.stage_ref(), StageRef::Queued(queued) if queued.first)
     }
 
     pub fn note(&self) -> Option<&str> {
-        match &self.state {
-            Stage::Queued(queued) => queued.note.as_deref(),
-            Stage::Running(_) => None,
-            Stage::Finished(finished) => finished.note.as_deref(),
+        match self.state.stage_ref() {
+            StageRef::Queued(queued) => queued.note.as_deref(),
+            StageRef::Running(_) => None,
+            StageRef::Finished(finished) => finished.note.as_deref(),
         }
     }
 
     pub fn exit_code(&self) -> Option<i32> {
-        match &self.state {
-            Stage::Finished(finished) => finished.outcome.exit_code(),
+        match self.state.stage_ref() {
+            StageRef::Finished(finished) => finished.outcome.exit_code(),
             _ => None,
         }
     }
 
     fn started(&self) -> Option<&Time> {
-        match &self.state {
-            Stage::Queued(_) => None,
-            Stage::Running(running) => Some(&running.started),
-            Stage::Finished(finished) => finished.started.as_ref(),
+        match self.state.stage_ref() {
+            StageRef::Queued(_) => None,
+            StageRef::Running(running) => Some(&running.started),
+            StageRef::Finished(finished) => finished.started.as_ref(),
         }
     }
 
     fn finished(&self) -> Option<&Time> {
-        match &self.state {
-            Stage::Finished(finished) => Some(&finished.finished),
+        match self.state.stage_ref() {
+            StageRef::Finished(finished) => Some(&finished.finished),
             _ => None,
         }
     }
@@ -627,22 +686,22 @@ impl Task {
     }
 }
 
-impl Asked for Task {
+impl<S: AnyState + ?Sized> Asked for Task<S> {
     fn spec(&self) -> &Spec {
         &self.spec
     }
 
     fn env(&self) -> Option<&Env> {
-        match &self.state {
-            Stage::Queued(queued) => queued.env.as_ref(),
-            Stage::Running(running) => running.env.as_ref(),
-            Stage::Finished(_) => None,
+        match self.state.stage_ref() {
+            StageRef::Queued(queued) => queued.env.as_ref(),
+            StageRef::Running(running) => running.env.as_ref(),
+            StageRef::Finished(_) => None,
         }
     }
 
     fn env_names(&self) -> &[String] {
-        match &self.state {
-            Stage::Finished(finished) => &finished.env_names,
+        match self.state.stage_ref() {
+            StageRef::Finished(finished) => &finished.env_names,
             _ => &[],
         }
     }
@@ -731,8 +790,8 @@ impl From<Record> for Task {
     }
 }
 
-impl From<&Task> for Record {
-    fn from(task: &Task) -> Record {
+impl<S: AnyState + ?Sized> From<&Task<S>> for Record {
+    fn from(task: &Task<S>) -> Record {
         let started = task.started();
         let finished = task.finished();
         Record {
@@ -759,7 +818,7 @@ impl From<&Task> for Record {
     }
 }
 
-impl Serialize for Task {
+impl<T: AnyState + ?Sized> Serialize for Task<T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         Record::from(self).serialize(serializer)
     }

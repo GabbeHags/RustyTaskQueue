@@ -30,6 +30,7 @@ mod platform;
 pub mod processes;
 pub mod programs;
 mod project;
+mod queue;
 pub mod release;
 mod repeat;
 pub mod sched;

@@ -588,7 +588,7 @@ impl<const PROCESSES: bool> Queue<PROCESSES> {
         let _ = std::fs::remove_file(self.home.path().join(GATE));
         let daemon = self.daemon.clone();
         let running = std::thread::spawn(move || daemon.run(id, spec));
-        while !self.daemon.core().running.contains_key(&id) {
+        while !self.daemon.core().queue.process(id).is_some() {
             assert!(!running.is_finished(), "task {id} did not start");
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -681,14 +681,13 @@ impl<const PROCESSES: bool> StateMachineTest for Queue<PROCESSES> {
             }
             Step::CancelBusy => {
                 // The model may have let go of it already.
-                let busy = daemon.core().starting;
-                let busy = busy.or_else(|| daemon.core().running.keys().next().copied());
+                let busy = daemon.core().queue.run_of().map(|(id, _)| id);
                 queue.cancel(busy.unwrap(), model);
             }
             Step::Resubmit(place) => {
                 // The place is among the tasks from before the chain was added.
-                let kept: Vec<u64> = daemon.core().tasks.keys().copied().collect();
-                let old = daemon.core().tasks[&kept[place.index(kept.len())]].clone();
+                let kept = daemon.core().queue.ids();
+                let old = daemon.core().queue.task(kept[place.index(kept.len())]);
                 let done = crate::client::resubmit(&daemon.store, &old, nothing_new());
                 assert_eq!(done.is_err(), model.refused, "{:?}", done.err());
             }
@@ -709,13 +708,13 @@ impl<const PROCESSES: bool> StateMachineTest for Queue<PROCESSES> {
                         daemon.run(id, spec);
                     } else {
                         // What `run` would make of it, without the process.
-                        let cancelled = daemon.core().cancel_early.contains(&id);
+                        let cancelled = daemon.core().queue.run_cancelled();
                         let outcome = match (cancelled, passed) {
                             (true, _) => Outcome::Cancelled(None),
                             (false, true) => Outcome::Succeeded,
                             (false, false) => Outcome::Failed(Some(code)),
                         };
-                        daemon.complete(id, outcome, None);
+                        daemon.complete(outcome, None);
                     }
                 }
             }
@@ -736,10 +735,13 @@ impl<const PROCESSES: bool> StateMachineTest for Queue<PROCESSES> {
             }
             Step::DeleteOld => {
                 // Only what ended some time ago is deleted.
-                for task in daemon.core().tasks.values_mut() {
+                let ids = daemon.core().queue.ids();
+                for id in ids {
+                    let mut task = daemon.core().queue.task(id);
                     if task.state().is_finished() {
                         task.force_finished(1);
-                        daemon.save(task);
+                        daemon.save(&task);
+                        daemon.core().queue.put(task);
                     }
                 }
                 let set = |limit| daemon.store.set_config("keep_logs_gb", limit).unwrap();
@@ -751,7 +753,8 @@ impl<const PROCESSES: bool> StateMachineTest for Queue<PROCESSES> {
         queue.daemon.notice();
         let ended: Vec<(u64, State)> = {
             let core = queue.daemon.core();
-            let tasks = core.tasks.values().filter(|t| t.state().is_finished());
+            let tasks = core.queue.all().into_values();
+            let tasks = tasks.filter(|t| t.state().is_finished());
             tasks.map(|t| (t.id, t.state())).collect()
         };
         // Compared before this step's own are added.
@@ -785,22 +788,23 @@ impl<const PROCESSES: bool> Queue<PROCESSES> {
         assert_eq!(waiting, model.waiting(), "the waiting order");
 
         let core = self.daemon.core();
-        assert_eq!(core.stopping.is_some(), model.stopping);
-        assert_eq!(core.next_id, model.last_id + 1);
-        let ids: Vec<u64> = core.tasks.keys().copied().collect();
+        assert_eq!(core.queue.stopping().is_some(), model.stopping);
+        assert_eq!(core.queue.next_id(), model.last_id + 1);
+        let ids = core.queue.ids();
         assert_eq!(ids, model.tasks.keys().copied().collect::<Vec<_>>());
 
-        // At most one task is running or starting, and it is the model's.
-        assert!(core.running.len() + usize::from(core.starting.is_some()) <= 1);
-        let busy = core
-            .starting
-            .or_else(|| core.running.keys().next().copied());
-        assert_eq!(busy, model.busy.map(|busy| busy.id));
-        assert_eq!(core.running.len(), usize::from(model.live().is_some()));
-        let running = core.tasks.values().filter(|t| t.state() == State::Running);
+        // The run is the model's.
+        let run = core.queue.run_of();
+        assert_eq!(run.map(|(id, _)| id), model.busy.map(|busy| busy.id));
+        assert_eq!(
+            run.is_some_and(|(_, started)| started),
+            model.live().is_some()
+        );
+        let tasks = core.queue.all();
+        let running = tasks.values().filter(|t| t.state() == State::Running);
         assert!(running.count() <= 1);
 
-        for (id, task) in &core.tasks {
+        for (id, &task) in &tasks {
             let expected = &model.tasks[id];
             assert_eq!(task.state(), expected.state, "task {id}");
             assert_eq!(task.spec.priority, expected.priority, "task {id}");
@@ -819,7 +823,7 @@ impl<const PROCESSES: bool> Queue<PROCESSES> {
             if task.state() == State::Queued
                 && let Some(after) = task.spec.after
             {
-                let after = core.tasks[&after].state();
+                let after = tasks[&after].state();
                 assert!(
                     !after.is_finished() || after == State::Succeeded,
                     "task {id} waits for one that {after:?}"
@@ -828,9 +832,13 @@ impl<const PROCESSES: bool> Queue<PROCESSES> {
         }
 
         // Reading the files again gives the same queue.
-        let json = |task: &Task| serde_json::to_value(task).unwrap();
-        let read: Vec<_> = self.daemon.store.load_tasks().iter().map(json).collect();
-        assert_eq!(read, core.tasks.values().map(json).collect::<Vec<_>>());
+        let json = |task: &AnyTask| serde_json::to_value(task).unwrap();
+        let read: Vec<_> = self.daemon.store.load_tasks();
+        let read: Vec<_> = read.iter().map(|task| json(task)).collect();
+        assert_eq!(
+            read,
+            tasks.values().map(|&task| json(task)).collect::<Vec<_>>()
+        );
     }
 }
 
