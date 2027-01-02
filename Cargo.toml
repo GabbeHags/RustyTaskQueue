@@ -45,6 +45,7 @@ clap = "4.6.10"
 getrandom = "0.4.4"
 libc = "0.2.192"
 proptest = { version = "1.12.0", default-features = false }
+proptest-state-machine = "0.9.0"
 regex = "1"
 # TLS with ring: the default of rustls needs more tools to build.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -52,6 +53,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
 similar = "3.3.0"
+tempfile = "3.27.0"
 tiny_http = "0.12.0"
 toml = "1.2.3"
 tray-icon = "0.29.0"
